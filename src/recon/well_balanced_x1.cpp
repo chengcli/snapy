@@ -1,3 +1,6 @@
+// torch
+#include <torch/csrc/autograd/functions/utils.h>
+
 // snap
 #include <snap/snap.h>
 
@@ -8,6 +11,7 @@
 #include <snap/mesh/precision_policy.hpp>
 
 #include "conversion.hpp"
+#include "recon_dispatch.hpp"
 #include "reconstruct.hpp"
 #include "x1_reference.hpp"
 
@@ -121,6 +125,44 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
   // that would go non-positive (the references are tiny near the top) back
   // to the reference. At rest the perturbation is ~0 so the floor never
   // fires and well-balancing is preserved.
+  if (split && policy->fp32() && wtmp.is_cuda() &&
+      wtmp.scalar_type() == torch::kFloat32 &&
+      density.scalar_type() == torch::kFloat64 &&
+      psf_lo.scalar_type() == torch::kFloat64 &&
+      dsf.scalar_type() == torch::kFloat64 &&
+      ref.face_delta.scalar_type() == torch::kFloat64 &&
+      ref.gauge.scalar_type() == torch::kFloat64 && !wall4[0] && !wall4[1] &&
+      !torch::autograd::compute_requires_grad(wtmp, density, psf_lo,
+                                              ref.face_delta, ref.gauge, dsf)) {
+    // Retain the FP64 reference and floor comparison. Round each final value
+    // into its FP32 face row while writing both masks for the register.
+    auto masks =
+        torch::empty({2, 2, density.size(0), density.size(1), density.size(2)},
+                     wtmp.options().dtype(torch::kBool));
+    auto n = density.size(-1);
+    auto below = torch::cat(
+        {density.narrow(-1, 0, 1), density.narrow(-1, 0, n - 1)}, -1);
+    for (int s : {ILT, IRT}) {
+      auto iter = at::TensorIteratorConfig()
+                      .resize_outputs(false)
+                      .check_all_same_dtype(false)
+                      .add_owned_output(wtmp[s][IPR])
+                      .add_owned_output(wtmp[s][IDN])
+                      .add_owned_output(masks[0][s])
+                      .add_owned_output(masks[1][s])
+                      .add_input(psf_lo)
+                      .add_input(ref.face_delta)
+                      .add_input(ref.gauge)
+                      .add_owned_input(dsf[s])
+                      .add_input(s == ILT ? below : density)
+                      .build();
+      at::native::call_restore_split_face(wtmp.device().type(), iter);
+    }
+    auto counted = masks.narrow(-1, is, iu + 2 - is);
+    for (int s : {ILT, IRT}) monitor.count("face_floor.p", counted[0][s]);
+    for (int s : {ILT, IRT}) monitor.count("face_floor.rho", counted[1][s]);
+    return wtmp;
+  }
   auto pl = wtmp[ILT][IPR] + psf_lo;
   auto pr = wtmp[IRT][IPR] + psf_lo;
   if (policy->fp32()) {

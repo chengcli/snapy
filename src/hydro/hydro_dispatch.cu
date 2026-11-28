@@ -1,13 +1,27 @@
 // torch
 #include <ATen/Dispatch.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <c10/cuda/CUDAGuard.h>
+
+#include <ATen/native/cuda/Reduce.cuh>
 
 // snap
 #include "hydro_dispatch.hpp"
 #include "hydro_ref_x1_impl.h"
 
 namespace snap {
+
+// Each bool is widened in the reduction. Only the scalar count needs int64
+// storage.
+void count_mask_cuda(at::Tensor const& mask, at::Tensor slot) {
+  at::cuda::CUDAGuard guard(mask.device());
+  auto iter = at::native::make_reduction("count_mask", slot, mask, {}, false,
+                                         at::kBool, at::kLong);
+  auto sum = [] GPU_LAMBDA(int64_t a, int64_t b) -> int64_t { return a + b; };
+  at::native::gpu_reduce_kernel<bool, int64_t>(
+      iter, at::native::func_wrapper<int64_t>(sum));
+}
 
 template <typename T>
 __global__ void hydro_pressure_scan_x1_cuda_kernel(
@@ -153,6 +167,8 @@ void hydro_ref_x1_cuda(torch::Tensor const& w, torch::Tensor const& dx1f,
 } // namespace snap
 
 namespace at::native {
+
+REGISTER_CUDA_DISPATCH(call_count_mask, &snap::count_mask_cuda);
 
 REGISTER_CUDA_DISPATCH(call_hydro_pressure_scan_x1, &snap::hydro_pressure_scan_x1_cuda);
 REGISTER_CUDA_DISPATCH(call_uniform_split, &snap::uniform_split_cuda);

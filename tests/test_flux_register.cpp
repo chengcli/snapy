@@ -126,6 +126,27 @@ TEST(RegisterMonitor, strided_masks_use_one_pending_count_per_post) {
   EXPECT_EQ(monitor.counters.sum().item<int64_t>(), 0);
 }
 
+TEST(RegisterMonitor, cuda_counts_strided_and_broadcast_masks) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  RegisterRequest req;
+  req.counters = {"hits"};
+  RegisterMonitor monitor;
+  monitor.reset(req);
+  monitor.counters = monitor.counters.cuda();
+  auto opts = monitor.counters.options();
+  auto m =
+      torch::arange(1025 * 129, opts).reshape({1025, 129}).remainder(3) == 0;
+  auto strided = m.transpose(0, 1).slice(1, 1, 1022, 2);
+  auto broadcast = m.select(0, 0).expand({4097, 129});
+  monitor.count("hits", strided);
+  monitor.count("hits", broadcast);
+  monitor.count("hits", m.narrow(0, 0, 0));
+  monitor.flush_counts();
+  EXPECT_EQ(monitor.counters.item<int64_t>(),
+            strided.cpu().sum().item<int64_t>() +
+                broadcast.cpu().sum().item<int64_t>());
+}
+
 TEST(FluxRegister, hydro_fluxes_are_the_stage_totals) {
   Variables vars;
   auto block = bubble(vars);

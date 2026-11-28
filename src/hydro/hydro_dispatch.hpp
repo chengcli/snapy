@@ -23,6 +23,9 @@ void hydro_pressure_scan_x1_cpu(torch::Tensor const& rho,
 
 namespace at::native {
 
+using count_mask_fn = void (*)(at::Tensor const& mask, at::Tensor slot);
+DECLARE_DISPATCH(count_mask_fn, call_count_mask);
+
 using hydro_ref_x1_fn =
     void (*)(torch::Tensor const& w, torch::Tensor const& dx1f,
              torch::Tensor const& anchor, torch::Tensor const& psf_lo,

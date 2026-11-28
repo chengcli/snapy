@@ -14,6 +14,7 @@
 #include <snap/mesh/precision_policy.hpp>
 
 #include "flux_register.hpp"
+#include "hydro_dispatch.hpp"
 
 namespace snap {
 
@@ -78,7 +79,10 @@ void RegisterMonitor::count(std::string const& name, torch::Tensor const& n) {
     // Reduce directly from the strided input into its fixed graph-replay slot.
     pend_slot_(_pend_cursor, i, 1, n);
     auto slot = _pend_buf[1 + _pend_off[_pend_cursor]];
-    torch::sum_out(slot, n, at::IntArrayRef{}, false, torch::kInt64);
+    if (n.is_cuda() && n.scalar_type() == torch::kBool && n.numel() > 0)
+      at::native::call_count_mask(n.device().type(), n, slot);
+    else
+      torch::sum_out(slot, n, at::IntArrayRef{}, false, torch::kInt64);
     ++_pend_cursor;
     return;
   }
