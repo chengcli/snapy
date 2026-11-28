@@ -56,9 +56,9 @@ static torch::Tensor centroid_shift_x1(CoordinateImpl const& coord,
       .unsqueeze(1);
 }
 
-torch::Tensor HydroImpl::_flux_covariance(torch::Tensor const& wl,
-                                          torch::Tensor const& wr,
-                                          int dim) const {
+torch::Tensor HydroImpl::_flux_covariance(
+    torch::Tensor const& wl, torch::Tensor const& wr, int dim,
+    torch::Tensor const& mean_pressure) const {
   // #289: the finite-volume flux through an x2/x3 face is the FACE AVERAGE of
   // the point flux, but the solver evaluates the flux FROM the cell values.
   // Expanding about the face's AREA centroid, with r_v the centroid of the
@@ -100,6 +100,8 @@ torch::Tensor HydroImpl::_flux_covariance(torch::Tensor const& wl,
 
   auto wbar = 0.5 * (wl + wr);
   auto p = wbar[IPR];
+  // HLLC takes pressure residuals. The face enthalpy takes total pressure.
+  if (mean_pressure.defined()) p.copy_(mean_pressure);
   // rho h: the solver's own enthalpy density, W->I (with every species'
   // energy offset) plus p
   auto enth = peos->compute("W->I", {wbar}) + p;
@@ -115,7 +117,7 @@ torch::Tensor HydroImpl::_flux_covariance(torch::Tensor const& wl,
   }
   auto un = wbar[dim == 2 ? IVY : IVZ];
 
-  auto x1v = pcoord->x1v.to(p.device(), p.scalar_type());
+  auto const& x1v = pcoord->x1v;
   // face_moment2_x1() is grid-only; cache it per block, keyed on the x1f
   // tensor it is built from, its version, the device and the dtype
   auto const& x1f_ = pcoord->x1f;
@@ -143,7 +145,8 @@ torch::Tensor HydroImpl::_flux_covariance(torch::Tensor const& wl,
   auto ds = centroid_shift_x1(*pcoord, p);
   bool centroid = ds.defined();
   auto rho = wbar[IDN];
-  auto dx1 = (x1v.narrow(0, 2, n1 - 2) - x1v.narrow(0, 0, n1 - 2));
+  auto dx1 =
+      (x1v.narrow(0, 2, n1 - 2) - x1v.narrow(0, 0, n1 - 2)).to(p.options());
 
   // ---- every row (#289 all-rows, see the derivation, section 4B) -----------
   // Cell values are DENSITY-WEIGHTED: q = (rho q)/rho, u = m/rho
@@ -221,8 +224,12 @@ torch::Tensor HydroImpl::_flux_covariance(torch::Tensor const& wl,
   }
   // the pressure part: p* - p = -delta d_1 p, with the difference step 5 of
   // forward() also uses for the geometric source
+  auto const& pressure = mean_pressure.defined() ? mean_pressure : p;
+  auto pressure_shift =
+      mean_pressure.defined() ? centroid_shift_x1(*pcoord, pressure) : ds;
   dflx[ivn].narrow(-1, 1, n1 - 2) -=
-      cell(ds) * d1_pressure(p, x1v, pcoord->il(), pcoord->iu());
+      cell(pressure_shift) *
+      d1_pressure(pressure, x1v, pcoord->il(), pcoord->iu());
   if (dim == 2) {
     pcoord->flux2global2_(dflx);
   } else {
@@ -273,7 +280,7 @@ torch::Tensor HydroImpl::scalar_flux_covariance(torch::Tensor const& rl,
     pcoord->prim2local3_(wbar);
   }
   auto un = wbar[dim == 2 ? IVY : IVZ];
-  auto x1v = pcoord->x1v.to(un.device(), un.scalar_type());
+  auto const& x1v = pcoord->x1v;
   auto s2 = pcoord->face_moment2_x1()
                 .to(un.device(), un.scalar_type())
                 .unsqueeze(0)
@@ -281,7 +288,8 @@ torch::Tensor HydroImpl::scalar_flux_covariance(torch::Tensor const& rl,
   auto ds = centroid_shift_x1(*pcoord, un);
   bool centroid = ds.defined();
   auto rho = wbar[IDN];
-  auto dx1 = (x1v.narrow(0, 2, n1 - 2) - x1v.narrow(0, 0, n1 - 2));
+  auto dx1 =
+      (x1v.narrow(0, 2, n1 - 2) - x1v.narrow(0, 0, n1 - 2)).to(un.options());
   auto cell = [&](torch::Tensor const& a) { return a.narrow(-1, 1, n1 - 2); };
   auto d1 = [&](torch::Tensor const& a) {
     return (a.narrow(-1, 2, n1 - 2) - a.narrow(-1, 0, n1 - 2)) / dx1;
@@ -715,30 +723,29 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   FaceDir const dir2{DIM2, kTagFaceX2, options->disable_flux_x2()};
   FaceDir const dir3{DIM3, kTagFaceX3, options->disable_flux_x3()};
 
-  if (u.size(DIM2) > 1) {
-    wtmp2 = reconstruct_faces(*this, dir2, w, split, pressure_base2);
-
-    // sync left/right states across faces for cubed sphere layout
-    if (playout->options->is_cubed_sphere()) {
-      send_vars2["hydro_wl:+"] = wtmp2[ILT];
-      send_vars2["hydro_wr:-"] = wtmp2[IRT];
-      pmb->begin_exchange(send_vars2, sync_opts.dim(DIM2));
+  torch::Tensor face_p2, face_p3;
+  bool const panel_faces = playout->options->is_cubed_sphere();
+  auto reconstruct_horizontal = [&](FaceDir const& dir, torch::Tensor& base,
+                                    torch::Tensor& pressure, Variables& send) {
+    auto faces = reconstruct_faces(*this, dir, w, split, base,
+                                   fp32() && panel_faces ? &pressure : nullptr);
+    if (panel_faces) {
+      send["hydro_wl:+"] = faces[ILT];
+      send["hydro_wr:-"] = faces[IRT];
+      if (pressure.defined()) {
+        send["pressure_l:+"] = pressure[ILT].unsqueeze(0);
+        send["pressure_r:-"] = pressure[IRT].unsqueeze(0);
+      }
+      pmb->begin_exchange(send, sync_opts.dim(dir.dim));
     }
-  }
+    return faces;
+  };
+  if (u.size(DIM2) > 1)
+    wtmp2 = reconstruct_horizontal(dir2, pressure_base2, face_p2, send_vars2);
+  if (u.size(DIM3) > 1)
+    wtmp3 = reconstruct_horizontal(dir3, pressure_base3, face_p3, send_vars3);
 
-  //// ------------ (3.B) Calculate dimension 3 LR states ------------ ////
-  if (u.size(DIM3) > 1) {
-    wtmp3 = reconstruct_faces(*this, dir3, w, split, pressure_base3);
-
-    // sync left/right states across faces for cubed sphere layout
-    if (playout->options->is_cubed_sphere()) {
-      send_vars3["hydro_wl:+"] = wtmp3[ILT];
-      send_vars3["hydro_wr:-"] = wtmp3[IRT];
-      pmb->begin_exchange(send_vars3, sync_opts.dim(DIM3));
-    }
-  }
-
-  if (playout->options->is_cubed_sphere()) {
+  if (panel_faces) {
     bool exchange_dim2 = u.size(DIM2) > 1;
     bool exchange_dim3 = u.size(DIM3) > 1;
     if (exchange_dim2) {
@@ -803,13 +810,20 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   // after. On the x3 faces it is taken along x1 too, because x1 is the
   // stratified direction whichever horizontal face it crosses
   auto sweep = [&](FaceDir const& dir, torch::Tensor const& faces,
-                   torch::Tensor& background, torch::Tensor& flux, int k) {
+                   torch::Tensor& background, torch::Tensor const& pressure,
+                   torch::Tensor& flux, int k) {
+    if (pressure.defined() && !dir.disabled) {
+      // Both sides now have the same total face pressures, including at seams.
+      background = 0.5 * (pressure[ILT] + pressure[IRT]);
+      faces.select(1, IPR).copy_(pressure - background);
+    }
     torch::Tensor dcov;
     FaceHook covariance;
     if (flux_covariance()) {
       covariance = [&](torch::Tensor const& wlr, int dim) {
         auto [cwl, cwr] = x1_seam_rows(wlr[ILT], wlr[IRT], dir.seam_tag);
-        dcov = _flux_covariance(cwl, cwr, dim);
+        dcov = _flux_covariance(
+            cwl, cwr, dim, pressure.defined() ? background : torch::Tensor());
         // the passive scalars' rows are built from the same face states
         // (scalar_flux_covariance), taken before the solver may project them
         if (dcov.defined() && has_scalars) {
@@ -825,10 +839,12 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     report_time("Flux-x" + std::to_string(4 - dir.dim));
     return dcov.defined();
   };
-  if (u.size(DIM2) > 1) cov2 = sweep(dir2, wtmp2, pressure_base2, _flux2, 0);
+  if (u.size(DIM2) > 1)
+    cov2 = sweep(dir2, wtmp2, pressure_base2, face_p2, _flux2, 0);
 
   //// ------------ (4.B) Calculate dimension 3 flux ------------ ////
-  if (u.size(DIM3) > 1) cov3 = sweep(dir3, wtmp3, pressure_base3, _flux3, 1);
+  if (u.size(DIM3) > 1)
+    cov3 = sweep(dir3, wtmp3, pressure_base3, face_p3, _flux3, 1);
 
   // S step (4), row 16r: the panel seams of the cubed sphere take the owning
   // panel's face flux (replace(d, faces, peer, SeamRule::owner_copy)), then

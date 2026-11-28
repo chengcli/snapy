@@ -109,6 +109,30 @@ def rest(cfg, mesh, blocks):
     return vmax / cs
 
 
+def seam_pressure_pulse(yaml_file, device, precision):
+    """First-stage horizontal momentum from a pressure pulse smaller than one FP32 ulp."""
+    from snapy import kIDN, kIPR, kIV1
+
+    _, mesh, blocks = build(yaml_file, device, precision)
+    states = []
+    for block in blocks:
+        w = torch.zeros_like(dict(block.named_buffers())["hydro.D"], dtype=torch.float64)
+        w[kIDN].fill_(1.0)
+        w[kIPR].fill_(100000.0)
+        states.append({"hydro_w": w})
+    states, _ = mesh.initialize(states)
+    # For this dry gas delta(p) = delta(E)/2.5. Perturb the owned column
+    # touching the +x2 panel edge, after the static reference has been built.
+    interior = blocks[0].part((0, 0, 0), False)[1:]
+    energy = states[0]["hydro_u"][kIPR][interior]
+    energy[energy.size(0) // 2, -1, :].add_(0.0025)
+    mesh.forward(states, 1.0, 0)
+    return torch.stack([
+        state["hydro_u"][kIV1 + 1:kIV1 + 3][(slice(None),) + tuple(interior)].double()
+        for state in states
+    ])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--split-precision", choices=("float32", "float64"))
@@ -132,6 +156,16 @@ def main(argv=None):
     print("(a) sum V / (4 pi (ro^3 - ri^3) / 3) - 1 = %.3e" % (total / exact - 1.0))
     print("(b) max |div(r rhat) - 3| = %.3e" % div_err)
     print("(c) rest: max |v| / c_s after %d cycles = %.3e" % (cfg["integration"]["nlim"], vmax))
+
+    if args.split_precision == "float32":
+        reference = seam_pressure_pulse(args.yaml, args.device, "float64")
+        actual = seam_pressure_pulse(args.yaml, args.device, "float32")
+        # The neighbour must see the pulse too. Compare the whole response
+        # relative to the signal, rather than to the 100 kPa background.
+        assert reference[1:].abs().max().item() > 1.0e-12
+        error = (actual - reference).abs().max() / reference.abs().max()
+        print(f"(d) sub-ulp panel-edge pressure pulse: relative error {error.item():.3e}")
+        assert error < 1.0e-3
 
     failures = []
     if not vol_err < ROUNDOFF:

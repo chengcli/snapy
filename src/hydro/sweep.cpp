@@ -2,6 +2,8 @@
 
 // C/C++
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 // snap
 #include <snap/eos/ideal_moist.hpp>
@@ -38,7 +40,8 @@ void post_riemann_events(RiemannSolverImpl const& solver,
 torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
                                 torch::Tensor const& w,
                                 IdealMoistPerturbations const* perturb,
-                                torch::Tensor& background) {
+                                torch::Tensor& background,
+                                torch::Tensor* total_pressure) {
   enum { DIM1 = 3, DIM2 = 2, DIM3 = 1 };
   int dim = dir.dim;
   auto& monitor = hydro.flux_register().monitor();
@@ -69,23 +72,31 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
     int ng = recon->pinterp1->stencils() / 2 + 1;
     int64_t n = x.size(axis);
     int64_t il = ng, iu = n - ng;
+    // The configured floor is a double. A scalar comparison on a float
+    // tensor rounds it to float, so round the strict upper bound upward.
+    if (x.scalar_type() == torch::kFloat32 && static_cast<float>(floor) < floor)
+      floor = std::nextafter(static_cast<float>(floor),
+                             std::numeric_limits<float>::infinity());
     return (x < floor).narrow(axis, il, std::min<int64_t>(iu + 2, n) - il);
   };
   // Horizontal Cartesian sweeps need FP64 only for pressure cancellation.
-  // Covariance consumers still require total face states; retain their path.
+  // On the sphere, only total pressure travels separately to the adjacent
+  // panel, where the two reconstructed sides determine a common gauge.
   bool active_horizontal = (dim == DIM2 && !hydro.options->disable_flux_x2()) ||
                            (dim == DIM3 && !hydro.options->disable_flux_x3());
-  if (active_horizontal && !hydro.flux_covariance() &&
-      hydro.pmb->pcoord->options->type() == "cartesian") {
-    background = static_face_gauge(perturb->pressure0, dim - 1);
-    auto pressure = lr.select(1, IPR).to(torch::kFloat64);
-    pressure += gauge;
+  if (total_pressure || (active_horizontal && !hydro.flux_covariance() &&
+                         hydro.pmb->pcoord->options->type() == "cartesian")) {
+    auto pressure = lr.select(1, IPR) + gauge;
     monitor.count(
         "face_floor.p",
         count_below(pressure, hydro.peos->options->pressure_floor(), dim));
     pressure.clamp_min_(hydro.peos->options->pressure_floor());
-    pressure -= background;
-    lr.select(1, IPR).copy_(pressure);
+    if (total_pressure) {
+      *total_pressure = pressure;
+    } else {
+      background = static_face_gauge(perturb->pressure0, dim - 1);
+      lr.select(1, IPR).copy_(pressure - background);
+    }
     monitor.count("face_floor.rho",
                   count_below(lr.select(1, IDN),
                               hydro.peos->options->density_floor(), dim));

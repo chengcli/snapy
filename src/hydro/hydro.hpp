@@ -280,7 +280,8 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
    *                   thin to difference
    */
   torch::Tensor _flux_covariance(torch::Tensor const& wl,
-                                 torch::Tensor const& wr, int dim) const;
+                                 torch::Tensor const& wr, int dim,
+                                 torch::Tensor const& mean_pressure) const;
 
   // Per-column hydrostatic references for the well-balanced x1
   // reconstruction (X1Reference over this block's x1 column), rebuilt from
