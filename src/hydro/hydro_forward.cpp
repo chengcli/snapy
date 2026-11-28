@@ -5,6 +5,9 @@
 #include <string>
 #include <typeinfo>
 
+// torch
+#include <torch/csrc/autograd/functions/utils.h>
+
 // snap
 #include <snap/snap.h>
 
@@ -219,9 +222,13 @@ torch::Tensor HydroImpl::_flux_covariance(
   // face-local frame, then to the solver's global frame like the Riemann flux
   // (lmars.cpp): normal rho u_n^2 + p, tangential rho u_n u_t
   int ivn = dim == 2 ? IVY : IVZ;
-  for (int v = IVX; v <= IVZ; ++v) {
-    dflx[v].narrow(-1, 1, n1 - 2) = ctr(mflx * wbar[v]);
-  }
+  auto momentum = dflx.narrow(0, IVX, 3).narrow(-1, 1, n1 - 2);
+  auto slope = d1(mflx * wbar.narrow(0, IVX, 3));
+  auto shift = -cell(ds);
+  if (torch::autograd::compute_requires_grad(momentum, slope, shift))
+    momentum.copy_(shift * slope);
+  else
+    torch::mul_out(momentum, shift, slope);
   // the pressure part: p* - p = -delta d_1 p, with the difference step 5 of
   // forward() also uses for the geometric source
   auto const& pressure = mean_pressure.defined() ? mean_pressure : p;
@@ -815,7 +822,12 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     if (pressure.defined() && !dir.disabled) {
       // Both sides now have the same total face pressures, including at seams.
       background = 0.5 * (pressure[ILT] + pressure[IRT]);
-      faces.select(1, IPR).copy_(pressure - background);
+      auto residual = faces.select(1, IPR);
+      if (torch::autograd::compute_requires_grad(residual, pressure,
+                                                 background))
+        residual.copy_(pressure - background);
+      else
+        torch::sub_out(residual, pressure, background);
     }
     torch::Tensor dcov;
     FaceHook covariance;
