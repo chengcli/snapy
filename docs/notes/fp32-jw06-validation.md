@@ -4,6 +4,108 @@ The case uses a reflecting spherical shell from 113 m to 30 km above the JW06 re
 
 The benchmark uses the dry ideal-moist EOS, HLLC, WENO5, RK3, constant gravity and traditional Coriolis forcing. All six panels run on one device in one process. FP64 uses conventional total-state fluxes. FP32 uses anomaly storage and split fluxes. Both use the same physical options, timestep and accepted-step checks.
 
+## FP32 horizontal face states
+
+The cubed-sphere FP32 solver keeps density, velocities, and species in FP32
+from horizontal reconstruction through the panel exchange, face-flux covariance
+and HLLC solve. Each panel sends its reconstructed total pressure as one
+additional FP64 row in the existing exchange. After both sides arrive, their
+mean is the FP64 pressure reference used by the metric source. Subtracting
+that reference before rounding gives HLLC an FP32 pressure residual. The
+vertical hydrostatic reference and the radial pressure derivative used by the
+centroid correction retain FP64 arithmetic. Radial distances used by the
+covariance are differenced before conversion to the working precision.
+
+Wang's Kratos scheme uses single precision for reconstruction and Riemann
+fluxes and double precision for the conserved variables. Snapy's stored
+conserved anomalies and its RK3 stage arithmetic use FP32. Cell-centred
+thermodynamics and the forcing sum also use FP64 in this case. [Wang, section III.2.2](https://arxiv.org/html/2501.02317v2#S3.SS2.SSS2)
+
+The panel-edge regression applies a 0.001 Pa pulse at 100,000 Pa, where FP32
+total pressure has a spacing of 0.0078125 Pa. On CPU and CUDA the maximum
+horizontal momentum error relative to the peak FP64 response was 6.05e-8.
+Rounding the pressure total to FP32 before subtracting the reference made
+the relative error 1.0. A complete RK3 step with six local panels also agreed
+bit for bit with two CPU processes running three panels each over Gloo.
+The additional pressure row requires all ranks to run the same Snapy build.
+
+The revision comparison used the draft `240db0ba` as the FP32 baseline and
+`93442c8a` as the updated solver. The table gives medians for 100 accepted RK3
+steps after 10 warm-up steps. Each Quadro RTX 4000 ran nine alternating pairs
+using CUDA graph replay. CPU eager used three alternating pairs.
+
+| Grid and device | Prior FP32 (s) | Updated FP32 (s) | Time saved | Updated wins |
+|---|---:|---:|---:|---:|
+| C48/L26, dart10 GPU 1 | 11.505 | 10.959 | 4.7% | 9/9 |
+| C96/L26, dart11 GPU 1 | 35.721 | 33.235 | 7.0% | 9/9 |
+| C48/L26, CPU | 21.603 | 19.935 | 7.7% | 3/3 |
+
+Peak CUDA allocation fell from 414.6 to 409.6 MiB at C48 and rose from 1,425.8
+to 1,426.3 MiB at C96.
+
+With the same updated binary, conventional FP64 and split FP32 ran on GPU 0 of
+each host. C48 on dart10 took 11.211 s in FP64 and 9.116 s in FP32 (1.23×, 9/9
+FP32 wins). C96 on dart11 took 39.404 s in FP64 and 31.113 s in FP32 (1.27×,
+9/9 FP32 wins).
+
+Five alternating pairs of Nsight Systems traces on dart10 GPU 1 covered one
+warmed C48/L26 RK3 step. The durations are medians of summed kernel times
+across six streams.
+
+| C48 GPU profile | Prior FP32 | Updated FP32 |
+|---|---:|---:|
+| GPU kernel executions | 23,006 | 23,642 |
+| HLLC, kernel-ms | 1.92 | 1.94 |
+| Radial reference, kernel-ms | 11.00 | 10.92 |
+| ATen copy executions | 3,264 | 3,516 |
+| ATen copies, kernel-ms | 29.01 | 28.26 |
+| Type-converting copies, kernel-ms | 17.00 | 15.81 |
+| Type conversions at the full face-pair launch size | 72 | 0 |
+| CUDA device-to-device copies, MiB | 1,259.6 | 1,149.3 |
+
+The scalar pressure exchange adds small copies. The two full horizontal face
+tensors stay in FP32. The disturbed and balanced 120 s pressure errors
+relative to conventional FP64 were 9.43e-5 Pa RMS and 9.26e-5 Pa RMS,
+respectively. The corresponding C48–C96 FP64 resolution differences were both
+0.532 Pa RMS.
+
+### Accumulation experiments
+
+Each variant changes one arithmetic choice relative to the updated horizontal
+solver. All three retain FP32 conserved anomalies between RK stages. The wider
+RK variant promotes the three hydro inputs before their weighted sum and
+rounds once into the FP32 state. The timing uses nine C48 rounds with rotating
+variant order on dart10 GPU 0. The accuracy measurements use the balanced 120
+s run.
+
+| Forcing sum / hydro RK sum | Median (s) | Faster rounds vs production | Pressure error (Pa RMS) | Relative mass change |
+|---|---:|---:|---:|---:|
+| FP64 / FP32 (production) | 9.132 | — | 9.26e-5 | -7.18e-14 |
+| FP32 / FP32 | 9.107 | 7/9 | 9.26e-5 | -7.18e-14 |
+| FP64 / FP64 | 9.366 | 0/9 | 5.23e-5 | 6.66e-15 |
+
+Widening only the RK sum reduced the short-run pressure error by 44% and
+increased median wall time by 2.6%. Narrowing the forcing accumulator saved
+0.27% at C48 and produced the same reported pressure and mass diagnostics for
+this dry deck. Production retains the FP64 accumulator for general sources and
+FP32 RK arithmetic.
+
+Both CUDA speed gates and both 120 s science checks passed. The CPU release
+build passed all 41 tests in the FP32 labels and the reference-pressure seam
+test.
+
+```sh
+python examples/jw06.py --resolution 48 --mode fp32 --device cuda --execution cuda-graph --warmup 10 --steps 100 --dt 1
+python examples/jw06.py --resolution 96 --mode fp32 --device cuda --execution cuda-graph --warmup 10 --steps 100 --dt 1
+python tests/bench_jw06.py --resolution 48
+python tests/bench_jw06.py --resolution 96
+python tests/test_cubed_sphere_cell_volume.py --device cuda --split-precision float32
+python tests/run_jw06_science.py --device cuda --seconds 120
+python tests/run_jw06_science.py --device cuda --seconds 120 --balanced
+env PYTHONPATH=/tmp/jw06-python:/tmp/snapy-cv.yhXZqv/packages DYLD_LIBRARY_PATH=/tmp/snapy-mailbox-compare/build/lib GLOO_SOCKET_IFNAME=lo0 ctest --test-dir /tmp/snapy-mailbox-compare/build -L 'fp32-foundations|fp32-compute' -j2 --output-on-failure
+ctest --test-dir /tmp/snapy-mailbox-compare/build -R '^test_pref_local_seam.release$' --output-on-failure
+```
+
 ## Tensor copies in the flux rotation and diagnostic counters
 
 The x2 and x3 gnomonic flux rotations now retain the two intermediate
