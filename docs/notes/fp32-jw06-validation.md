@@ -4,6 +4,101 @@ The case uses a reflecting spherical shell from 113 m to 30 km above the JW06 re
 
 The benchmark uses the dry ideal-moist EOS, HLLC, WENO5, RK3, constant gravity and traditional Coriolis forcing. All six panels run on one device in one process. FP64 uses conventional total-state fluxes. FP32 uses anomaly storage and split fluxes. Both use the same physical options, timestep and accepted-step checks.
 
+## Fused horizontal rotations and panel-edge flux accounting
+
+The CPU and CUDA rotations for FP32 fields with FP64 geometry read both
+horizontal components, apply the metric in FP64, round the intermediate fluxes
+to FP32 before lowering the index and write both outputs directly. Each
+receiving panel copies the owner's flux and kept components into its edge
+strip. Its conservation diagnostic widens the old and new values on that strip
+and sums their difference with the face areas in FP64.
+
+The combined solver (`9a8f326f`) and the preceding draft (`128da070`)
+alternated on one Quadro RTX 4000 per resolution. Each sample timed 100
+accepted RK3 steps after ten warm-ups. CUDA used strict graph replay. The
+elapsed-time gate required a lower median and seven wins out of nine pairs at
+each resolution. The CPU measurements used eager execution.
+
+| Grid and device | Previous FP32 (s) | Combined FP32 (s) | Time saved | Faster pairs |
+|---|---:|---:|---:|---:|
+| C48/L26, dart10 GPU 0 | 9.238 | 8.371 | 9.4% | 9/9 |
+| C96/L26, dart11 GPU 1 | 33.188 | 30.387 | 8.4% | 9/9 |
+| C48/L26, CPU | 20.114 | 18.678 | 7.1% | 3/3 |
+
+Peak allocated GPU memory during those runs fell from 409.6 to 325.8 MiB at
+C48 and from 1,426.3 to 1,132.1 MiB at C96.
+
+Conventional FP64 also uses the strip update. Nine alternating precision pairs
+per device measured its wall time against split FP32 in the same binary.
+
+| Grid and device | Conventional FP64 (s) | Split FP32 (s) | FP32 speedup | FP32 wins |
+|---|---:|---:|---:|---:|
+| C48/L26, dart10 GPU 0 | 10.833 | 8.344 | 1.30× | 9/9 |
+| C48/L26, dart10 GPU 1 | 14.281 | 12.233 | 1.17× | 9/9 |
+| C96/L26, dart11 GPU 0 | 37.900 | 28.339 | 1.34× | 9/9 |
+
+Four additional C48 rounds on dart10 GPU 0 rotated the execution order across
+four builds. Each number is a median for the same 100-step workload.
+
+| C48 configuration | Median seconds |
+|---|---:|
+| Previous draft | 10.101 |
+| Fused rotations only | 9.533 |
+| Panel strips only | 9.707 |
+| Both changes | 9.494 |
+
+Five sets of Nsight Systems traces on dart10 GPU 1 each measured one warmed
+C48 RK3 step. The timings sum kernel durations across six overlapping streams.
+The conventional FP64 column was profiled in the same build as combined FP32.
+
+| One C48 RK3 step | Previous FP32 | Combined FP32 | Current conventional FP64 |
+|---|---:|---:|---:|
+| HLLC, summed kernel-ms | 1.94 | 1.83 | 8.20 |
+| Radial reference, summed kernel-ms | 10.89 | 10.72 | 16.45 |
+| ATen copies, summed kernel-ms | 28.28 | 22.62 | 12.93 |
+| Cast-enabled copies, summed kernel-ms | 15.85 | 10.53 | 0.94 |
+| ATen copy kernel executions | 3,516 | 3,036 | 1,782 |
+| Cast launches at the single-field size | 882 | 378 | 0 |
+| Cast launches at the five-field size | 162 | 114 | 0 |
+| GPU kernel executions | 23,642 | 22,298 | 18,968 |
+| Fused rotation kernels | 0 | 180 | 0 |
+| Device-to-device copies, MiB | 1,150.0 | 805.3 | 1,379.5 |
+
+The two changes reduced summed FP32 copy-kernel time by 20.0%. The remaining
+difference from current conventional FP64 is 9.69 summed kernel-ms per step.
+The wall-time comparisons above measure the end-to-end effect with tracing
+disabled.
+
+GPU pressure differences from conventional FP64 after 120 s were 9.43e-05 Pa
+RMS (disturbed) and 9.26e-05 Pa RMS (balanced). The C48–C96 FP64 resolution
+difference was 0.532 Pa RMS in both cases. The six- and 24-block GPU primitive
+fields matched the previous FP32 solver bitwise after three steps. The
+two-process Gloo pressure-pulse run matched the six-local-panel result bitwise
+after one full RK3 step. The independent rotation tests passed for CPU and
+CUDA in both precisions. The FP32 strip-budget oracle matched the dense-mask
+register within its FP64 summation tolerance.
+
+Strict CUDA graph replay matched eager execution bitwise after each of ten
+steps in all four capture cases. The CPU precision suite passed 41/41 tests
+and the targeted release suite passed 7/7. Both register-monitor and
+seam-cache tests passed. The host and CUDA native libraries are a matched
+build. The exchange payload, Python API, YAML and restart formats are
+compatible with the previous draft. Timing and validation used the following
+commands.
+
+```sh
+python examples/jw06.py --resolution 48 --mode fp32 --device cuda --execution cuda-graph --warmup 10 --steps 100 --dt 1
+python examples/jw06.py --resolution 96 --mode fp32 --device cuda --execution cuda-graph --warmup 10 --steps 100 --dt 1
+python tests/bench_jw06.py --resolution 48
+python tests/bench_jw06.py --resolution 96
+python tests/test_jw06.py --device cuda --subdivide 2
+python tests/test_cubed_sphere_cell_volume.py --device cuda --split-precision float32
+python tests/test_cubed_sphere_capture.py
+python tests/run_jw06_science.py --device cuda --seconds 120
+python tests/run_jw06_science.py --device cuda --seconds 120 --balanced
+env PYTHONPATH=/tmp/jw06-python:/tmp/snapy-cv.yhXZqv/packages DYLD_LIBRARY_PATH=/tmp/snapy-mailbox-compare/build/lib GLOO_SOCKET_IFNAME=lo0 ctest --test-dir /tmp/snapy-mailbox-compare/build -L 'fp32-foundations|fp32-compute' -j2 --output-on-failure
+```
+
 ## FP32 horizontal face states
 
 The cubed-sphere FP32 solver keeps density, velocities, and species in FP32
@@ -326,16 +421,17 @@ used the same Python binding and deck. Median C48 time fell from 14.879 s to
 use the saved pre-optimization libraries and the production build of
 `8bc11ceb`.
 
-| One C48/L26 RK3 step, dart10 GPU 1 | Conventional FP64 | Initial split FP32 | FP32 after radial optimization | FP32 after copy optimization | FP32 with horizontal face states |
-|---|---:|---:|---:|---:|---:|
-| HLLC, summed kernel-ms | 7.78 | 1.88 | 1.90 | 1.92 | 1.94 |
-| Radial reference, summed kernel-ms | 15.91 | 41.72 | 10.53 | 11.00 | 10.92 |
-| ATen copies, summed kernel-ms | 13.90 | 33.97 | 30.48 | 29.01 | 28.26 |
-| GPU kernel executions | 18,932 | 23,996 | 22,862 | 23,006 | 23,642 |
+| One C48/L26 RK3 step, dart10 GPU 1 | Conventional FP64 | Initial split FP32 | FP32 after radial optimization | FP32 after copy optimization | FP32 with horizontal face states | Fused rotation and panel strips (FP32) |
+|---|---:|---:|---:|---:|---:|---:|
+| HLLC, summed kernel-ms | 7.78 | 1.88 | 1.90 | 1.92 | 1.94 | 1.83 |
+| Radial reference, summed kernel-ms | 15.91 | 41.72 | 10.53 | 11.00 | 10.92 | 10.72 |
+| ATen copies, summed kernel-ms | 13.90 | 33.97 | 30.48 | 29.01 | 28.26 | 22.62 |
+| GPU kernel executions | 18,932 | 23,996 | 22,862 | 23,006 | 23,642 | 22,298 |
 
-The first three columns are individual traces. The last two are medians from
+The first three columns are individual traces. The next two are medians from
 five alternating trace pairs comparing the copy optimization (`ab2575bf`)
-with the horizontal face change (`93442c8a`). Every trace covers one warmed
+with the horizontal face change (`93442c8a`). The last column gives the median
+of five traces of the combined solver (`9a8f326f`). Every trace covers one warmed
 step with 18 radial evaluations and 54 HLLC solves. Kernel times sum work
 across six overlapping block streams. With profiling disabled, the horizontal
 change reduced C48 wall time by 4.7% across nine paired runs.
