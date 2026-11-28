@@ -658,10 +658,12 @@ TEST_P(DeviceTest, horizontal_flux_rounds_each_contravariant_component) {
       torch::arange(5 * nc1 * nc2 * nc3, opt).sin().reshape({5, nc3, nc2, nc1});
   for (int dim : {2, 3}) {
     auto actual = input.clone();
+    auto version = actual._version();
     if (dim == 2)
       coord.flux2global2_(actual);
     else
       coord.flux2global3_(actual);
+    EXPECT_GT(actual._version(), version);
     auto y = input[IVY], z = input[IVZ];
     auto intermediate = torch::empty_like(input.narrow(0, IVY, 2));
     if (dim == 2) {
@@ -678,6 +680,18 @@ TEST_P(DeviceTest, horizontal_flux_rounds_each_contravariant_component) {
     auto expected = input.clone();
     expected[IVY] = intermediate[0] + intermediate[1] * coord.g23;
     expected[IVZ] = intermediate[1] + intermediate[0] * coord.g23;
+    EXPECT_TRUE(torch::equal(actual, expected)) << dim;
+
+    actual = input.clone();
+    if (dim == 2) {
+      coord.prim2local2_(actual);
+      expected[IVY] = (1. / coord.gi22.sqrt()) * y;
+      expected[IVZ] = (coord.g23 / coord.g33.sqrt()) * y + coord.g33.sqrt() * z;
+    } else {
+      coord.prim2local3_(actual);
+      expected[IVY] = coord.g22.sqrt() * y + (coord.g23 / coord.g22.sqrt()) * z;
+      expected[IVZ] = (1. / coord.gi33.sqrt()) * z;
+    }
     EXPECT_TRUE(torch::equal(actual, expected)) << dim;
   }
 }

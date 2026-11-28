@@ -301,6 +301,12 @@ class FluxRegister {
   //! "reconcile.x1" (dim 1) or "reconcile.panel" (dims 2, 3).
   void replace(int dim, torch::Tensor const& faces, torch::Tensor const& peer,
                SeamRule rule);
+  //! Copy the owner's mapped total and kept rows onto a single panel edge.
+  //! weights holds one wide face area per total element, in strip order.
+  void replace_panel_strip(int dim,
+                           at::ArrayRef<at::indexing::TensorIndex> strip,
+                           torch::Tensor const& peer,
+                           torch::Tensor const& weights);
   //! the kept parts of dim, by part name, in RegisterRequest::keep order
   std::vector<std::string> const& kept_parts(int dim) const {
     return _kept[dim - 1];

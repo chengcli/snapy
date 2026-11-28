@@ -278,9 +278,10 @@ struct Seam {
   MeshBlock block;
   int nvar;
   Seam() : block(bubble(vars)), nvar(block->phydro->peos->nvar()) {}
-  FluxRegister make(RegisterRequest const& req, int seed) {
+  FluxRegister make(RegisterRequest const& req, int seed,
+                    std::string const& precision = "float64") {
     FluxRegister reg;
-    reg.reset(block->pcoord.get(), PrecisionPolicy("float64"), nvar, req);
+    reg.reset(block->pcoord.get(), PrecisionPolicy(precision), nvar, req);
     torch::manual_seed(seed);
     for (int d : {1, 2}) reg.total(d).copy_(torch::randn_like(reg.total(d)));
     for (auto& [key, part] : reg.parts()) part.copy_(torch::randn_like(part));
@@ -410,6 +411,42 @@ TEST(FluxRegister, replace_owner_copy_takes_the_peer_on_the_mask) {
   EXPECT_THROW(
       plain.replace(2, faces, plain.total(2).clone(), SeamRule::owner_copy),
       c10::Error);
+}
+
+// Two opposite, noncontiguous panel strips. Both totals and kept components
+// must match the dense mask, and only the total contributes to the budget.
+TEST(FluxRegister, panel_strips_match_the_dense_owner_copy) {
+  using at::indexing::Slice;
+  Seam s;
+  RegisterRequest req;
+  req.keep = {"riemann.central@2"};
+  auto dense = s.make(req, 3, "float32"), sparse = s.make(req, 3, "float32"),
+       owner = s.make(req, 7, "float32");
+  auto batch = std::make_shared<WallBatch>();
+  sparse.set_wall_batch(batch);
+  auto t = dense.total(2);
+  auto peer = s.peer(owner, 2);
+  auto mask = torch::zeros(t.sizes().slice(1), torch::kBool);
+  s.stage(dense);
+  s.stage(sparse);
+  auto area = s.area(2, dense).unsqueeze(0).expand_as(t);
+  for (int plane : {3, 30}) {
+    std::vector<at::indexing::TensorIndex> ix{Slice(), Slice(), plane,
+                                              Slice(3, 32)};
+    mask.unsqueeze(0).index(ix).fill_(true);
+    sparse.replace_panel_strip(2, ix, peer.index(ix),
+                               area.index(ix).contiguous().reshape({-1}));
+  }
+  dense.replace(2, mask, peer, SeamRule::owner_copy);
+  EXPECT_TRUE(torch::equal(sparse.total(2), dense.total(2)));
+  EXPECT_TRUE(torch::equal(sparse.kept(2, "riemann.central"),
+                           dense.kept(2, "riemann.central")));
+  batch->flush();
+  sparse.end_stage(1.);
+  dense.end_stage(1.);
+  EXPECT_LE(rel(sparse.monitor().amounts("reconcile.panel"),
+                dense.monitor().amounts("reconcile.panel")),
+            1.e-14);
 }
 
 TEST(FluxRegister, apply_prescribed_writes_the_value_and_books_the_change) {

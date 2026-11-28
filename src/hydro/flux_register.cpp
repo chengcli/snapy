@@ -601,6 +601,37 @@ void FluxRegister::overwrite_(int dim, std::string const& name,
     _monitor.book(name, (delta * w.view(delta.sizes())).sum({1, 2, 3}));
 }
 
+void FluxRegister::replace_panel_strip(
+    int dim, at::ArrayRef<at::indexing::TensorIndex> strip,
+    torch::Tensor const& peer, torch::Tensor const& weights) {
+  auto own = slot(dim, "reconcile.panel").index(strip);
+  auto const& kept = _kept[dim - 1];
+  int64_t nvar = own.size(0);
+  TORCH_CHECK(
+      peer.dim() == 3 && own.dim() == 3 &&
+          peer.sizes().slice(1) == own.sizes().slice(1) &&
+          peer.size(0) == nvar * static_cast<int64_t>(1 + kept.size()) &&
+          peer.scalar_type() == own.scalar_type() &&
+          peer.device() == own.device() && weights.device() == own.device() &&
+          weights.scalar_type() == PrecisionPolicy::wide(own.device()) &&
+          weights.dim() == 1 && weights.numel() == own.numel(),
+      "[FluxRegister] incompatible panel strip, peer rows or weights");
+  auto after = peer.narrow(0, 0, nvar);
+  auto delta = after.to(weights.scalar_type()) - own.to(weights.scalar_type());
+  own.copy_(after);
+  for (size_t k = 0; k < kept.size(); ++k)
+    _parts.at(kept[k] + "@" + std::to_string(dim))
+        .index(strip)
+        .copy_(peer.narrow(0, nvar * (k + 1), nvar));
+  _written[dim - 1] = true;
+  if (_wall_batch)
+    _wall_batch->push(delta.reshape({-1}), weights, &_monitor,
+                      _monitor.amount_index("reconcile.panel"), nvar);
+  else
+    _monitor.book("reconcile.panel",
+                  (delta * weights.view(own.sizes())).sum({1, 2}));
+}
+
 void FluxRegister::replace(int dim, torch::Tensor const& faces,
                            torch::Tensor const& peer, SeamRule rule) {
   auto t = slot(dim, "replace");

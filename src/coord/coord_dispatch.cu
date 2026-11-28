@@ -39,6 +39,25 @@ void call_coord_vec_raise_cuda(at::TensorIterator& iter) {
   });
 }
 
+void call_cs_face_rotate_cuda(at::TensorIterator& iter, bool lower) {
+  at::cuda::CUDAGuard guard(iter.device());
+  if (!iter.can_use_32bit_indexing()) {
+    for (auto& sub : iter.with_32bit_indexing()) call_cs_face_rotate_cuda(sub, lower);
+    return;
+  }
+  if (!iter.numel()) return;
+  native::gpu_kernel<6>(iter, [=] GPU_LAMBDA(char* const data[6],
+                                             unsigned int offsets[6]) {
+    auto metric = [&](int k) {
+      return *reinterpret_cast<const double*>(data[k] + offsets[k]);
+    };
+    auto& n = *reinterpret_cast<float*>(data[0] + offsets[0]);
+    auto& t = *reinterpret_cast<float*>(data[1] + offsets[1]);
+    rotate_face_components(n, t, metric(2), metric(3), metric(4),
+                           metric(5), lower);
+  });
+}
+
 void call_cs_matrix_vec_cuda(at::TensorIterator& iter) {
   at::cuda::CUDAGuard device_guard(iter.device());
 
@@ -72,6 +91,7 @@ REGISTER_CUDA_DISPATCH(call_coord_vec_lower,
                        &snap::call_coord_vec_lower_cuda);
 REGISTER_CUDA_DISPATCH(call_coord_vec_raise,
                        &snap::call_coord_vec_raise_cuda);
+REGISTER_CUDA_DISPATCH(call_cs_face_rotate, &snap::call_cs_face_rotate_cuda);
 REGISTER_CUDA_DISPATCH(call_cs_matrix_vec,
                        &snap::call_cs_matrix_vec_cuda);
 

@@ -1,5 +1,6 @@
 // torch
 #include <ATen/TensorIterator.h>
+#include <torch/csrc/autograd/VariableTypeUtils.h>
 
 // snap
 #include <snap/snap.h>
@@ -362,6 +363,46 @@ void GnomonicEquiangleImpl::prim2local1_(torch::Tensor const& w) const {
   w[IVZ] *= sin_theta;
 }
 
+// The mixed-precision path keeps the metric in FP64, and rounds the
+// contravariant flux components to FP32 before lowering the index.
+static void rotate_face_rows(torch::Tensor n, torch::Tensor t,
+                             torch::Tensor const& nscale,
+                             torch::Tensor const& shear,
+                             torch::Tensor const& tscale,
+                             torch::Tensor const& cosine = {}) {
+  bool gradients =
+      torch::GradMode::is_enabled() &&
+      (n.requires_grad() || nscale.requires_grad() || shear.requires_grad() ||
+       tscale.requires_grad() || (cosine.defined() && cosine.requires_grad()));
+  if (!gradients && n.scalar_type() == torch::kFloat32 &&
+      nscale.scalar_type() == torch::kFloat64 && (n.is_cpu() || n.is_cuda())) {
+    auto iter = at::TensorIteratorConfig()
+                    .resize_outputs(false)
+                    .check_all_same_dtype(false)
+                    .add_output(n)
+                    .add_output(t)
+                    .add_input(nscale)
+                    .add_input(shear)
+                    .add_input(tscale)
+                    .add_input(cosine.defined() ? cosine : shear)
+                    .build();
+    // The dispatch stub writes both views directly, bypassing ATen copy_.
+    torch::autograd::increment_version(n);
+    torch::autograd::increment_version(t);
+    at::native::call_cs_face_rotate(n.device().type(), iter, cosine.defined());
+    return;
+  }
+  auto tf = (shear * n + tscale * t).to(t.scalar_type());
+  auto nf = (nscale * n).to(n.scalar_type());
+  if (cosine.defined()) {
+    n.copy_(nf + tf * cosine);
+    t.copy_(tf + nf * cosine);
+  } else {
+    t.copy_(tf);
+    n.copy_(nf);
+  }
+}
+
 void GnomonicEquiangleImpl::prim2local2_(torch::Tensor const& w) const {
   _set_face2_metric();
 
@@ -375,8 +416,7 @@ void GnomonicEquiangleImpl::prim2local2_(torch::Tensor const& w) const {
   auto T33 = g33.sqrt();
 
   // Transform projected velocities
-  w[IVZ] = T32 * uu2 + T33 * uu3;
-  w[IVY] = T22 * uu2;
+  rotate_face_rows(uu2, uu3, T22, T32, T33);
 }
 
 void GnomonicEquiangleImpl::prim2local3_(torch::Tensor const& w) const {
@@ -392,8 +432,7 @@ void GnomonicEquiangleImpl::prim2local3_(torch::Tensor const& w) const {
   auto T33 = 1.0 / gi33.sqrt();
 
   // Transform projected velocities
-  w[IVY] = T22 * uu2 + T23 * uu3;
-  w[IVZ] = T33 * uu3;
+  rotate_face_rows(uu3, uu2, T33, T23, T22);
 }
 
 // de-orthonormal and transforms to covariant form
@@ -423,13 +462,7 @@ void GnomonicEquiangleImpl::flux2global2_(torch::Tensor const& flux) const {
   auto T32 = -gi22.sqrt() * g23 / g33;
   auto T33 = 1.0 / g33.sqrt();
 
-  // Round both contravariant rows to flux precision before lowering them.
-  auto ty = (T22 * txy).to(flux.scalar_type());
-  auto tz = (T32 * txy + T33 * txz).to(flux.scalar_type());
-
-  // Transform to covariant fluxes
-  flux[IVY] = ty + tz * cosine_face2_kj.narrow(1, 0, options->nc2());
-  flux[IVZ] = tz + ty * cosine_face2_kj.narrow(1, 0, options->nc2());
+  rotate_face_rows(txy, txz, T22, T32, T33, g23);
 }
 
 // de-orthonormal and transforms to covariant form
@@ -445,13 +478,7 @@ void GnomonicEquiangleImpl::flux2global3_(torch::Tensor const& flux) const {
   auto T23 = -g23 / g22 * gi33.sqrt();
   auto T33 = gi33.sqrt();
 
-  // Round both contravariant rows to flux precision before lowering them.
-  auto ty = (T22 * txy + T23 * txz).to(flux.scalar_type());
-  auto tz = (T33 * txz).to(flux.scalar_type());
-
-  // Transform to covariant fluxes
-  flux[IVY] = ty + tz * cosine_face3_kj.narrow(0, 0, options->nc3());
-  flux[IVZ] = tz + ty * cosine_face3_kj.narrow(0, 0, options->nc3());
+  rotate_face_rows(txz, txy, T33, T23, T22, g23);
 }
 
 torch::Tensor GnomonicEquiangleImpl::forward(torch::Tensor prim,
