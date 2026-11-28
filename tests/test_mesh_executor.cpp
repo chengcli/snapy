@@ -109,8 +109,7 @@ class BlockedCall {
   }
 
   bool registered() {
-    return registered_future_.wait_for(kWakeBound) ==
-           std::future_status::ready;
+    return registered_future_.wait_for(kWakeBound) == std::future_status::ready;
   }
 
   // whether the call returned by the deadline
