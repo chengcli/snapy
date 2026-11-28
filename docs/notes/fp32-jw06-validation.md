@@ -326,17 +326,19 @@ used the same Python binding and deck. Median C48 time fell from 14.879 s to
 use the saved pre-optimization libraries and the production build of
 `8bc11ceb`.
 
-| One traced C48 RK3 step, dart10 GPU 1 | Conventional FP64 | Previous FP32 | Optimized FP32 |
-|---|---:|---:|---:|
-| Kernel executions | 18,932 | 23,996 | 22,862 |
-| Radial reference, summed kernel-ms | 15.91 | 41.72 | 10.53 |
-| HLLC, summed kernel-ms | 7.78 | 1.88 | 1.90 |
-| ATen copies, summed kernel-ms | 13.90 | 33.97 | 30.48 |
+| One C48/L26 RK3 step, dart10 GPU 1 | Conventional FP64 | Initial split FP32 | FP32 after radial optimization | FP32 after copy optimization | FP32 with horizontal face states |
+|---|---:|---:|---:|---:|---:|
+| HLLC, summed kernel-ms | 7.78 | 1.88 | 1.90 | 1.92 | 1.94 |
+| Radial reference, summed kernel-ms | 15.91 | 41.72 | 10.53 | 11.00 | 10.92 |
+| ATen copies, summed kernel-ms | 13.90 | 33.97 | 30.48 | 29.01 | 28.26 |
+| GPU kernel executions | 18,932 | 23,996 | 22,862 | 23,006 | 23,642 |
 
-All three traces contain 18 radial evaluations and 54 HLLC solves. The largest
-reduction came from the radial operator. Kernel times are summed across
-overlapping block streams. The gate measures synchronized wall time with
-profiling disabled.
+The first three columns are individual traces. The last two are medians from
+five alternating trace pairs comparing the copy optimization (`ab2575bf`)
+with the horizontal face change (`93442c8a`). Every trace covers one warmed
+step with 18 radial evaluations and 54 HLLC solves. Kernel times sum work
+across six overlapping block streams. With profiling disabled, the horizontal
+change reduced C48 wall time by 4.7% across nine paired runs.
 
 | Peak CUDA allocation after warm-up, MiB | Conventional FP64 | Previous FP32 | Optimized FP32 |
 |---|---:|---:|---:|
