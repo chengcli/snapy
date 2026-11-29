@@ -99,7 +99,8 @@ void Conversion::forward(torch::Tensor averages, torch::Tensor const& w,
   good &= ok(w, true);
   w.add_(lap(w0));
   w.copy_(torch::where(good, w, w0));
-  if (trips.defined()) trips.add_(good.logical_not().sum());
+  fallback_ = good.logical_not();
+  if (trips.defined()) trips.add_(fallback_.sum());
 }
 
 torch::Tensor Conversion::horizontal_input(torch::Tensor const& w) const {
