@@ -2,7 +2,7 @@
 
 This experiment compares Snapy with the Cartesian shock problem in Wang (2025). It also measures the standard Snapy hydro integrator on the same initial data. The controlled precision comparison uses Snapy's ideal-gas EOS, piecewise linear reconstruction (PLM) and HLLC solver in both directions. [Wang, §IV.3, Figure 9 and Table 1](https://arxiv.org/html/2501.02317v2#S4.SS3)
 
-At 4096 × 1024 the standalone Cartesian mixed-precision driver ran **1.82× faster than its FP64 control**. The production mixed-precision path ran **1.05× faster than production FP64** at that resolution. After 6,554 steps to t = 0.2 the standalone driver's relative L1 density difference was **0.00161%**, with a **3.51%** peak near the initial shock foot. Wang reported a peak of approximately 1% or less. [Wang, §IV.3](https://arxiv.org/html/2501.02317v2#S4.SS3)
+At 4096 × 1024 the standalone Cartesian mixed-precision driver ran **1.82× faster than its FP64 control**. The production comparison below times full RK2 steps with the moving boundary and matched pressure and redo settings. After 6,554 steps to t = 0.2 the standalone driver's relative L1 density difference was **0.00161%**, with a **3.51%** peak near the initial shock foot. Wang reported a peak of approximately 1% or less. [Wang, §IV.3](https://arxiv.org/html/2501.02317v2#S4.SS3)
 
 ## One-GPU performance
 
@@ -46,16 +46,41 @@ the separate background-gradient calculation. Set `integration.redo` to
 timestep and computes endpoint diagnostics from conserved variables, so it
 can also skip the final primitive refresh when there are no configured outputs.
 
-| Pressure in the face flux | Redo | ms per RK2 step | Speedup |
-|---|---|---:|---:|
-| Perturbation | On | 168.53 | 1.00× |
-| Perturbation | Off | 156.55 | 1.08× |
-| Total | On | 116.55 | 1.45× |
-| Total | Off | 105.11 | 1.60× |
+| Total-pressure flux, 4096 × 1024 | Conventional FP64 | Production mixed | FP32 / FP64 speedup | Mixed wins |
+|---|---:|---:|---:|---:|
+| Redo on | 177.46 ms | 117.81 ms | **1.51×** | 6/6 |
+| Redo off | 166.76 ms | 105.76 ms | **1.58×** | 6/6 |
 
-These are medians of three runs per setting at 4096 × 1024 on dart10 GPU 0,
-with strict CUDA graph execution, six warm-up steps and 30 measured steps.
-Each run captured twice and replayed 72 times, including warm-up.
+These are median wall-clock milliseconds per complete production RK2 step
+at `14f93ae9` on dart10 GPU 0 (Quadro RTX 4000). Six rounds timed each of six
+configurations once. Each configuration occupied every position in the run
+order once. One 4096 × 1024 block ran six warm-up steps and 30 timed steps.
+Each run recorded two captures and 72 replays under strict CUDA graph execution.
+
+With the default split pressure, mixed took 170.07 ms with redo on and
+158.16 ms with redo off. With redo on, using total pressure instead
+reduced mixed wall time by 30.7%. Turning redo off then
+saved a further 12.05 ms per step. Together the switches gave 1.61×
+within mixed precision. The earlier 1.05× production speedup compared
+split-pressure mixed with conventional FP64 in eager mode.
+
+To reproduce the GPU comparison, copy `examples/double_mach.yaml`, set
+`integration.execution` to `cuda-graph`, `integration.execution-strict` to
+`true`, and specify `integration.redo` and `dynamics.perturbation-flux`.
+For each setting, run the commands below from the build's tests directory.
+The FP64 control uses total pressure throughout. For the two extra
+split-pressure samples, run just the mixed command with the split enabled.
+
+```sh
+../bin/double_mach.release "$deck" cuda mesh-fp64 1024 30 6 1024
+../bin/double_mach.release "$deck" cuda mesh-fp32 1024 30 6 1024
+```
+
+On the Apple M1 Max, a 1024 × 256 block used four Torch threads in eager mode.
+With redo on, FP64 took 52.71 ms/step and mixed took 42.97 ms/step (1.23×).
+With redo off they took 50.92 and 39.74 ms/step (1.28×). Mixed won all four
+pairs with each setting. Use the two commands above with `cpu`, `256 30 6 256`,
+an eager deck, and `OMP_NUM_THREADS=4 MKL_NUM_THREADS=4` to reproduce.
 
 At 1024 × 256, both mixed configurations completed 1,639 steps to t = 0.2.
 Against the production FP64 density field, the relative L1 error was
@@ -148,8 +173,9 @@ The mixed driver widens the shared face flux before forming the conservative dif
 
 The production `mesh-fp32` mode now uses the mixed column of this table. Its
 density and energy are FP64 anomalies relative to the uniform upstream gas.
-It uses Snapy's perturbation-flux pressure gauge, the dry limit of its
-ideal-moist EOS and the production boundary, RK and step-acceptance code.
+It uses the dry limit of Snapy's ideal-moist EOS and the production boundary
+and RK code. The shock deck defaults to split pressure and step acceptance.
+The total-pressure and redo switches select the other production controls.
 The controlled `mixed` driver evolves total conserved variables.
 
 ## Reproduce

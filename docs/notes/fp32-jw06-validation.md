@@ -27,6 +27,44 @@ gave 9.45e−5 and 9.28e−5 Pa in the same short comparison. Reproduce the two
 checks with `python tests/run_jw06_science.py --device cuda --seconds 120`
 and the same command with `--balanced`.
 
+### Production speed gate at `14f93ae9`
+
+Each row compares two precision policies of the same binary. Both used
+six panels, 26 levels, a 1 s timestep, ten warm-ups and 100 timed RK3 steps.
+FP32 retained split pressure, the FP64 vertical reference, wide conserved
+accumulation and the usual acceptance checks. Speedups divide the FP64
+median wall time by the mixed median over nine alternating pairs.
+
+| Grid and device | Conventional FP64 | Production mixed | FP32 / FP64 speedup | Mixed wins |
+|---|---:|---:|---:|---:|
+| C48/L26, dart10 GPU 0 | 10.576 s | 7.290 s | **1.45×** | 9/9 |
+| C96/L26, dart11 GPU 1 | 38.739 s | 26.015 s | **1.49×** | 9/9 |
+| C48/L26, Apple M1 Max CPU | 19.752 s | 18.851 s | **1.05×** | 9/9 |
+
+```sh
+python tests/bench_jw06.py --device cuda --resolution 48
+python tests/bench_jw06.py --device cuda --resolution 96
+python tests/bench_jw06.py --device cpu --execution eager --resolution 48
+```
+
+The 24-block short JW06 run passed on CPU and CUDA, including bitwise
+decomposition agreement. Maximum three-step pressure differences from
+conventional FP64 were 2.38e−6 Pa on CPU and 2.99e−6 Pa on CUDA.
+The 120 s balanced and disturbed CUDA runs reproduced the RMS errors above.
+Eight targeted CPU CTests and four CUDA-build CTests passed. The CPU restart
+check also exercised reading older FP32 checkpoints into wide conserved storage.
+
+```sh
+python tests/test_jw06.py --device cuda --subdivide 2
+python tests/run_jw06_science.py --device cuda --seconds 120
+python tests/run_jw06_science.py --device cuda --seconds 120 --balanced
+ctest --test-dir /tmp/snapy-mailbox-compare/build --timeout 120 -R '^(test_double_mach|test_(redo_causes|stage_segments|cubed_sphere_seams|check_redo_parallel)\.release|test_(jw06_subdivided|fp32_policy)_python)$' --output-on-failure
+ctest --test-dir /tmp/snapy-mailbox-compare/build -R '^test_fp32_restart_python$' --output-on-failure
+ctest --test-dir /tmp/snapy-wang.bn37SK/native -R '^(test_double_mach_cuda|test_(stage_segments|redo_causes|cubed_sphere_seams)\.release)$' --output-on-failure
+```
+
+### Earlier C48 accumulation comparison
+
 Each timing below covers 100 accepted C48/L26 RK3 steps at a 1 s timestep,
 after ten warm-ups. The GPU ran nine rotating rounds of the three policies
 on dart11 GPU 1 (Quadro RTX 4000). GPU process sampling every two seconds
