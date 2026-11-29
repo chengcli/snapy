@@ -644,6 +644,43 @@ TEST_P(DeviceTest, flux_projection3) {
   EXPECT_TRUE(torch::allclose(prim, prim_ori));
 }
 
+TEST_P(DeviceTest, radial_face_rotations_match_wide_metric_on_strided_rows) {
+  auto block =
+      MeshBlock(MeshBlockOptionsImpl::from_yaml("test_coordinate.yaml"));
+  block->to(device, torch::kFloat64);
+  auto& coord = dynamic_cast<GnomonicEquiangleImpl&>(*block->pcoord);
+  auto n1 = coord.options->nc1(), n2 = coord.options->nc2();
+  auto n3 = coord.options->nc3();
+  auto opt = torch::TensorOptions().dtype(dtype).device(device);
+  auto storage = torch::arange(5 * n1 * n2 * n3 * 2, opt)
+                     .sin()
+                     .reshape({5, n3, n2, 2 * n1});
+  auto input = storage.slice(-1, 0, 2 * n1, 2);
+  auto y = input[IVY], z = input[IVZ];
+  auto cosine = coord.cosine_cell_kj, sine = coord.sine_cell_kj;
+  for (bool inverse : {false, true}) {
+    auto backing = storage.clone();
+    auto actual = backing.slice(-1, 0, 2 * n1, 2);
+    auto expected = input.clone();
+    auto version = actual._version();
+    if (inverse) {
+      auto tz = z / sine;
+      auto ty = y - tz * cosine;
+      expected[IVY] = ty + tz * cosine;
+      expected[IVZ] = tz + ty * cosine;
+      coord.flux2global1_(actual);
+    } else {
+      expected[IVY] = y + z * cosine;
+      expected[IVZ] = z * sine;
+      coord.prim2local1_(actual);
+    }
+    EXPECT_TRUE(torch::equal(actual, expected)) << inverse;
+    EXPECT_TRUE(torch::equal(backing.slice(-1, 1, 2 * n1, 2),
+                             storage.slice(-1, 1, 2 * n1, 2)));
+    EXPECT_GT(actual._version(), version);
+  }
+}
+
 // Mixed-precision geometry rounds the local-to-contravariant result into
 // the flux dtype before lowering the index. Exercise both horizontal faces.
 TEST_P(DeviceTest, horizontal_flux_rounds_each_contravariant_component) {

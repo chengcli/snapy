@@ -1,6 +1,7 @@
 // torch
 #include <ATen/TensorIterator.h>
 #include <torch/csrc/autograd/VariableTypeUtils.h>
+#include <torch/csrc/autograd/functions/utils.h>
 
 // snap
 #include <snap/snap.h>
@@ -355,10 +356,37 @@ void GnomonicEquiangleImpl::_set_face3_metric() const {
   gi33.set_(1. / (sin_theta * sin_theta));
 }
 
+// A radial face uses the cell's angular metric. Keep the projection and its
+// inverse in wide registers and round only the two final FP32 components.
+static bool rotate_radial_rows(torch::Tensor const& state,
+                               torch::Tensor const& cosine,
+                               torch::Tensor const& sine, bool inverse) {
+  if (!(state.is_cuda() || state.is_cpu()) ||
+      state.scalar_type() != torch::kFloat32 ||
+      cosine.scalar_type() != torch::kFloat64 ||
+      sine.scalar_type() != torch::kFloat64 ||
+      torch::autograd::compute_requires_grad(state, cosine, sine))
+    return false;
+  auto y = state[IVY], z = state[IVZ];
+  auto iter = at::TensorIteratorConfig()
+                  .resize_outputs(false)
+                  .check_all_same_dtype(false)
+                  .add_output(y)
+                  .add_output(z)
+                  .add_input(cosine)
+                  .add_input(sine)
+                  .build();
+  at::native::call_cs_radial_rotate(state.device().type(), iter, inverse);
+  torch::autograd::increment_version(y);
+  torch::autograd::increment_version(z);
+  return true;
+}
+
 void GnomonicEquiangleImpl::prim2local1_(torch::Tensor const& w) const {
   auto cos_theta = cosine_cell_kj;
   auto sin_theta = sine_cell_kj;
 
+  if (rotate_radial_rows(w, cos_theta, sin_theta, false)) return;
   w[IVY] += w[IVZ] * cos_theta;
   w[IVZ] *= sin_theta;
 }
@@ -441,6 +469,7 @@ void GnomonicEquiangleImpl::flux2global1_(torch::Tensor const& flux) const {
   auto sin_theta = sine_cell_kj;
 
   // Extract contravariant fluxes
+  if (rotate_radial_rows(flux, cos_theta, sin_theta, true)) return;
   auto tz = flux[IVZ] / sin_theta;
   auto ty = flux[IVY] - tz * cos_theta;
 
