@@ -4,6 +4,48 @@ The case uses a reflecting spherical shell from 113 m to 30 km above the JW06 re
 
 The benchmark uses the dry ideal-moist EOS, HLLC, WENO5, RK3, constant gravity and traditional Coriolis forcing. All six panels run on one device in one process. FP64 uses conventional total-state fluxes. FP32 uses anomaly storage and split fluxes. Both use the same physical options, timestep and accepted-step checks.
 
+## FP64 conserved accumulation with FP32 face fluxes
+
+The production mixed policy stores FP64 anomalies and uses FP64 area-weighted
+flux differences and RK updates. The vertical reference kernel reads those
+anomalies directly and evaluates the paired hydrostatic reconstruction in FP64.
+The Cartesian shock accuracy comparison uses the same production policy.
+[Double Mach reflection](double-mach-reflection.md)
+
+In the six-panel CUDA rest test, the maximum speed divided by sound speed was
+4.16e−11 after 20 cycles. A pressure pulse smaller than one FP32 spacing of
+the background crossed the panel boundary with 6.79e−8 relative error against
+the FP64 pulse response. The short C16/L8 JW06 comparison passed on six and
+24 blocks, including bitwise agreement between CUDA graph replay and eager
+mixed-precision evolution.
+
+At 120 simulated seconds on dart10, the C48/L26 lowest-cell pressure differed
+from conventional FP64 by 1.676e−5 Pa RMS for the disturbed jet and
+1.682e−5 Pa for the balanced jet. The corresponding FP64 C48–C96 resolution
+differences were 0.5320 and 0.5319 Pa RMS. The earlier FP32-storage policy
+gave 9.45e−5 and 9.28e−5 Pa in the same short comparison. Reproduce the two
+checks with `python tests/run_jw06_science.py --device cuda --seconds 120`
+and the same command with `--balanced`.
+
+Each timing below covers 100 accepted C48/L26 RK3 steps at a 1 s timestep,
+after ten warm-ups. The GPU ran nine rotating rounds of the three policies
+on dart11 GPU 1 (Quadro RTX 4000). GPU process sampling every two seconds
+observed only the benchmark jobs on dart11. The CPU ran nine alternating
+pairs on the Apple M1 Max. Times are medians.
+
+| C48/L26 | Conventional FP64 | Previous production FP32 | New mixed policy | FP64 time / new time |
+|---|---:|---:|---:|---:|
+| CUDA graph replay | 11.954 s | 8.279 s | 8.688 s | 1.38× |
+| CPU eager | 19.744 s | — | 18.996 s | 1.04× |
+
+The new policy beat conventional FP64 in all nine pairs on each device.
+On CUDA it took 4.9% more time than the previous FP32 policy. Median
+peak allocation after warm-up was 334.0 MiB for new mixed precision,
+325.8 MiB for the previous policy and 350.2 MiB for conventional FP64.
+The standard two-policy gate runs with
+`python tests/bench_jw06.py --device cuda --resolution 48`. The CPU command
+is `python tests/bench_jw06.py --device cpu --execution eager --resolution 48`.
+
 ## FP32 traditional Coriolis, direct dry face thermodynamics and radial rotation
 
 These measurements compare `471d98c4` with `59da471c`.
@@ -648,8 +690,8 @@ change reduced C48 wall time by 4.7% across nine paired runs.
 | C48/L26 | 462.1 | 467.3 | 469.8 |
 | C96/L26 | 1,572.7 | 1,639.0 | 1,631.6 |
 
-The split solver stores conserved fields in FP32 and retains FP64 reference
-fields and work buffers. Its measured peak allocation exceeded conventional
+The split solver on those revisions stored conserved fields in FP32 and kept
+FP64 reference fields and work buffers. Its peak allocation exceeded conventional
 FP64 at both sizes.
 
 Additional C48 controls on dart10 GPU 1 took 17.30 s for split FP64 with

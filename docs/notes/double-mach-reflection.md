@@ -2,7 +2,7 @@
 
 This experiment compares Snapy with the Cartesian shock problem in Wang (2025). It also measures the standard Snapy hydro integrator on the same initial data. The controlled precision comparison uses Snapy's ideal-gas EOS, piecewise linear reconstruction (PLM) and HLLC solver in both directions. [Wang, §IV.3, Figure 9 and Table 1](https://arxiv.org/html/2501.02317v2#S4.SS3)
 
-At 4096 × 1024 the Wang-style mixed solver ran **1.82× faster than its FP64 control**. After 6,554 steps to t = 0.2 its relative L1 density difference was **0.00161%**, with a **3.51%** peak near the initial shock foot. Wang reported a peak of approximately 1% or less. [Wang, §IV.3](https://arxiv.org/html/2501.02317v2#S4.SS3)
+At 4096 × 1024 the standalone Cartesian mixed-precision driver ran **1.82× faster than its FP64 control**. The production mixed-precision path ran **1.05× faster than production FP64** at that resolution. After 6,554 steps to t = 0.2 the standalone driver's relative L1 density difference was **0.00161%**, with a **3.51%** peak near the initial shock foot. Wang reported a peak of approximately 1% or less. [Wang, §IV.3](https://arxiv.org/html/2501.02317v2#S4.SS3)
 
 ## One-GPU performance
 
@@ -16,7 +16,26 @@ Throughput is in millions of interior cell updates per second. Each cell update 
 
 The Snapy rates are medians of six 100-step runs after ten warm-up steps, covering all six orders of the three modes on dart10 GPU 0. The ranges were 27.90–32.97 (FP64), 48.33–59.61 (mixed) and 84.12–84.27 (FP32). The clock brackets the time loop with CUDA synchronization and excludes initialization, field diagnostics and file output. Wang reports 100-step averages on different GPUs. The ratios within each row show the precision benefit on that system. [Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
 
-### Production controls
+### Current production performance
+
+Three rotating rounds on dart11 GPU 0 (Quadro RTX 4000) timed one
+4096 × 1024 block for 100 accepted RK2 steps after ten warm-ups. Each
+round ran conventional FP64, the preceding production FP32 binary, and
+the production Wang-style mixed policy on the same card.
+
+| Production policy | Median seconds | Million cell updates/s |
+|---|---:|---:|
+| Conventional FP64 | 17.764 | 23.61 |
+| Previous FP32 state and RK | 15.456 | 27.14 |
+| Wang-style mixed with FP64 state and RK | 16.980 | 24.70 |
+
+The new policy took 9.9% more time than the preceding FP32 policy on this
+shock benchmark and ran 1.05× faster than conventional FP64. Its relative
+L1 density error at 1024 × 256 decreased by 22.5×. The new binary's FP64
+control reproduced the archived production FP64 density field bit for bit
+after all 1,639 steps.
+
+### Production controls before FP64 conserved accumulation
 
 At the paper's 4096 × 1024 resolution the ordinary `MeshBlock::forward` path achieved **22.89 M cells/s in FP64 and 27.05 M cells/s in atmospheric `precision=float32` (1.18×)** on dart10 GPU 0. Both modes fit on the device as a single block. At 1024 × 256 the rates were 21.41 and 24.97 M cells/s (1.17×). Both use the standard dry ideal-moist EOS, both RK2 stages and the usual accepted-step check. The atmospheric FP32 mode uses the upstream gas as the anomaly reference and enables perturbation flux. The default CUDA executor reported zero graph replays for RK2 on this revision.
 
@@ -54,7 +73,17 @@ Pointwise differences use `abs(rho - rho64) / rho64`. The relative L1 difference
 
 At full resolution, 99% of cells had a mixed/FP64 difference below 0.0118%. Of 4,194,304 cells, 255 exceeded 1%. The worst was at (0.17139, 0.04053), just above the initial shock foot at x = 1/6. The FP64 density there was 19.4462 and the mixed density was 18.7635. The pure FP32 run reached a 4.19% peak at (0.18604, 0.06006). The near-top FP64 incident front at y = 0.97705 was within one cell of its analytic position. The full FP64, mixed and FP32 evolutions took 845.47, 465.77 and 327.00 seconds, respectively, on individual Quadros on dart10 and dart11. All three endpoint fields had finite conserved variables and positive density and pressure.
 
-At 1024 × 256, the two independent FP64 time updates (controlled and production) agreed to a maximum relative density difference of 2.75e−12 after 1,639 steps. Production FP32 differed from production FP64 by 4.90e−4 maximum and 4.88e−6 relative L1.
+At 1024 × 256, the two independent FP64 time updates (controlled and production) agreed to a maximum relative density difference of 2.75e−12 after 1,639 steps. On the original production path with FP32 conserved storage, the difference from production FP64 was 4.90e−4 maximum and 4.88e−6 relative L1.
+
+With FP64 conserved accumulation, the 1024 × 256 production run on dart10
+GPU 0 gave the following density differences at t = 0.2. All entries use
+the same production FP64 reference and are fractions.
+
+| Implementation | Relative L1 | Maximum relative difference |
+|---|---:|---:|
+| Previous production FP32 | 4.877e−6 | 4.902e−4 |
+| Production Wang-style mixed precision | 2.170e−7 | 1.287e−4 |
+| Controlled Wang-style mixed precision | 1.270e−7 | 2.400e−5 |
 
 ## Numerical setup
 
@@ -69,6 +98,12 @@ The fixed timestep is 0.2 / ceil(6.4 × Ny), giving 6,554 steps on the finest gr
 | Flux differencing and RK accumulation | FP64 | FP64 | FP32 |
 
 The mixed driver widens the shared face flux before forming the conservative difference. The three controlled modes use the same eager operations and four 256-row strips at the largest resolution. Each strip reads its halo from the global stage state and runs the full stencil on both sides of a shared face. The strips keep the run on one 8 GiB GPU. Kratos keeps reconstruction data in GPU shared memory during flux calculation. The Snapy driver materializes intermediate tensors between PLM, HLLC and differencing. [Wang, §§III.2–III.3](https://arxiv.org/html/2501.02317v2#S3.SS2)
+
+The production `mesh-fp32` mode now uses the mixed column of this table. Its
+density and energy are FP64 anomalies relative to the uniform upstream gas.
+It uses Snapy's perturbation-flux pressure gauge, the dry limit of its
+ideal-moist EOS and the production boundary, RK and step-acceptance code.
+The controlled `mixed` driver evolves total conserved variables.
 
 ## Reproduce
 
