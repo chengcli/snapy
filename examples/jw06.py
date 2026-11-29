@@ -82,11 +82,12 @@ def make(args):
     cfg["geometry"]["bounds"].update(x1min=A + bottom)
     cfg["geometry"]["cells"].update(nx1=args.levels, nx2=n // m, nx3=n // m)
     cfg["distribute"].update(nb2=m, nb3=m, blocks_per_process=6 * m * m)
-    split = args.mode != "fp64"
+    anomaly = args.mode != "fp64"
+    split_flux = cfg["dynamics"].get("perturbation-flux", True) if args.mode == "fp32" else anomaly
     cfg["dynamics"].update(
         precision="float32" if args.mode == "fp32" else "float64",
-        anomaly=split,
-        **{"perturbation-flux": split},
+        anomaly=anomaly,
+        **{"perturbation-flux": split_flux},
     )
     cfg["integration"].update(
         execution=args.execution, **{"execution-strict": args.execution == "cuda-graph"}

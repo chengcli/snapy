@@ -15,9 +15,9 @@ def check(binary, deck, device):
     nx = 4 * ny
     with tempfile.TemporaryDirectory() as tmp:
 
-        def evolve(mode, strip=ny, *, eager=False, redo=True, split=True):
+        def evolve(mode, strip=ny, *, eager=False, redo=True, split=False):
             run_deck = deck
-            if eager or not redo or not split:
+            if eager or not redo or split:
                 config = yaml.safe_load(deck.read_text())
                 config["integration"]["redo"] = redo
                 config["dynamics"]["perturbation-flux"] = split
@@ -57,20 +57,22 @@ def check(binary, deck, device):
         np.testing.assert_allclose(production64, base, rtol=1e-10)
         mixed = evolve("mixed")
         np.testing.assert_allclose(evolve("mixed", 8), mixed, rtol=1e-10)
-        production = evolve("mesh-fp32")
-        for density in (mixed, evolve("fp32"), production):
+        total = evolve("mesh-fp32")
+        split = evolve("mesh-fp32", split=True)
+        for density in (mixed, evolve("fp32"), total, split):
             np.testing.assert_allclose(density, base, rtol=2e-4)
         # The full RK trajectory exposes rounding in the conserved carry that
         # the pointwise shock tolerance alone would miss.
-        assert np.abs(production - base).sum() / base.sum() < 1.5e-7
-        total = evolve("mesh-fp32", split=False)
-        np.testing.assert_allclose(total, base, rtol=2e-4)
-        np.testing.assert_array_equal(evolve("mesh-fp32", redo=False), production)
-        np.testing.assert_array_equal(evolve("mesh-fp32", redo=False, split=False), total)
+        for pressure, density in (("total", total), ("split", split)):
+            error = np.abs(density - production64).sum() / production64.sum()
+            print(f"{pressure} pressure relative L1 density error {error:.3e}")
+            assert error < 1.5e-7
+        np.testing.assert_array_equal(evolve("mesh-fp32", redo=False), total)
+        np.testing.assert_array_equal(evolve("mesh-fp32", redo=False, split=True), split)
         if device == "cuda":
-            for mode, captured in (("mesh-fp64", production64), ("mesh-fp32", production)):
-                np.testing.assert_array_equal(evolve(mode, eager=True), captured)
-            np.testing.assert_array_equal(evolve("mesh-fp32", eager=True, redo=False, split=False), total)
+            np.testing.assert_array_equal(evolve("mesh-fp64", eager=True), production64)
+            np.testing.assert_array_equal(evolve("mesh-fp32", eager=True, redo=False), total)
+            np.testing.assert_array_equal(evolve("mesh-fp32", eager=True, split=True), split)
 
 
 if __name__ == "__main__":

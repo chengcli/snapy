@@ -57,7 +57,7 @@ configurations once. Each configuration occupied every position in the run
 order once. One 4096 × 1024 block ran six warm-up steps and 30 timed steps.
 Each run recorded two captures and 72 replays under strict CUDA graph execution.
 
-With the default split pressure, mixed took 170.07 ms with redo on and
+With split pressure enabled, mixed took 170.07 ms with redo on and
 158.16 ms with redo off. With redo on, using total pressure instead
 reduced mixed wall time by 30.7%. Turning redo off then
 saved a further 12.05 ms per step. Together the switches gave 1.61×
@@ -82,11 +82,14 @@ With redo off they took 50.92 and 39.74 ms/step (1.28×). Mixed won all four
 pairs with each setting. Use the two commands above with `cpu`, `256 30 6 256`,
 an eager deck, and `OMP_NUM_THREADS=4 MKL_NUM_THREADS=4` to reproduce.
 
-At 1024 × 256, both mixed configurations completed 1,639 steps to t = 0.2.
+At 1024 × 256, both mixed configurations completed 1,639 steps to t = 0.2 with redo on.
 Against the production FP64 density field, the relative L1 error was
-2.17e−7 with split pressure and redo on, and 1.28e−7 with total pressure
-and redo off. The maximum pointwise relative errors were 1.29e−4 and
-1.75e−5 respectively.
+2.17e−7 with split pressure and 1.28e−7 with total pressure. The maximum
+pointwise relative errors were 1.29e−4 and 1.75e−5 respectively. Turning
+redo off gave the same total-pressure density field bit for bit. On the
+128 × 32 CUDA regression grid, split gave a slightly smaller relative L1
+error (4.98e−8 split and 5.84e−8 total). The shipped example selects total
+pressure for its lower step cost and its accuracy at 1024 × 256.
 
 ### Eager production performance
 
@@ -174,8 +177,8 @@ The mixed driver widens the shared face flux before forming the conservative dif
 The production `mesh-fp32` mode now uses the mixed column of this table. Its
 density and energy are FP64 anomalies relative to the uniform upstream gas.
 It uses the dry limit of Snapy's ideal-moist EOS and the production boundary
-and RK code. The shock deck defaults to split pressure and step acceptance.
-The total-pressure and redo switches select the other production controls.
+and RK code. The shipped shock deck selects total pressure and step acceptance.
+Older Double Mach decks that omit `perturbation-flux` keep the driver's split-pressure behavior.
 The controlled `mixed` driver evolves total conserved variables.
 
 ## Reproduce

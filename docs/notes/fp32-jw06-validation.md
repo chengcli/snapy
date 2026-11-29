@@ -63,6 +63,56 @@ ctest --test-dir /tmp/snapy-mailbox-compare/build -R '^test_fp32_restart_python$
 ctest --test-dir /tmp/snapy-wang.bn37SK/native -R '^(test_double_mach_cuda|test_(stage_segments|redo_causes|cubed_sphere_seams)\.release)$' --output-on-failure
 ```
 
+### When split face pressure helps
+
+At C48/L26 we changed only `dynamics.perturbation-flux` in the mixed run.
+Both arms used FP64 conserved anomalies, the FP64 vertical hydrostatic
+reference, and full step acceptance. The science runs used the case's adaptive
+RK3 timestep. The pressure errors below are volume-weighted RMS differences
+against conventional FP64 at the lowest cell centre after 120 simulated seconds.
+
+| C48/L26 CUDA | Mixed, total pressure | Mixed, split pressure | FP64 C48–C96 resolution difference |
+|---|---:|---:|---:|
+| Disturbed jet, pressure RMS | 0.004812 Pa | 0.00001676 Pa | 0.5320 Pa |
+| Balanced jet, pressure RMS | 0.004802 Pa | 0.00001682 Pa | 0.5319 Pa |
+
+Both policies passed this short resolution check. Split pressure reduced
+the pressure error by about 286×. For the disturbed jet, the volume-weighted
+RMS radial-velocity error over all interior cells fell from 2.48e−5 to 4.86e−8 m/s.
+
+On dart11 GPU 1 (Quadro RTX 4000), three rotating rounds timed all three
+policies on the same card. Each sample timed 100 accepted C48/L26 RK3 steps
+under strict CUDA graph replay at a fixed 1 s timestep after ten warm-ups.
+The median was 11.9393 s for conventional FP64, 8.6592 s for split mixed
+precision and 8.6546 s for total mixed precision. The 0.053% difference
+between the two mixed medians was smaller than their run-to-run spread.
+
+The panel-edge pulse isolates the cause. The imposed perturbation is 0.001 Pa
+on 100,000 Pa, where adjacent FP32 total pressures are 0.0078125 Pa apart.
+We subtracted each policy's unperturbed first-stage horizontal momentum
+and compared the response with FP64 total-pressure flux using the same anomaly
+storage. On both CPU and CUDA, total-pressure FP32 gave zero response on the
+neighbouring panels and 100% maximum error relative to the peak FP64 signal.
+Split pressure reproduced that signal to 7.94e−8 relative error on CPU and
+9.39e−8 on CUDA. In the separate CUDA isothermal rest test, maximum speed
+divided by sound speed after 20 cycles was 2.42e−7 with total pressure and
+4.16e−11 with split pressure. The FP64 total-pressure result was 4.08e−11.
+
+The JW06 driver uses split pressure for mixed precision by default. Set
+`dynamics.perturbation-flux: false` in a copy of its YAML alongside
+`jw06.py` to run the total-pressure control. The FP64 control uses total
+pressure in either case. From equivalent checkouts with those settings, run
+the science and timing commands below. The panel test exercises both policies
+in one invocation.
+
+```sh
+python tests/run_jw06_science.py --device cuda --seconds 120
+python tests/run_jw06_science.py --device cuda --seconds 120 --balanced
+python examples/jw06.py --device cuda --execution cuda-graph --mode fp32 --resolution 48 --levels 26 --warmup 10 --steps 100 --dt 1
+python tests/test_cubed_sphere_cell_volume.py --device cpu --split-precision float32
+python tests/test_cubed_sphere_cell_volume.py --device cuda --split-precision float32
+```
+
 ### Earlier C48 accumulation comparison
 
 Each timing below covers 100 accepted C48/L26 RK3 steps at a 1 s timestep,

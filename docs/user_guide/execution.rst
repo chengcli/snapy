@@ -136,9 +136,13 @@ In mixed precision, ``dynamics.perturbation-flux: false`` makes HLLC carry
 the total pressure in its momentum flux. This skips the perturbation EOS,
 background pressure shifts at faces, and separate background gradient.
 The Cartesian shock sweeps share one FP32 copy of the primitive state.
-Gravity-enabled x1 reconstruction still computes its hydrostatic reference
-in FP64 on CPU and CUDA. Use ``perturbation-flux: true`` to resolve small
-pressure increments against a large background.
+The Double Mach reflection example uses total pressure. In a stratified
+atmosphere, use ``perturbation-flux: true`` when the pressure differences
+that drive the flow approach the spacing between FP32 values at the
+background pressure. At 100,000 Pa that spacing is 0.0078125 Pa. Splitting
+subtracts the reference before rounding the face pressure to FP32, so the
+Riemann solver can resolve a smaller difference. Both treatments compute
+the gravity-enabled x1 hydrostatic reference in FP64 on CPU and CUDA.
 
 Benchmark
 ---------

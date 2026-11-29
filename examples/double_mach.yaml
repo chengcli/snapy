@@ -11,8 +11,8 @@ geometry:
   cells: {nx1: 256, nx2: 64, nx3: 1, nghost: 3}
 distribute: {layout: slab, nb2: 1, nb3: 1, verbose: false}
 dynamics:
-  # The mesh-fp32 driver defaults to split pressure. Set perturbation-flux: false
-  # here to use total face pressure.
+  # This gravity-free shock uses total pressure in the face flux.
+  perturbation-flux: false
   flux-covariance: false
   equation-of-state: {type: ideal-gas, gammad: 1.4, limiter: false}
   reconstruct:
