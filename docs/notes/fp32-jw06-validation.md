@@ -4,6 +4,58 @@ The case uses a reflecting spherical shell from 113 m to 30 km above the JW06 re
 
 The benchmark uses the dry ideal-moist EOS, HLLC, WENO5, RK3, constant gravity and traditional Coriolis forcing. All six panels run on one device in one process. FP64 uses conventional total-state fluxes. FP32 uses anomaly storage and split fluxes. Both use the same physical options, timestep and accepted-step checks.
 
+## CUDA mask counts and dry face covariance
+
+The CUDA diagnostic now counts sliced face masks in parallel, writing one integer subtotal per block into the stage's existing diagnostic buffer. In the reviewed C48 trace, 126 of 198 counts used one CUDA block each. The optimized solver groups the left and right radial floors by quantity and uses 60–169 CUDA blocks per count at C48. The dry horizontal covariance stencil also writes all five flux rows in one kernel per panel, direction and stage. It reuses the two neighbouring mass fluxes and evaluates the pressure correction in FP64.
+
+Zoey identified the cost of strided mask reductions in her RTX 5090 profile of `f3df9276`. The measurements below compare that revision with `4b283bb0` on Quadro RTX 4000 GPUs. [Zoey’s profile](https://github.com/chengcli/snapy/pull/387#pullrequestreview-6101014996)
+
+Nine rounds on each Quadro RTX 4000 rotated through the reviewed FP32 solver and the updated solver in FP32 and conventional FP64. Each sample timed 100 accepted RK3 steps after ten warm-ups under strict CUDA graph replay. The speedup divides the FP64 median by the FP32 median from the same build. The CPU ran nine alternating precision pairs in eager mode.
+
+| Grid and device | Conventional FP64 | Optimized FP32 | FP32 / FP64 speedup | FP32 wins |
+|---|---:|---:|---:|---:|
+| C48/L26, dart10 GPU 0 | 10.686 s | **7.867 s** | **1.36×** | 9/9 |
+| C96/L26, dart11 GPU 0 | 37.372 s | **25.883 s** | **1.44×** | 9/9 |
+| C48/L26, Apple M1 Max CPU | 20.079 s | 18.879 s | 1.06× | 9/9 |
+
+Compared with the reviewed FP32 revision (`f3df9276`), the median fell from 8.064 to 7.867 s at C48 (2.5% less wall time, 8/9 wins) and from 27.100 to 25.883 s at C96 (4.5% less wall time, 9/9 wins). Within individual rounds, the median FP32 wall-time savings were 4.3% at C48 and 4.5% at C96. The GPU gate required a lower median and at least seven wins out of nine at both resolutions.
+
+A separate dart10 GPU 1 control isolated mask counting at C48. Both arms used the same CUDA library and fused covariance stencil. The host selected either a single total or per-block subtotals for each of the 162 sliced masks. Nine alternating FP32 pairs took 9.306 and 9.277 s per 100 steps, respectively. The parallel count reduced median wall time by 0.3% and was faster in 7/9 pairs.
+
+| One C48/L26 RK3 step | Conventional FP64 | Optimized FP32 |
+|---|---:|---:|
+| HLLC, summed kernel-ms | 8.12 | 1.82 |
+| Radial reference, summed kernel-ms | 16.39 | 10.53 |
+| Diagnostic mask counts, summed kernel-ms | 1.24 | 1.28 |
+| ATen copies, summed kernel-ms | 6.88 | 13.88 |
+| Cast-enabled copies, summed kernel-ms (included above) | 0.15 | 8.65 |
+| ATen copy kernel executions | 1,116 | 1,974 |
+| Cast-enabled copy kernel executions | 90 | 966 |
+| GPU kernel executions | 17,942 | 18,500 |
+
+The kernel table gives medians from five matched sets on dart10 GPU 1. Each Nsight Systems trace covers the eleventh accepted C48 step. Durations sum over six overlapping streams. Diagnostic mask counts fell from 7.69 to 1.28 summed kernel-ms (83% less). The update removed 2,232 kernel launches per step, including 216 ATen copies, of which 72 were cast-enabled. ATen FP64 add, multiply and divide kernels together went from 9,396 to 8,568 launches and from 64.80 to 61.26 summed kernel-ms. These counts include the ATen kernels whose symbols name `CUDAFunctor_add<double>`, `MulFunctor<double>` or `DivFunctor<double>`.
+
+The CUDA covariance test matched the tensor stencil bitwise for every flux row, both horizontal directions and three radial lengths. The CUDA register suite passed 33/33, including sliced, broadcast and transposed masks, repeated posts and rollback. After three C16 steps, all five primitive fields matched the reviewed FP32 solver bitwise with both six and 24 blocks. The 120-second disturbed and balanced GPU runs differed from conventional FP64 by 9.43e-5 and 9.26e-5 Pa RMS in lowest-cell pressure. The C48–C96 FP64 resolution difference was 0.532 Pa RMS. The CPU precision and targeted suites passed 41/41 and 6/6. Deploy matching Snapy host and CUDA libraries. The new kernels use the existing LibTorch native CUDA interfaces and preserve the Python, deck, restart and exchange formats.
+
+The timing command below was run with each library and mode in the rotating GPU benchmark. The CPU command runs all nine pairs.
+
+```sh
+for grid in 48 96; do
+  for mode in fp32 fp64; do
+    python examples/jw06.py --resolution "$grid" --mode "$mode" --device cuda --execution cuda-graph --warmup 10 --steps 100 --dt 1
+  done
+done
+python tests/bench_jw06.py --device cpu --execution eager --resolution 48
+python tests/test_jw06.py --device cuda --subdivide 2
+python tests/run_jw06_science.py --device cuda --seconds 120
+python tests/run_jw06_science.py --device cuda --seconds 120 --balanced
+python tests/test_cubed_sphere_cell_volume.py --device cuda --split-precision float32 --yaml tests/test_cubed_sphere_cell_volume.yaml
+test_dry_flux_covariance
+test_flux_register
+env PYTHONPATH=/tmp/jw06-python:/tmp/snapy-cv.yhXZqv/packages DYLD_LIBRARY_PATH=/tmp/snapy-mailbox-compare/build/lib GLOO_SOCKET_IFNAME=lo0 ctest --test-dir /tmp/snapy-mailbox-compare/build -L 'fp32-foundations|fp32-compute' -j2 --output-on-failure
+env PYTHONPATH=/tmp/jw06-python:/tmp/snapy-cv.yhXZqv/packages DYLD_LIBRARY_PATH=/tmp/snapy-mailbox-compare/build/lib GLOO_SOCKET_IFNAME=lo0 ctest --test-dir /tmp/snapy-mailbox-compare/build -R '^(test_flux_register|test_weno|test_graph_monitor_amounts)\.release$|test_flux_covariance' --output-on-failure
+```
+
 ## Direct writes in reconstruction and horizontal fluxes
 
 The CUDA WENO and polynomial stencils now write the ghost faces while the
