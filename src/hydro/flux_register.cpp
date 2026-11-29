@@ -1,8 +1,12 @@
 // C/C++
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <numeric>
+
+// torch
+#include <ATen/native/CanUse32BitIndexMath.h>
 
 // harp
 #include <harp/integrator/integrator.hpp>
@@ -76,10 +80,19 @@ int RegisterMonitor::retry_index(std::string const& name) const {
 void RegisterMonitor::count(std::string const& name, torch::Tensor const& n) {
   int i = counter_index(name);
   if (n.dim() > 0) {  // a mask or a vector: its slot of the stage's buffer
-    // Reduce directly from the strided input into its fixed graph-replay slot.
-    pend_slot_(_pend_cursor, i, 1, n);
-    auto slot = _pend_buf[1 + _pend_off[_pend_cursor]];
-    if (n.is_cuda() && n.scalar_type() == torch::kBool && n.numel() > 0)
+    bool cuda_mask =
+        n.is_cuda() && n.scalar_type() == torch::kBool && n.numel() > 0;
+    // The cell and face masks have at most four axes, including the face side.
+    // The stage's prefix sum combines the partials in their existing segment.
+    int64_t slots = 1;
+    if (cuda_mask && n.numel() > 1024 && n.dim() <= 4 &&
+        at::native::canUse32BitIndexMath(n))
+      slots = std::min<int64_t>(256, 1 + (n.numel() - 1) / 1024);
+    pend_slot_(_pend_cursor, i, slots, n);
+    auto offset = 1 + _pend_off[_pend_cursor];
+    auto slot =
+        slots == 1 ? _pend_buf[offset] : _pend_buf.narrow(0, offset, slots);
+    if (cuda_mask)
       at::native::call_count_mask(n.device().type(), n, slot);
     else
       torch::sum_out(slot, n, at::IntArrayRef{}, false, torch::kInt64);

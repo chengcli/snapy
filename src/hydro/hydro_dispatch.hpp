@@ -23,6 +23,14 @@ void hydro_pressure_scan_x1_cpu(torch::Tensor const& rho,
 
 namespace at::native {
 
+// Dry horizontal covariance: FP32 face/enthalpy rows and FP64 pressure
+// geometry.
+using dry_covariance_fn = void (*)(
+    const at::Tensor& state, const at::Tensor& enth, const at::Tensor& pressure,
+    const at::Tensor& x1v, const at::Tensor& moment, const at::Tensor& shift,
+    at::Tensor& out, int normal, int il, int iu);
+DECLARE_DISPATCH(dry_covariance_fn, call_dry_covariance);
+
 using count_mask_fn = void (*)(at::Tensor const& mask, at::Tensor slot);
 DECLARE_DISPATCH(count_mask_fn, call_count_mask);
 

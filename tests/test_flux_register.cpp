@@ -147,6 +147,42 @@ TEST(RegisterMonitor, cuda_counts_strided_and_broadcast_masks) {
                 broadcast.cpu().sum().item<int64_t>());
 }
 
+TEST(RegisterMonitor, cuda_mask_partials_flush_and_rollback) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
+  RegisterRequest req;
+  req.counters = {"a", "b"};
+  RegisterMonitor mon;
+  mon.reset(req);
+  mon.counters = mon.counters.cuda();
+  auto opts = mon.counters.options();
+  // Cross the partial-size boundary, the grid cap and a nonzero storage offset.
+  for (int n : {1024, 1025, 300001, 2048}) {
+    auto x = torch::arange(n + 1, opts).remainder(7).eq(0).slice(0, 1);
+    mon.count("a", x);
+    mon.count("b", torch::ones_like(x));
+    mon.count("a", x.slice(0, 0, n, 2));
+    auto expected = x.sum() + x.slice(0, 0, n, 2).sum();
+    x.zero_();  // counts belong to the post, not the flush
+    mon.flush_counts();
+    EXPECT_EQ(mon.counters[0].item<int64_t>(), expected.item<int64_t>());
+    EXPECT_EQ(mon.counters[1].item<int64_t>(), n);
+    mon.count("b", torch::ones_like(x));
+    mon.rollback();
+    mon.flush_counts();
+    EXPECT_EQ(mon.counters.sum().item<int64_t>(), 0);
+  }
+  auto face = torch::arange(35 * 41, opts).remainder(5).eq(0).view({35, 41});
+  auto sliced = face.narrow(1, 2, 37).transpose(0, 1);
+  auto broadcast = sliced.unsqueeze(0).expand({3, -1, -1});
+  mon.count("a", sliced);
+  mon.count("b", broadcast);
+  mon.flush_counts();
+  EXPECT_EQ(mon.counters[0].item<int64_t>(),
+            sliced.cpu().sum().item<int64_t>());
+  EXPECT_EQ(mon.counters[1].item<int64_t>(),
+            3 * mon.counters[0].item<int64_t>());
+}
+
 TEST(FluxRegister, hydro_fluxes_are_the_stage_totals) {
   Variables vars;
   auto block = bubble(vars);

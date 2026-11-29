@@ -149,8 +149,9 @@ class RegisterMonitor {
   torch::Tensor _rate, _post;
   mutable torch::Tensor _step_amount;
   //! the stage's reduced counts in fixed device storage: one int64 buffer
-  //! behind a leading zero element, one slot per post in the stage's order
-  //! (the pattern: counter index and numel per slot, grown at a new post,
+  //! behind a leading zero element, one segment per post in the stage's order.
+  //! CUDA face masks use a subtotal per thread block in that segment
+  //! (the pattern: counter index and segment length, grown at a new post,
   //! eager). A host queue of the counts would be drained by the combine's
   //! first warm-up and never refilled by a replayed advance, so the captured
   //! combine would count nothing (V3 S4). The segment ends [2, ncounters,

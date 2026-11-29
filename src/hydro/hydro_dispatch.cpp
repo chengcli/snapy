@@ -114,6 +114,8 @@ REGISTER_ALL_CPU_DISPATCH(call_hydro_pressure_scan_x1,
                           &snap::hydro_pressure_scan_x1_cpu);
 REGISTER_MPS_DISPATCH(call_hydro_pressure_scan_x1,
                       &snap::OnHost<&snap::hydro_pressure_scan_x1_cpu>::run);
+DEFINE_DISPATCH(call_dry_covariance);
+REGISTER_NO_CPU_DISPATCH(call_dry_covariance);
 DEFINE_DISPATCH(call_count_mask);
 REGISTER_NO_CPU_DISPATCH(call_count_mask);
 DEFINE_DISPATCH(call_uniform_split);

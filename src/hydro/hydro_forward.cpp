@@ -145,6 +145,28 @@ torch::Tensor HydroImpl::_flux_covariance(
   // docs/derivations/289-covariance-x3-curved.md.
   // Cartesian (face_centroid_shift_zero): the shift is identically zero, so
   // every centroid part below is an exact zero and is not computed
+  if (wbar.is_cuda() && wbar.size(0) == ICY &&
+      wbar.scalar_type() == torch::kFloat32 && mean_pressure.defined() &&
+      mean_pressure.scalar_type() == torch::kFloat64 &&
+      x1v.scalar_type() == torch::kFloat64 && x1v.device() == wbar.device() &&
+      !pcoord->face_centroid_shift_zero() &&
+      enth.scalar_type() == torch::kFloat32 && wbar.is_contiguous() &&
+      enth.sizes() == p.sizes() && mean_pressure.sizes() == p.sizes() &&
+      enth.is_contiguous() && mean_pressure.is_contiguous() &&
+      x1v.is_contiguous() && s2.is_contiguous() &&
+      !torch::autograd::compute_requires_grad(wbar, enth, mean_pressure, x1v,
+                                              s2, x1f_)) {
+    auto shift = centroid_shift_x1(*pcoord, mean_pressure).contiguous();
+    auto out = torch::empty_like(wbar);
+    at::native::call_dry_covariance(
+        wbar.device().type(), wbar, enth, mean_pressure, x1v, s2, shift, out,
+        dim == 2 ? IVY : IVZ, pcoord->il(), pcoord->iu());
+    if (dim == 2)
+      pcoord->flux2global2_(out);
+    else
+      pcoord->flux2global3_(out);
+    return out;
+  }
   auto ds = centroid_shift_x1(*pcoord, p);
   bool centroid = ds.defined();
   auto rho = wbar[IDN];

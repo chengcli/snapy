@@ -159,8 +159,9 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
       at::native::call_restore_split_face(wtmp.device().type(), iter);
     }
     auto counted = masks.narrow(-1, is, iu + 2 - is);
-    for (int s : {ILT, IRT}) monitor.count("face_floor.p", counted[0][s]);
-    for (int s : {ILT, IRT}) monitor.count("face_floor.rho", counted[1][s]);
+    // Each counter covers both sides of a face and the same active x1 range.
+    monitor.count("face_floor.p", counted[0]);
+    monitor.count("face_floor.rho", counted[1]);
     return wtmp;
   }
   auto pl = wtmp[ILT][IPR] + psf_lo;
