@@ -1,11 +1,14 @@
 // torch
 #include <ATen/Dispatch.h>
+#include <ATen/Parallel.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/cpu/Loops.h>
 #include <torch/torch.h>
 
 // snap
+#include <snap/snap.h>
+
 #include <snap/utils/on_host.hpp>
 
 #include "recon_dispatch.hpp"
@@ -99,10 +102,42 @@ void call_recon_cpu(at::TensorIterator& iter, torch::Tensor rows, int dim,
       }
       return recon_line_cpu<Scheme::weno5, false>(iter, rows, dim, scale,
                                                   "weno5");
+    case Scheme::wenoz:
+      if (row_stride) {
+        return recon_line_cpu<Scheme::wenoz, true>(iter, rows, dim, scale,
+                                                   "wenoz_nu");
+      }
+      return recon_line_cpu<Scheme::wenoz, false>(iter, rows, dim, scale,
+                                                  "wenoz");
     default:
       TORCH_CHECK(false, "[call_recon] scheme ", scheme,
                   " has no stencil kernel");
   }
+}
+
+// One five-cell window supplies both faces. Each boundary face has a
+// single writer, including on a six-cell line with one physical face.
+void call_wenoz_faces_cpu(at::Tensor const& w, at::Tensor& faces, int dim,
+                          bool scale) {
+  int stride = w.stride(dim), length = w.size(dim);
+  AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "wenoz_faces_cpu", [&] {
+    auto input = w.const_data_ptr<scalar_t>();
+    auto minus = faces[IRT].data_ptr<scalar_t>();
+    auto plus = faces[ILT].data_ptr<scalar_t>();
+    at::parallel_for(
+        0, w.numel(), at::internal::GRAIN_SIZE,
+        [&](int64_t begin, int64_t end) {
+          for (int64_t i = begin; i < end; ++i) {
+            int start = (i / stride) % length;
+            if (start >= length - 4) continue;
+            auto base = i - static_cast<int64_t>(start) * stride;
+            scalar_t m, p;
+            wenoz_faces(input + i, stride, scale, m, p);
+            store_face<5>(minus + base, stride, start, length, 2, m);
+            store_face<5>(plus + base, stride, start, length, 3, p);
+          }
+        });
+  });
 }
 
 }  // namespace snap
@@ -114,6 +149,8 @@ DEFINE_DISPATCH(call_restore_split_face);
 REGISTER_NO_CPU_DISPATCH(call_restore_split_face);
 DEFINE_DISPATCH(call_padded_recon);
 REGISTER_NO_CPU_DISPATCH(call_padded_recon);
+DEFINE_DISPATCH(call_wenoz_faces);
+REGISTER_ALL_CPU_DISPATCH(call_wenoz_faces, &snap::call_wenoz_faces_cpu);
 DEFINE_DISPATCH(call_plm_faces);
 REGISTER_NO_CPU_DISPATCH(call_plm_faces);
 

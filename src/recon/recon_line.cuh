@@ -33,25 +33,6 @@ struct ReconOp {
   }
 };
 
-// The owning thread replicates its boundary face directly from the register.
-// An ordinary Interp call receives a compact output view and stores one value.
-template <int Stencil, typename T>
-__device__ void store_face(T *out, int stride, int start, int nline,
-                           int face_offset, T value) {
-  if (face_offset < 0) {
-    out[start * stride] = value;
-    return;
-  }
-  constexpr int first = Stencil / 2 + 1;
-  int last = nline - first, face = start + face_offset;
-  if (face < first || face > last) return;
-  out[face * stride] = value;
-  if (face == first)
-    for (int i = 0; i < first; ++i) out[i * stride] = value;
-  if (face == last)
-    for (int i = last + 1; i < nline; ++i) out[i * stride] = value;
-}
-
 // One line per CUDA block, one output per thread: the block loads the line
 // (blockDim.x inputs per variable) into shared memory, and the NCoeff weights
 // too unless Nu; the last Stencil - 1 threads only load. Nu: coeff is a

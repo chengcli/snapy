@@ -41,14 +41,14 @@ using InterpOptions = std::shared_ptr<InterpOptionsImpl>;
 //! the scheme named by a reconstruct `type`
 Scheme parse_scheme(std::string const& type);
 
-//! the scheme of the velocity and pressure group: weno5 reconstructs them
-//! with cp5 and weno3 with cp3; every other scheme is its own partner
+//! the scheme of the velocity and pressure group: weno5 and wenoz reconstruct
+//! them with cp5 and weno3 with cp3; every other scheme is its own partner
 Scheme velocity_pressure_scheme(Scheme s);
 
 //! One reconstruction module for every scheme. dc, plm and ppm are tensor
-//! code (ppm throws "not implemented"); cp3, weno3, cp5 and weno5 run the
-//! stencil kernel (recon_dispatch) on their table, or on per-face x1 rows
-//! after set_x1_coeffs (cp5 and weno5 only).
+//! code (ppm throws "not implemented"); cp3, weno3, cp5, weno5 and wenoz use a
+//! stencil kernel (recon_dispatch) on their tables, or on per-face x1 rows
+//! after set_x1_coeffs (cp5, weno5 and wenoz).
 class InterpImpl : public torch::nn::Cloneable<InterpImpl> {
  public:
   //! Create and register an `Interp` module of scheme s
@@ -60,7 +60,8 @@ class InterpImpl : public torch::nn::Cloneable<InterpImpl> {
   InterpOptions options;
   Scheme scheme = Scheme::dc;
 
-  //! uniform tables of the stencil schemes; per-face x1 rows (cp5, weno5)
+  //! uniform tables of the stencil schemes; per-face x1 rows (cp5, weno5,
+  //! wenoz)
   torch::Tensor cm, cp;
   torch::Tensor cm_x1, cp_x1;
 

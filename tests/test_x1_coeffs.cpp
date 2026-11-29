@@ -333,6 +333,31 @@ TEST(X1Coeffs, ghost_faces_needed_by_the_stencils) {
   }
 }
 
+TEST_P(DeviceTest, wenoz_stretched_x1_recovers_quadratic_at_both_faces) {
+  const int n = 22;
+  auto x1f = faces_geometric(n + 1, 1.07, 0.3);
+  std::vector<double> polynomial{1.1, -.2, .04};
+  auto w =
+      cell_avg_poly(x1f, polynomial).reshape({1, 1, 1, n}).to(device, dtype);
+  auto opts = ReconstructOptionsImpl::create();
+  opts->interp()->type("wenoz");
+  Reconstruct recon(opts);
+  recon->set_x1_faces(x1f);
+  ASSERT_TRUE(recon->pinterp1->has_x1_coeffs());
+  recon->to(device, dtype);
+  // Every candidate stencil exactly reconstructs a quadratic cell average.
+  // At every internal face both cells must therefore give the same value.
+  auto faces =
+      recon->forward(w, 3).reshape({2, n}).to(torch::kCPU, torch::kFloat64);
+  auto f = x1f.accessor<double, 1>();
+  double tol = dtype == torch::kFloat32 ? 5.e-6 : 2.e-13;
+  for (int i = 0; i < n; ++i) {
+    double expected = poly_at(polynomial, f[std::clamp(i, 3, n - 3)]);
+    EXPECT_NEAR(faces[ILT][i].item<double>(), expected, tol) << i;
+    EXPECT_NEAR(faces[IRT][i].item<double>(), expected, tol) << i;
+  }
+}
+
 TEST_P(DeviceTest, module_nu_path) {
   const int nc1 = 24;
   const int nvar = 3;

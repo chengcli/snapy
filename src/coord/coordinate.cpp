@@ -468,7 +468,7 @@ torch::Tensor CoordinateImpl::x1_row_faces(std::string const& interp,
   bool radial = !plain &&
                 (t == "spherical-polar" || t == "gnomonic-equiangle") &&
                 options->nx1() > 1;
-  if (!radial || (interp != "weno5" && interp != "cp5"))
+  if (!radial || (interp != "weno5" && interp != "wenoz" && interp != "cp5"))
     return options->stretched_x1() ? x1f : torch::Tensor();
   // ghost widths mirrored in V at a wall, so mirrored ghosts keep its flux 0
   auto v = x1f.pow(3) / 3.;

@@ -1,6 +1,7 @@
 // C/C++
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 // external
 #include <gtest/gtest.h>
@@ -17,6 +18,103 @@
 #include "make_interp.hpp"
 
 using namespace snap;
+
+namespace {
+// WENO-Z at the plus face of cell i. Evaluate the published, unscaled weights
+// in double so that the very large ratios at a piecewise-constant shock fit.
+double wenoz_face(std::vector<double> const& q, int i, int direction) {
+  double a = q[i - 2 * direction], b = q[i - direction], c = q[i];
+  double d = q[i + direction], e = q[i + 2 * direction];
+  auto sq = [](double x) { return x * x; };
+  double beta[] = {13. / 12. * sq(a - 2 * b + c) + .25 * sq(a - 4 * b + 3 * c),
+                   13. / 12. * sq(b - 2 * c + d) + .25 * sq(b - d),
+                   13. / 12. * sq(c - 2 * d + e) + .25 * sq(3 * c - 4 * d + e)};
+  double tau = std::abs(beta[0] - beta[2]);
+  double weights[] = {.1, .6, .3};
+  for (int s = 0; s < 3; ++s) {
+    weights[s] *= 1. + sq(tau / (beta[s] + 1.e-42));
+  }
+  return (weights[0] * (2 * a - 7 * b + 11 * c) +
+          weights[1] * (-b + 5 * c + 2 * d) +
+          weights[2] * (2 * c + 5 * d - e)) /
+         (6 * (weights[0] + weights[1] + weights[2]));
+}
+}  // namespace
+
+TEST_P(DeviceTest, wenoz_faces_match_reference_including_shock_and_ghosts) {
+  // Density across the Double Mach shock gives both a zero beta and nonzero
+  // tau. Squaring tau / epsilon directly in FP32 overflows on that stencil.
+  std::vector<double> q{8.,  8., 8.,  8.,  8.,  1.4, 1.4, 1.4, 1.4,
+                        1.4, 2., 2.3, 3.1, 3.5, 3.2, 2.7, 3.6, 4.2};
+  const int n = q.size();
+  auto opts = torch::TensorOptions().device(device).dtype(dtype);
+  auto offset = torch::arange(8, opts).reshape({2, 2, 2, 1});
+  auto line = torch::tensor(q, opts).reshape({1, 1, 1, n}) + offset;
+  std::vector<double> minus(n - 4), plus(n - 4);
+  for (int i = 2; i < n - 2; ++i) {
+    minus[i - 2] = wenoz_face(q, i, -1);
+    plus[i - 2] = wenoz_face(q, i, 1);
+  }
+  auto wm = torch::tensor(minus, opts).reshape({1, 1, 1, n - 4}) + offset;
+  auto wp = torch::tensor(plus, opts).reshape({1, 1, 1, n - 4}) + offset;
+  auto face = torch::arange(n, opts.dtype(torch::kLong)).clamp(3, n - 3);
+  double tol = dtype == torch::kFloat32 ? 2.e-6 : 1.e-13;
+  for (bool scale : {false, true}) {
+    auto config = ReconstructOptionsImpl::create();
+    config->interp()->type("wenoz").scale(scale);
+    Reconstruct recon(config);
+    recon->to(device, dtype);
+    auto check = [&](int dim) {
+      SCOPED_TRACE(::testing::Message() << "dim " << dim << " scale " << scale);
+      auto w = line.transpose(3, dim).contiguous();
+      auto [left, right] = recon->pinterp1->forward(w, dim);
+      auto expected_l = wm.transpose(3, dim);
+      auto expected_r = wp.transpose(3, dim);
+      EXPECT_TRUE(torch::allclose(left, expected_l, tol, tol));
+      EXPECT_TRUE(torch::allclose(right, expected_r, tol, tol));
+      auto padded = recon->forward(w, dim);
+      EXPECT_TRUE(torch::allclose(
+          padded[IRT], expected_l.index_select(dim, face - 2), tol, tol));
+      EXPECT_TRUE(torch::allclose(
+          padded[ILT], expected_r.index_select(dim, face - 3), tol, tol));
+    };
+    for (int dim : {1, 2, 3}) check(dim);
+    // A uniform x1 table exercises the nonuniform kernel against the same
+    // scalar Z weights, including stencils that distinguish WENO-Z from JS.
+    SCOPED_TRACE("per-face x1 rows");
+    recon->set_x1_faces(torch::arange(n + 1, torch::kFloat64));
+    check(3);
+  }
+}
+
+TEST_P(DeviceTest, wenoz_unscaled_smoothness_handles_extreme_amplitudes) {
+  const int n = 8;
+  auto opts = torch::TensorOptions().device(device).dtype(dtype);
+  double tol = dtype == torch::kFloat32 ? 6.e-6 : 1.e-13;
+  for (double amplitude : {1.e-21, 1.e20}) {
+    SCOPED_TRACE(amplitude);
+    // At one amplitude the WENO-Z epsilon affects the weights. At the other
+    // amplitude squaring the differences in FP32 overflows.
+    std::vector<double> q{4., 3., 2., 1.5, 3., 4.5, 3., 2.5};
+    for (auto& value : q) value *= amplitude;
+    auto w = torch::tensor(q, opts).reshape({1, 1, 1, n});
+    auto config = ReconstructOptionsImpl::create();
+    config->interp()->type("wenoz").scale(false);
+    Reconstruct recon(config);
+    recon->to(device, dtype);
+    for (bool rows : {false, true}) {
+      SCOPED_TRACE(rows);
+      if (rows) recon->set_x1_faces(torch::arange(n + 1, torch::kFloat64));
+      auto faces = recon->forward(w, 3).reshape({2, n}).cpu();
+      for (int i = 3; i <= n - 3; ++i) {
+        EXPECT_NEAR(faces[IRT][i].item<double>() / amplitude,
+                    wenoz_face(q, i, -1) / amplitude, tol);
+        EXPECT_NEAR(faces[ILT][i].item<double>() / amplitude,
+                    wenoz_face(q, i - 1, 1) / amplitude, tol);
+      }
+    }
+  }
+}
 
 TEST_P(DeviceTest, tensor_cast_cache_tracks_edits_and_storage_changes) {
   auto target = torch::empty({1}, torch::device(device).dtype(dtype));

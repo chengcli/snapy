@@ -9,13 +9,16 @@
 // snap
 #include <snap/utils/sqr.h>
 
+#include "wenoz.hpp"
+
 // One definition of each reconstruction at one face, for the CPU and CUDA
 // line loops; constants typed T (V3 C9). See lane-c-notes.md.
 
 namespace snap {
 
-//! Reconstruction schemes. cp3, weno3, cp5 and weno5 use coefficient tables.
-enum class Scheme : int { dc, plm, ppm, cp3, weno3, cp5, weno5 };
+//! Reconstruction schemes. The fifth-order WENO schemes share their coefficient
+//! tables.
+enum class Scheme : int { dc, plm, ppm, cp3, weno3, cp5, weno5, wenoz };
 
 //! stencil width and coefficient count of each scheme. ncoeff is the uniform
 //! table; ncoeff_nu is one face's row of a per-face x1 table (0: the scheme
@@ -23,6 +26,7 @@ enum class Scheme : int { dc, plm, ppm, cp3, weno3, cp5, weno5 };
 //! d after the nine stencil rows (45 + 3).
 template <Scheme S>
 struct SchemeTraits {
+  static constexpr bool weno5_table = S == Scheme::weno5 || S == Scheme::wenoz;
   static constexpr int stencil =
       S == Scheme::dc                                              ? 1
       : S == Scheme::plm || S == Scheme::cp3 || S == Scheme::weno3 ? 3
@@ -30,11 +34,9 @@ struct SchemeTraits {
   static constexpr int ncoeff = S == Scheme::cp3     ? 3
                                 : S == Scheme::weno3 ? 12
                                 : S == Scheme::cp5   ? 5
-                                : S == Scheme::weno5 ? 48
+                                : weno5_table        ? 48
                                                      : 0;
-  static constexpr int ncoeff_nu = S == Scheme::cp5     ? 5
-                                   : S == Scheme::weno5 ? 48
-                                                        : 0;
+  static constexpr int ncoeff_nu = S == Scheme::cp5 ? 5 : weno5_table ? 48 : 0;
 };
 
 constexpr int kWeno5NuCoeff = SchemeTraits<Scheme::weno5>::ncoeff_nu;
@@ -109,7 +111,7 @@ DISPATCH_MACRO inline T weno3_point(T const* src, int stride, T const* c,
 //! three linear weights d. c is one face's row of a per-face x1 table or the
 //! uniform table, whose d is .3, .6, .1 (V3 C9: both read d, so the weights
 //! are in the table's dtype)
-template <typename T>
+template <typename T, bool Z = false>
 DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
                                     bool scale) {
   T const* c1 = c;
@@ -129,17 +131,25 @@ DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
   T p1 = _vvdot<5>(phi, c2);
   T p2 = _vvdot<5>(phi, c3);
 
-  T beta0 = T(13. / 12.) * SNAP_SQR(_vvdot<5>(phi, c4)) +
-            T(.25) * SNAP_SQR(_vvdot<5>(phi, c5));
-  T beta1 = T(13. / 12.) * SNAP_SQR(_vvdot<5>(phi, c6)) +
-            T(.25) * SNAP_SQR(_vvdot<5>(phi, c7));
-  T beta2 = T(13. / 12.) * SNAP_SQR(_vvdot<5>(phi, c8)) +
-            T(.25) * SNAP_SQR(_vvdot<5>(phi, c9));
-
+  T s0 = _vvdot<5>(phi, c4), f0 = _vvdot<5>(phi, c5);
+  T s1 = _vvdot<5>(phi, c6), f1 = _vvdot<5>(phi, c7);
+  T s2 = _vvdot<5>(phi, c8), f2 = _vvdot<5>(phi, c9);
   T const* d = c9 + 5;
-  T alpha0 = d[0] / SNAP_SQR(beta0 + weno_eps<T>());
-  T alpha1 = d[1] / SNAP_SQR(beta1 + weno_eps<T>());
-  T alpha2 = d[2] / SNAP_SQR(beta2 + weno_eps<T>());
+  T alpha0, alpha1, alpha2;
+  if constexpr (Z) {
+    T z0, z1, z2;
+    wenoz_smoothness(s0, f0, s1, f1, s2, f2, z0, z1, z2);
+    alpha0 = d[0] * z0;
+    alpha1 = d[1] * z1;
+    alpha2 = d[2] * z2;
+  } else {
+    T beta0 = T(13. / 12.) * SNAP_SQR(s0) + T(.25) * SNAP_SQR(f0);
+    T beta1 = T(13. / 12.) * SNAP_SQR(s1) + T(.25) * SNAP_SQR(f1);
+    T beta2 = T(13. / 12.) * SNAP_SQR(s2) + T(.25) * SNAP_SQR(f2);
+    alpha0 = d[0] / SNAP_SQR(beta0 + weno_eps<T>());
+    alpha1 = d[1] / SNAP_SQR(beta1 + weno_eps<T>());
+    alpha2 = d[2] / SNAP_SQR(beta2 + weno_eps<T>());
+  }
 
   return vscale * (alpha0 * p0 + alpha1 * p1 + alpha2 * p2) /
          (alpha0 + alpha1 + alpha2);
@@ -158,9 +168,29 @@ DISPATCH_MACRO inline T recon_point(T const* src, int stride, T const* row,
   } else if constexpr (S == Scheme::weno3) {
     return weno3_point(src, stride, row, scale);
   } else {
-    static_assert(S == Scheme::weno5, "dc, plm and ppm are tensor code");
-    return weno5_point<T>(src, stride, row, scale);
+    static_assert(SchemeTraits<S>::weno5_table,
+                  "dc, plm and ppm are tensor code");
+    return weno5_point < T, S == Scheme::wenoz > (src, stride, row, scale);
   }
+}
+
+// The owning thread replicates its boundary face directly from the register.
+// An ordinary Interp call receives a compact output view and stores one value.
+template <int Stencil, typename T>
+DISPATCH_MACRO inline void store_face(T* out, int stride, int start, int nline,
+                                      int face_offset, T value) {
+  if (face_offset < 0) {
+    out[start * stride] = value;
+    return;
+  }
+  constexpr int first = Stencil / 2 + 1;
+  int last = nline - first, face = start + face_offset;
+  if (face < first || face > last) return;
+  out[face * stride] = value;
+  if (face == first)
+    for (int i = 0; i < first; ++i) out[i * stride] = value;
+  if (face == last)
+    for (int i = last + 1; i < nline; ++i) out[i * stride] = value;
 }
 
 }  // namespace snap

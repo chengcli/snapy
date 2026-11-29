@@ -28,13 +28,14 @@ Scheme parse_scheme(std::string const& type) {
   if (type == "weno3") return Scheme::weno3;
   if (type == "cp5") return Scheme::cp5;
   if (type == "weno5") return Scheme::weno5;
+  if (type == "wenoz") return Scheme::wenoz;
   TORCH_CHECK(false, "Interp: unknown type " + type);
 }
 
 Scheme velocity_pressure_scheme(Scheme s) {
-  return s == Scheme::weno3   ? Scheme::cp3
-         : s == Scheme::weno5 ? Scheme::cp5
-                              : s;
+  if (s == Scheme::weno3) return Scheme::cp3;
+  if (s == Scheme::weno5 || s == Scheme::wenoz) return Scheme::cp5;
+  return s;
 }
 
 Interp InterpImpl::create(InterpOptions const& opts, Scheme s,
@@ -74,7 +75,8 @@ void InterpImpl::reset() {
       cp = register_buffer("cp", cm.flip({0}));
       x1_reset_tables(*this, cm_x1, cp_x1, kPoly5NuCoeff);
       break;
-    case Scheme::weno5: {
+    case Scheme::weno5:
+    case Scheme::wenoz: {
       // nine stencil rows, then the linear weights d (V3 C9: the uniform
       // table holds d like a per-face row, so FP32 reads them in FP32)
       auto rows = torch::tensor({{-1. / 6., 5. / 6., 1. / 3., 0., 0.},
@@ -104,22 +106,23 @@ int InterpImpl::stencils() const {
       SchemeTraits<S::dc>::stencil,    SchemeTraits<S::plm>::stencil,
       SchemeTraits<S::ppm>::stencil,   SchemeTraits<S::cp3>::stencil,
       SchemeTraits<S::weno3>::stencil, SchemeTraits<S::cp5>::stencil,
-      SchemeTraits<S::weno5>::stencil};
+      SchemeTraits<S::weno5>::stencil, SchemeTraits<S::wenoz>::stencil};
   return n[static_cast<int>(scheme)];
 }
 
 void InterpImpl::set_x1_coeffs(torch::Tensor const& x1f) {
-  if (scheme == Scheme::weno5)
+  if (scheme == Scheme::weno5 || scheme == Scheme::wenoz)
     return x1_set_coeffs(*this, x1f, &weno5_x1_coeffs);
   if (scheme == Scheme::cp5) return x1_set_coeffs(*this, x1f, &cp5_x1_coeffs);
-  TORCH_CHECK(false, "[", options->type(),
-              "] has no stretched-x1 reconstruction: route A builds "
-              "per-face coefficients for weno5 and cp5 only, and running ",
-              options->type(),
-              " here would silently apply uniform-grid arithmetic to a "
-              "non-uniform x1.  A deck that declares a stretched x1 "
-              "(cells/x1rat or geometry/x1f) must reconstruct x1 with "
-              "weno5 or cp5 (note Sec. 4.7)");
+  TORCH_CHECK(
+      false, "[", options->type(),
+      "] has no stretched-x1 reconstruction: route A builds "
+      "per-face coefficients for weno5, wenoz and cp5 only, and running ",
+      options->type(),
+      " here would silently apply uniform-grid arithmetic to a "
+      "non-uniform x1.  A deck that declares a stretched x1 "
+      "(cells/x1rat or geometry/x1f) must reconstruct x1 with "
+      "weno5, wenoz or cp5 (note Sec. 4.7)");
 }
 
 std::pair<torch::Tensor, torch::Tensor> InterpImpl::forward(
@@ -180,7 +183,7 @@ void InterpImpl::apply(torch::Tensor const& w, int dim,
   bool scale = options->scale();
   if (has_x1_coeffs()) {
     x1_forward_nu(w, dim, out, rows, rows_cache,
-                  scheme == Scheme::weno5 ? "weno5" : "cp5",
+                  scheme == Scheme::cp5 ? "cp5" : options->type().c_str(),
                   [&](at::TensorIterator& iter, torch::Tensor const& c) {
                     at::native::call_recon(out.device().type(), iter, c, dim, s,
                                            scale, c.size(1));
@@ -218,12 +221,33 @@ ReconstructOptions ReconstructOptionsImpl::from_node(
   return op;
 }
 
+namespace {
+bool paired_layout(const torch::Tensor& w) {
+  return w.is_contiguous() && !w.is_neg() &&
+         (w.scalar_type() == torch::kFloat32 ||
+          w.scalar_type() == torch::kFloat64) &&
+         w.numel() <= std::numeric_limits<int>::max() &&
+         !torch::autograd::compute_requires_grad(w) && !w._fw_grad(0).defined();
+}
+
+bool paired_wenoz(const torch::Tensor& w, const Interp& interp) {
+  return interp->scheme == Scheme::wenoz && !interp->has_x1_coeffs() &&
+         (w.is_cpu() || w.is_cuda()) && paired_layout(w) &&
+         at::native::call_wenoz_faces.is_device_supported(w.device().type());
+}
+}  // namespace
+
 // faces il..iu+1 of cells il..iu; the ghost faces copy the end values
 // (index diagram: lane-c-notes.md)
 void _apply_inplace(int dim, int il, int iu, const torch::Tensor& w,
                     Interp& pinterp, torch::Tensor wlr) {
   if (il > iu) return;
 
+  if (paired_wenoz(w, pinterp)) {
+    at::native::call_wenoz_faces(w.device().type(), w, wlr, dim,
+                                 pinterp->options->scale());
+    return;
+  }
   if (w.is_cuda() && pinterp->cm.defined()) {
     bool per_face = pinterp->has_x1_coeffs();
     auto side = [&](int s, torch::Tensor const& table, TensorCastCache& cache,
@@ -268,7 +292,7 @@ ReconstructImpl::ReconstructImpl(const ReconstructOptions& options_,
 
 void ReconstructImpl::reset() {
   // the group table: interp1 reconstructs density and the species,
-  // interp2 velocity and pressure (weno5 with cp5, weno3 with cp3)
+  // interp2 velocity and pressure (fifth-order WENO with cp5, weno3 with cp3)
   auto s = parse_scheme(options->interp()->type());
   pinterp1 = InterpImpl::create(options->interp(), s, this, "interp1");
   pinterp2 = InterpImpl::create(options->interp(), velocity_pressure_scheme(s),
@@ -289,19 +313,19 @@ torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
   int nvar = w.size(0);
   TORCH_CHECK(il <= iu, "il > iu");
 
-  bool fused_plm =
-      pinterp1->scheme == Scheme::plm && pinterp2->scheme == Scheme::plm &&
-      w.is_cuda() && w.is_contiguous() && !w.is_neg() &&
-      (w.scalar_type() == torch::kFloat32 ||
-       w.scalar_type() == torch::kFloat64) &&
-      w.numel() <= std::numeric_limits<int>::max() &&
-      at::native::call_plm_faces.is_device_supported(at::kCUDA) &&
-      !torch::autograd::compute_requires_grad(w) && !w._fw_grad(0).defined();
-  auto result = fused_plm ? torch::empty(vec, w.options())
-                          : torch::zeros(vec, w.options());
+  bool fused_plm = pinterp1->scheme == Scheme::plm &&
+                   pinterp2->scheme == Scheme::plm && w.is_cuda() &&
+                   paired_layout(w) &&
+                   at::native::call_plm_faces.is_device_supported(at::kCUDA);
   bool all_variables = fused_plm || phydro == nullptr || options->shock();
+  bool fused_wenoz = all_variables && paired_wenoz(w, pinterp1);
+  auto result = (fused_plm || fused_wenoz) ? torch::empty(vec, w.options())
+                                           : torch::zeros(vec, w.options());
   if (fused_plm) {
     at::native::call_plm_faces(w.device().type(), w, result, dim);
+  } else if (fused_wenoz) {
+    at::native::call_wenoz_faces(w.device().type(), w, result, dim,
+                                 pinterp1->options->scale());
   } else if (all_variables) {
     _apply_inplace(dim, il, iu, w, pinterp1, result);
   }

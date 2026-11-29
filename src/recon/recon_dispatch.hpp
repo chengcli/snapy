@@ -6,7 +6,7 @@
 
 namespace at::native {
 
-// One stub for every stencil scheme (snap::Scheme cp3, weno3, cp5, weno5).
+// One stub for every stencil scheme (cp3, weno3, cp5, weno5, wenoz).
 // rows is the scheme's uniform table (row_stride 0), or a per-face x1 table
 // of row_stride coefficients per face (cp5, weno5); then the CPU iterator
 // carries the row view as its second input (snap::x1_nu_iterator).
@@ -24,6 +24,11 @@ DECLARE_DISPATCH(padded_recon_fn, call_padded_recon);
 // Contiguous PLM input and both padded face arrays, in [side, ...] order.
 using plm_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim);
 DECLARE_DISPATCH(plm_faces_fn, call_plm_faces);
+
+// Uniform WENO-Z shares the cell's smoothness indicators across both faces.
+using wenoz_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim,
+                                bool scale);
+DECLARE_DISPATCH(wenoz_faces_fn, call_wenoz_faces);
 
 // FP32 radial pressure and density with their FP64 references. The two bool
 // outputs record the same nonpositive-total fallbacks as the face update.

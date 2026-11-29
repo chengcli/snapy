@@ -11,6 +11,7 @@
 
 #include "recon_dispatch.hpp"
 #include "recon_line.cuh"
+#include "wenoz.hpp"
 #include "x1_rows.hpp"
 
 namespace snap {
@@ -111,6 +112,13 @@ static void dispatch_recon(at::TensorIterator& iter, at::Tensor rows, int dim,
       }
       return recon_line_cuda<Scheme::weno5, false>(iter, rows, dim, scale,
                                                    "weno5", face_offset);
+    case Scheme::wenoz:
+      if (row_stride) {
+        return recon_line_cuda<Scheme::wenoz, true>(iter, rows, dim, scale,
+                                                    "wenoz_nu", face_offset);
+      }
+      return recon_line_cuda<Scheme::wenoz, false>(iter, rows, dim, scale,
+                                                   "wenoz", face_offset);
     default:
       TORCH_CHECK(false, "[call_recon] scheme ", scheme,
                   " has no stencil kernel");
@@ -158,6 +166,29 @@ void plm_faces_cuda(const at::Tensor& w, at::Tensor& faces, int dim) {
   });
 }
 
+void wenoz_faces_cuda(const at::Tensor& w, at::Tensor& faces, int dim,
+                      bool scale) {
+  at::cuda::CUDAGuard guard(w.device());
+  if (w.numel() == 0) return;
+  const int stride = w.stride(dim);
+  const int length = w.size(dim);
+  AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "wenoz_faces_cuda", [&]() {
+    const auto* input = w.const_data_ptr<scalar_t>();
+    auto* left = faces[ILT].data_ptr<scalar_t>();
+    auto* right = faces[IRT].data_ptr<scalar_t>();
+    at::native::launch_legacy_kernel<256, 1>(
+        w.numel(), [=] __device__(int idx) {
+          const int i = (idx / stride) % length;
+          if (i < 2 || i >= length - 2) return;
+          scalar_t minus, plus;
+          wenoz_faces(input + idx - 2 * stride, stride, scale, minus, plus);
+          const int base = idx - i * stride;
+          store_face<5>(right + base, stride, i, length, 0, minus);
+          store_face<5>(left + base, stride, i, length, 1, plus);
+        });
+  });
+}
+
 void restore_split_face_cuda(at::TensorIterator& iter) {
   at::cuda::CUDAGuard guard(iter.device());
   if (!iter.can_use_32bit_indexing()) {
@@ -189,6 +220,7 @@ namespace at::native {
 REGISTER_CUDA_DISPATCH(call_restore_split_face, &snap::restore_split_face_cuda);
 REGISTER_CUDA_DISPATCH(call_padded_recon, &snap::call_padded_recon_cuda);
 REGISTER_CUDA_DISPATCH(call_plm_faces, &snap::plm_faces_cuda);
+REGISTER_CUDA_DISPATCH(call_wenoz_faces, &snap::wenoz_faces_cuda);
 REGISTER_CUDA_DISPATCH(call_recon, &snap::call_recon_cuda);
 
 }  // namespace at::native
