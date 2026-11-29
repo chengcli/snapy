@@ -16,6 +16,38 @@ Throughput is in millions of interior cell updates per second. Each cell update 
 
 The Snapy rates are medians of six 100-step runs after ten warm-up steps, covering all six orders of the three modes on dart10 GPU 0. The ranges were 27.90–32.97 (FP64), 48.33–59.61 (mixed) and 84.12–84.27 (FP32). The clock brackets the time loop with CUDA synchronization and excludes initialization, field diagnostics and file output. Wang reports 100-step averages on different GPUs. The ratios within each row show the precision benefit on that system. [Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
 
+### RTX 5090 production RK2 performance by revision
+
+Each revision ran the same 4096 × 1024 Double Mach case on one RTX 5090
+on dungeon3 with PLM reconstruction, HLLC, total-pressure fluxes, strict CUDA
+graph execution and redo disabled. Each value is the median of six runs with
+10 warm-up steps and 100 timed steps. One cell update includes both RK2 stages.
+
+| Revision | Change | FP64 ms/step | Mixed ms/step | FP64 million cells/s | Mixed million cells/s |
+|---|---|---:|---:|---:|---:|
+| `0fa6b05d` | PR #387 baseline before kernel fusion | 31.82 | 21.26 | 131.8 | 197.3 |
+| `2d8e2c38` | Compute both PLM face states in one kernel | 18.64 | 14.93 | 225.0 | 280.9 |
+| `af845750` | Fuse flux divergence and RK updates | 13.15 | 9.82 | 318.9 | 427.1 |
+| `dfedf883` | PLM remeasured after adding WENO-Z | 13.14 | 9.81 | 319.2 | 427.5 |
+
+From the PR #387 baseline to `dfedf883`, throughput increased **2.42× in
+FP64** and **2.17× in mixed precision**. At `dfedf883`, the mixed run
+achieved 1.34× the throughput of the FP64 run.
+Wang reported 290 million cells/s in FP64 and 1,600 million cells/s in mixed
+precision (5.52×) for Kratos on an RTX 4090. The GPU models differ.
+[Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
+
+To reproduce, copy `examples/double_mach.yaml`, set `integration.redo` to
+`false`, `integration.execution` to `cuda-graph` and
+`integration.execution-strict` to `true`. Select total pressure with
+`dynamics.perturbation-flux: false`. Run from the build's tests directory
+with `deck` set to the path of that copy.
+
+```sh
+../bin/double_mach.release "$deck" cuda mesh-fp64 1024 100 10 1024
+../bin/double_mach.release "$deck" cuda mesh-fp32 1024 100 10 1024
+```
+
 ### Production RK2 CUDA graphs
 
 Both production modes capture each RK2 stage once with the default CUDA
