@@ -107,7 +107,8 @@ def run(steps, precision="float32", restart_at=None, device=None):
         assert bv["scalar_s"].dtype == bv["hydro_u"].dtype
         if step == 0:
             face_dtype = torch.float32 if precision == "float32" else torch.float64
-            assert block.module("scalar").buffer("F1").dtype == face_dtype
+            for name in ("F1", "F2", "F3"):
+                assert block.module("scalar").buffer(name).dtype == face_dtype
             assert block.module("scalar").buffer("D").dtype == torch.float64
         assert torch.isfinite(bv["scalar_s"]).all()
         assert torch.isfinite(bv["hydro_u"]).all()

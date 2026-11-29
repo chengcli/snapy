@@ -117,7 +117,7 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
   torch::Tensor rlr[3], mass[3] = {row(1), row(2), row(3)};
   if (_flux1.defined()) {
     rlr[0] = face_r(DIM1);
-    put(_flux1, priemann->forward(rlr[0][ILT], rlr[0][IRT], DIM1, mass[0]));
+    _flux1.copy_(priemann->forward(rlr[0][ILT], rlr[0][IRT], DIM1, mass[0]));
   }
 
   // cubed sphere: DIRECTION-SUFFIXED keys, as the hydro's, resolve the L/R
@@ -149,14 +149,16 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
     if (!flux[d]->defined()) continue;
     auto dcov = ph->scalar_flux_covariance(rlr[d][ILT], rlr[d][IRT], 3 - d);
     if (!dcov.defined()) {
-      put(*flux[d],
+      flux[d]->copy_(
           priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, mass[d]));
       continue;
     }
     cov = true;
     auto vel = mass[d] - ph->flux_covariance_dry(3 - d);
-    put(*flux[d],
-        priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, vel) + dcov);
+    // The covariance can include wide geometry. Round the completed face
+    // flux into its register before either neighbouring cell consumes it.
+    flux[d]->copy_(priemann->forward(rlr[d][ILT], rlr[d][IRT], 3 - d, vel) +
+                   dcov);
   }
 
   // S step (4), boundary.prescribed on this register too (S.rst rev 2.5
