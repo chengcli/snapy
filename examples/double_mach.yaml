@@ -11,6 +11,8 @@ geometry:
   cells: {nx1: 256, nx2: 64, nx3: 1, nghost: 3}
 distribute: {layout: slab, nb2: 1, nb3: 1, verbose: false}
 dynamics:
+  # The mesh-fp32 driver defaults to split pressure. Set perturbation-flux: false
+  # here to use total face pressure.
   flux-covariance: false
   equation-of-state: {type: ideal-gas, gammad: 1.4, limiter: false}
   reconstruct:
@@ -19,4 +21,4 @@ dynamics:
   riemann-solver: {type: hllc}
 boundary-condition:
   external: {x1-inner: extrapolation, x1-outer: extrapolation, x2-inner: extrapolation, x2-outer: extrapolation}
-integration: {type: rk2, implicit-scheme: 0, ncycle_out: 0}
+integration: {type: rk2, implicit-scheme: 0, ncycle_out: 0, redo: true}

@@ -35,8 +35,9 @@ void HydroImpl::reset() {
               "dynamics/precision must be float64 or float32");
   // conserve-axial-momentum: lane A's consumer makes the mode's refusals
   paam = std::make_shared<AxialMomentum>(this);
-  TORCH_CHECK(!fp32() || options->perturbation_flux(),
-              "dynamics/precision float32 requires perturbation-flux");
+  TORCH_CHECK(!fp32() || (options->eos()->type() == "ideal-moist" &&
+                          options->riemann()->type() == "hllc"),
+              "dynamics/precision float32 requires ideal-moist and HLLC");
 
   //// ---- (1) set up equation-of-state model ---- ////
   peos = EquationOfStateImpl::create(options->eos(), this);

@@ -51,7 +51,7 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
                      (pressure_delta - ref.cell_delta));
     else
       wx1[IPR] -= pref;
-    if (policy->fp32()) wx1[IPR] -= ref.gauge;
+    if (split && policy->fp32()) wx1[IPR] -= ref.gauge;
     wx1[IDN] -= dref;
   }
 
@@ -166,7 +166,7 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
   }
   auto pl = wtmp[ILT][IPR] + psf_lo;
   auto pr = wtmp[IRT][IPR] + psf_lo;
-  if (policy->fp32()) {
+  if (split && policy->fp32()) {
     pl += ref.gauge;
     pr += ref.gauge;
   }

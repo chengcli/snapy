@@ -108,7 +108,10 @@ class HydroOptions:
 
     @overload
     def perturbation_flux(self) -> bool:
-        """Perturbation-form flux. Deck key `dynamics/perturbation-flux`."""
+        """Split pressure into a reference and perturbation in the face flux
+        and apply the reference gradient separately. With false the flux
+        carries total pressure, including in mixed precision. Deck key
+        `dynamics/perturbation-flux`."""
         ...
 
     @overload

@@ -16,7 +16,54 @@ Throughput is in millions of interior cell updates per second. Each cell update 
 
 The Snapy rates are medians of six 100-step runs after ten warm-up steps, covering all six orders of the three modes on dart10 GPU 0. The ranges were 27.90–32.97 (FP64), 48.33–59.61 (mixed) and 84.12–84.27 (FP32). The clock brackets the time loop with CUDA synchronization and excludes initialization, field diagnostics and file output. Wang reports 100-step averages on different GPUs. The ratios within each row show the precision benefit on that system. [Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
 
-### Current production performance
+### Production RK2 CUDA graphs
+
+Both production modes capture each RK2 stage once with the default CUDA
+execution setting. The moving shock boundary is updated before each replay.
+The timer includes this update and the host's step-acceptance check.
+
+| Grid | Production precision | Eager ms/step | Graph ms/step | Eager / graph |
+|---|---|---:|---:|---:|
+| 256 × 64 | FP64 | 6.18 | 2.14 | 2.88× |
+| 256 × 64 | Mixed | 7.76 | 2.47 | 3.14× |
+| 4096 × 1024 | FP64 | 175.65 | 175.41 | 1.00× |
+| 4096 × 1024 | Mixed | 169.10 | 169.15 | 1.00× |
+
+Values are medians of three wall-clock runs per configuration on dart10 GPU 0
+(Quadro RTX 4000, 8 GiB). Both grids used one whole block. The smaller grid
+used 10 warm-up and 200 timed steps, and the larger grid used 6 warm-up and
+30 timed steps. To reproduce, set `integration.execution` to `eager` or
+`cuda-graph` in a copy of the deck and run the production driver with
+`64 200 10 64` or `1024 30 6 1024` after the precision argument.
+
+### Pressure flux and step acceptance
+
+For the gravity-free mixed-precision shock, set `dynamics.perturbation-flux`
+to `false` to reconstruct total pressure. Both directions share one FP32
+primitive buffer. HLLC carries pressure in the momentum flux, which removes
+the separate background-gradient calculation. Set `integration.redo` to
+`false` to skip the per-step acceptance checks. The shock driver uses a fixed
+timestep and computes endpoint diagnostics from conserved variables, so it
+can also skip the final primitive refresh when there are no configured outputs.
+
+| Pressure in the face flux | Redo | ms per RK2 step | Speedup |
+|---|---|---:|---:|
+| Perturbation | On | 168.53 | 1.00× |
+| Perturbation | Off | 156.55 | 1.08× |
+| Total | On | 116.55 | 1.45× |
+| Total | Off | 105.11 | 1.60× |
+
+These are medians of three runs per setting at 4096 × 1024 on dart10 GPU 0,
+with strict CUDA graph execution, six warm-up steps and 30 measured steps.
+Each run captured twice and replayed 72 times, including warm-up.
+
+At 1024 × 256, both mixed configurations completed 1,639 steps to t = 0.2.
+Against the production FP64 density field, the relative L1 error was
+2.17e−7 with split pressure and redo on, and 1.28e−7 with total pressure
+and redo off. The maximum pointwise relative errors were 1.29e−4 and
+1.75e−5 respectively.
+
+### Eager production performance
 
 Three rotating rounds on dart11 GPU 0 (Quadro RTX 4000) timed one
 4096 × 1024 block for 100 accepted RK2 steps after ten warm-ups. Each
@@ -124,6 +171,6 @@ python ../../docs/notes/analyze_double_mach.py fp64.f64 mixed.f64 --fp32 fp32.f6
 python ../../tests/test_double_mach.py ../bin/double_mach.release ../bin/double_mach.yaml --device cuda
 ```
 
-The CPU and CUDA regression checks advance all five modes to t = 0.2, locate the incident shock, verify reflected compression and undisturbed upstream gas, compare production and controlled RK2, and check that strip boundaries reproduce the whole-grid calculation. [Regression test](../../tests/test_double_mach.py)
+The CPU and CUDA regression checks advance all five modes to t = 0.2, locate the incident shock, verify reflected compression and undisturbed upstream gas, compare production and controlled RK2, and check that strip boundaries reproduce the whole-grid calculation. The CUDA regression also checks that production FP64 and mixed precision each capture two RK2 stages, replay them 410 times in 205 steps, and reproduce the eager final density field bit for bit. [Regression test](../../tests/test_double_mach.py)
 
 For the kernel profile, run `nsys profile --trace=cuda --sample=none --cpuctxsw=none -o mixed ../bin/double_mach.release ../bin/double_mach.yaml cuda mixed 1024 1 3 256` from the same directory. Repeat with the two other arithmetic modes. Export with `nsys export --type=sqlite mixed.nsys-rep`. The two `cudaDeviceSynchronize` calls in the runtime trace mark the timer boundaries. Select GPU activity starting after the first call returns and finishing by the return of the second call.

@@ -1,6 +1,7 @@
 // Mach-10 double Mach reflection on [0,4] x [0,1]. Compare three arithmetic
 // modes in a Cartesian operator driver and two standard MeshBlock controls.
 #include <snap/snap.h>
+#include <yaml-cpp/yaml.h>
 
 #include <chrono>
 #include <cmath>
@@ -114,10 +115,14 @@ int run(int argc, char** argv) {
               "double Mach reflection uses a 2D grid with three ghost cells");
   coord->nx1(nx).nx2(strip).x2max(double(strip) / ny);
   coord->global_nx1(nx).global_nx2(strip).global_x2max(double(strip) / ny);
+  // Older benchmark decks omitted this key and used split pressure in
+  // mesh-fp32.
+  options->hydro()->perturbation_flux(
+      mesh_split &&
+      YAML::LoadFile(argv[1])["dynamics"]["perturbation-flux"].as<bool>(true));
   if (mesh_step) {
     options->hydro()->eos()->type() = "ideal-moist";
     options->hydro()->anomaly() = mesh_split;
-    options->hydro()->perturbation_flux() = mesh_split;
     options->hydro()->precision() = mesh_split ? "float32" : "float64";
   }
   auto block = MeshBlock(options);
@@ -159,8 +164,9 @@ int run(int argc, char** argv) {
         shock.apply(u, (i + stage) * dt);
         block->forward(vars, dt, stage);
       }
-      TORCH_CHECK(block->check_redo(vars) == 0, "production step rejected at ",
-                  i);
+      // The prescribed dt and endpoint diagnostics use conserved variables.
+      TORCH_CHECK(block->check_redo(vars, /*refresh_primitives=*/false) == 0,
+                  "production step rejected at ", i);
       return;
     }
     shock.apply(u, i * dt);
@@ -210,7 +216,11 @@ int run(int argc, char** argv) {
             << ",\"p_min\":" << pressure.min().item<double>();
   if (mesh_step) {
     auto execution = block->execution_report();
-    std::cout << ",\"graph_replays\":" << execution.at("replays");
+    std::cout << std::boolalpha << ",\"redo\":" << options->redo()
+              << ",\"perturbation_flux\":"
+              << options->hydro()->perturbation_flux();
+    std::cout << ",\"graph_captures\":" << execution.at("captures")
+              << ",\"graph_replays\":" << execution.at("replays");
   }
   std::cout << "}\n";
   return 0;

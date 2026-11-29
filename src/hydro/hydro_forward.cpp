@@ -480,6 +480,9 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   auto& monitor = freg.monitor();
   // the split path's background and increments for the face sweeps
   IdealMoistPerturbations const* split = split_flux ? &perturb : nullptr;
+  // Total-pressure sweeps share one narrow primitive field. The vertical
+  // hydrostatic reconstruction still takes its reference from the wide state.
+  auto face_w = fp32() && !split_flux ? w.to(torch::kFloat32) : w;
   // a disabled direction's hydro flux is zero: its total is rewritten each
   // stage too, so the sources' posts (diffusion energy) never accumulate
   bool const off[3] = {options->disable_flux_x1(), options->disable_flux_x2(),
@@ -580,11 +583,12 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
       }
       wtmp = wb.forward(wx1, ref, *precon1, monitor);
     } else {
-      if (pmb->policy.fp32()) {
+      if (pmb->policy.fp32() && split_flux) {
         wtmp = reconstruct_faces(*this, {DIM1, 0, options->disable_flux_x1()},
                                  w, split, pressure_base1);
       } else {
-        wtmp = precon1->forward(wx1, DIM1);
+        auto input = wx1.is_same(w) ? face_w : wx1.to(face_w.scalar_type());
+        wtmp = precon1->forward(input, DIM1);
         post_face_floors(*precon1, monitor);
       }
       if (grav1) {
@@ -756,8 +760,9 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   bool const panel_faces = playout->options->is_cubed_sphere();
   auto reconstruct_horizontal = [&](FaceDir const& dir, torch::Tensor& base,
                                     torch::Tensor& pressure, Variables& send) {
-    auto faces = reconstruct_faces(*this, dir, w, split, base,
-                                   fp32() && panel_faces ? &pressure : nullptr);
+    auto faces =
+        reconstruct_faces(*this, dir, face_w, split, base,
+                          fp32() && split && panel_faces ? &pressure : nullptr);
     if (panel_faces) {
       send["hydro_wl:+"] = faces[ILT];
       send["hydro_wr:-"] = faces[IRT];

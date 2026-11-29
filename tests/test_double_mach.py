@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import yaml
 
 
 def check(binary, deck, device):
@@ -14,15 +15,33 @@ def check(binary, deck, device):
     nx = 4 * ny
     with tempfile.TemporaryDirectory() as tmp:
 
-        def evolve(mode, strip=ny):
+        def evolve(mode, strip=ny, *, eager=False, redo=True, split=True):
+            run_deck = deck
+            if eager or not redo or not split:
+                config = yaml.safe_load(deck.read_text())
+                config["integration"]["redo"] = redo
+                config["dynamics"]["perturbation-flux"] = split
+                if eager:
+                    config["integration"]["execution"] = "eager"
+                run_deck = Path(tmp) / "case.yaml"
+                run_deck.write_text(yaml.safe_dump(config))
             field = Path(tmp) / (mode + ".f64")
-            cmd = [str(binary), str(deck), device, mode, str(ny), "0", "0", str(strip), str(field)]
+            cmd = [
+                str(binary), str(run_deck), device, mode,
+                str(ny), "0", "0", str(strip), str(field),
+            ]
             result = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE)
             (report,) = (
                 json.loads(row) for row in result.stdout.splitlines() if row.startswith("{")
             )
             assert report["steps"] == 205 and report["time"] == 0.2
             assert report["p_min"] > 0 and report["rho_min"] > 0
+            if mode.startswith("mesh-"):
+                graph = device == "cuda" and not eager
+                assert report["redo"] == redo, report
+                assert report["perturbation_flux"] == (split and mode == "mesh-fp32"), report
+                assert report["graph_captures"] == (2 if graph else 0), report
+                assert report["graph_replays"] == (2 * report["steps"] if graph else 0), report
             return np.fromfile(field, dtype=np.float64).reshape(ny, nx)
 
         base = evolve("fp64")
@@ -34,7 +53,8 @@ def check(binary, deck, device):
             assert abs(front - (1 / 6 + (y + 4) / np.sqrt(3))) < 2 / ny
         assert base[: ny // 4].max() > 14
         np.testing.assert_allclose(base[:, -4:], 1.4, rtol=1e-8)
-        np.testing.assert_allclose(evolve("mesh-fp64"), base, rtol=1e-10)
+        production64 = evolve("mesh-fp64")
+        np.testing.assert_allclose(production64, base, rtol=1e-10)
         mixed = evolve("mixed")
         np.testing.assert_allclose(evolve("mixed", 8), mixed, rtol=1e-10)
         production = evolve("mesh-fp32")
@@ -43,6 +63,14 @@ def check(binary, deck, device):
         # The full RK trajectory exposes rounding in the conserved carry that
         # the pointwise shock tolerance alone would miss.
         assert np.abs(production - base).sum() / base.sum() < 1.5e-7
+        total = evolve("mesh-fp32", split=False)
+        np.testing.assert_allclose(total, base, rtol=2e-4)
+        np.testing.assert_array_equal(evolve("mesh-fp32", redo=False), production)
+        np.testing.assert_array_equal(evolve("mesh-fp32", redo=False, split=False), total)
+        if device == "cuda":
+            for mode, captured in (("mesh-fp64", production64), ("mesh-fp32", production)):
+                np.testing.assert_array_equal(evolve(mode, eager=True), captured)
+            np.testing.assert_array_equal(evolve("mesh-fp32", eager=True, redo=False, split=False), total)
 
 
 if __name__ == "__main__":
@@ -51,5 +79,10 @@ if __name__ == "__main__":
     parser.add_argument("deck", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
+    if args.device == "cuda":
+        from cuda_build import build_has_cuda, skip
+
+        if not build_has_cuda():
+            skip("Double Mach CUDA graph test needs a CUDA device")
     check(args.binary.resolve(), args.deck.resolve(), args.device)
     print("Double Mach reflection checks passed")

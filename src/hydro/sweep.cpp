@@ -49,7 +49,7 @@ torch::Tensor reconstruct_faces(HydroImpl& hydro, FaceDir const& dir,
   // conversion order 4: x2/x3 faces read density-weighted u and q (#289)
   auto const* conv = dim == DIM1 ? nullptr : hydro.conversion4();
   auto const& in = conv ? conv->horizontal_input(w) : w;
-  if (!hydro.fp32()) {
+  if (!hydro.fp32() || !perturb) {
     auto lr = recon->forward(in, dim);
     post_face_floors(*recon, monitor);
     return lr;
