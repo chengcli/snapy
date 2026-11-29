@@ -41,6 +41,14 @@ median wall time by the mixed median over nine alternating pairs.
 | C96/L26, dart11 GPU 1 | 38.739 s | 26.015 s | **1.49×** | 9/9 |
 | C48/L26, Apple M1 Max CPU | 19.752 s | 18.851 s | **1.05×** | 9/9 |
 
+For JW06 on the tested Quadro RTX 4000 GPUs, use split-pressure mixed precision.
+It saved 31–33% of the wall time relative to conventional FP64 and resolved
+weak atmospheric pressure gradients. On the M1 Max CPU, the 4.6% saving at
+C48 makes conventional FP64 a reasonable first choice. For the
+gravity-free GPU shock, use total-pressure mixed precision. With redo enabled,
+its speedup over conventional FP64 was 1.51×, compared with 1.04× for
+split-pressure mixed precision. [Double Mach timings](double-mach-reflection.md#pressure-flux-and-step-acceptance)
+
 ```sh
 python tests/bench_jw06.py --device cuda --resolution 48
 python tests/bench_jw06.py --device cuda --resolution 96
