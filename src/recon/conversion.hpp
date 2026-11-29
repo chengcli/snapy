@@ -53,11 +53,16 @@ class Conversion {
                EquationOfStateImpl& eos, bool limiter,
                torch::Tensor const& trips) const;
 
+  //! x2/x3 face input: w with W(u)'s Favre rows (u, q), as #289 assumes
+  torch::Tensor horizontal_input(torch::Tensor const& w) const;
+
  private:
   int is_ = 0, iu_ = -1;
   bool walls_[2] = {false, false};
   //! {kp, km} of L; the wall ghost weights; the rows with a positivity guard
   torch::Tensor kp_, km_, E_, pos_;
+  //! W(u) of the last forward, ghosts included
+  mutable torch::Tensor wu_;
 };
 
 }  // namespace snap
