@@ -116,8 +116,9 @@ class HydroOptions:
 
     @overload
     def precision(self) -> str:
-        """Dynamics precision: float64 or float32. Deck key
-        `dynamics/precision`."""
+        """Dynamics precision. float32 uses FP32 reconstruction and face fluxes
+        with FP64 conserved state, updates and hydrostatic reference on CPU
+        and CUDA. Deck key `dynamics/precision`."""
         ...
 
     @overload

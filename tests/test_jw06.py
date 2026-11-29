@@ -68,8 +68,9 @@ def evolve(device, subdivide, mode, execution, steps=3, noisy=False):
     if execution == "cuda-graph":
         report = mesh.execution_report()
         assert report["captures"] > 0 and report["eager"] == 0, report
-    dtype = torch.float32 if mode == "fp32" else torch.float64
-    assert all(s["hydro_u"].dtype == dtype for s in states)
+    assert all(s["hydro_u"].dtype == torch.float64 for s in states)
+    face_dtype = torch.float32 if mode == "fp32" else torch.float64
+    assert all(b.module("hydro").buffer("F1").dtype == face_dtype for b in mesh.blocks)
     panels = torch.empty((6, 5, args.resolution, args.resolution, args.levels), dtype=torch.float64)
     width = args.resolution // subdivide
     for rank, (block, state) in enumerate(zip(mesh.blocks, states)):

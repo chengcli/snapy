@@ -37,8 +37,12 @@ def check(binary, deck, device):
         np.testing.assert_allclose(evolve("mesh-fp64"), base, rtol=1e-10)
         mixed = evolve("mixed")
         np.testing.assert_allclose(evolve("mixed", 8), mixed, rtol=1e-10)
-        for density in (mixed, evolve("fp32"), evolve("mesh-fp32")):
+        production = evolve("mesh-fp32")
+        for density in (mixed, evolve("fp32"), production):
             np.testing.assert_allclose(density, base, rtol=2e-4)
+        # The full RK trajectory exposes rounding in the conserved carry that
+        # the pointwise shock tolerance alone would miss.
+        assert np.abs(production - base).sum() / base.sum() < 1.5e-7
 
 
 if __name__ == "__main__":

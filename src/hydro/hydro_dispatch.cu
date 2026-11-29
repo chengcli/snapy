@@ -163,8 +163,9 @@ __global__ void hydro_ref_x1_cuda_kernel(T const *w, T const *dx1f,
   }
 }
 
+template <typename T>
 __global__ void uniform_split_tile_kernel(const double* rho, const double* p,
-                                          const float* dr, const float* dp,
+                                          const T* dr, const T* dp,
                                           const double* dx, double* out,
                                           bool shared_rho, bool shared_p, int n,
                                           int iu, double g, bool inner,
@@ -196,12 +197,15 @@ void uniform_split_cuda(const torch::Tensor& rho, const torch::Tensor& p,
                         int iu, double g, bool inner, bool outer, bool clamp) {
   at::cuda::CUDAGuard guard(dr.device());
   int n = dx.numel();
-  uniform_split_tile_kernel<<<dr.numel() / n, ((n + 31) / 32) * 32,
-                              (IPR + 7) * n * sizeof(SRS),
-                              at::cuda::getCurrentCUDAStream()>>>(
-      rho.data_ptr<double>(), p.data_ptr<double>(), dr.data_ptr<float>(),
-      dp.data_ptr<float>(), dx.data_ptr<double>(), result.data_ptr<double>(),
-      rho.numel() == n, p.numel() == n, n, iu, g, inner, outer, clamp);
+  AT_DISPATCH_FLOATING_TYPES(dr.scalar_type(), "uniform_split_cuda", [&] {
+    uniform_split_tile_kernel<<<dr.numel() / n, ((n + 31) / 32) * 32,
+                                (IPR + 7) * n * sizeof(SRS),
+                                at::cuda::getCurrentCUDAStream()>>>(
+        rho.data_ptr<double>(), p.data_ptr<double>(), dr.data_ptr<scalar_t>(),
+        dp.data_ptr<scalar_t>(), dx.data_ptr<double>(),
+        result.data_ptr<double>(), rho.numel() == n, p.numel() == n, n, iu, g,
+        inner, outer, clamp);
+  });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

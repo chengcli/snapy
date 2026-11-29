@@ -26,7 +26,7 @@ TEST_P(DeviceTest, split_reference_matches_total_nonlinear_operator) {
       dw = dw.to(dtype);
       snap::HydroReferenceX1 actual(torch::stack({w, dw}, -1)), expected(w);
       op.evaluate_split(w, dw, 10., {}, actual);
-      if (grid == 0 && dw.scalar_type() == torch::kFloat32) {
+      if (grid == 0) {
         // Exercise a broadcast background column and a full three-D field.
         auto direct =
             op.uniform_split(w[IDN][0], w[IPR], dw[IDN], dw[IPR], 10.);
@@ -60,7 +60,6 @@ TEST_P(DeviceTest, split_reference_matches_total_nonlinear_operator) {
 }
 
 TEST_P(DeviceTest, uniform_column_stencil_matches_packed_at_walls) {
-  if (dtype != torch::kFloat32) GTEST_SKIP() << "FP32 increment specialization";
   auto opts = torch::TensorOptions().device(device).dtype(torch::kFloat64);
   for (int n : {8, 33, 128, 129}) {
     auto dx = torch::ones({n}, opts);
@@ -107,12 +106,10 @@ TEST_P(DeviceTest, split_reference_retains_increments_below_fp64_ulp) {
                               dw[IPR].to(torch::kFloat64), 1.e-14, 1.e-24));
   EXPECT_TRUE(torch::allclose(out.pref.select(-1, 1),
                               dw[IPR].to(torch::kFloat64), 1.e-14, 1.e-24));
-  if (dtype == torch::kFloat32) {
-    auto result = op.uniform_split(w[IDN], w[IPR], dw[IDN], dw[IPR], 0.);
-    EXPECT_TRUE(torch::equal(result[6], out.psf_lo.select(-1, 1)));
-    EXPECT_TRUE(
-        torch::allclose(result[8], out.pref.select(-1, 1), 1.e-14, 1.e-24));
-  }
+  auto result = op.uniform_split(w[IDN], w[IPR], dw[IDN], dw[IPR], 0.);
+  EXPECT_TRUE(torch::equal(result[6], out.psf_lo.select(-1, 1)));
+  EXPECT_TRUE(
+      torch::allclose(result[8], out.pref.select(-1, 1), 1.e-14, 1.e-24));
   EXPECT_LT(out.dref.select(-1, 1).abs().max().item<double>(), 1.e-34);
 }
 
@@ -133,10 +130,8 @@ TEST_P(DeviceTest,
   EXPECT_TRUE(
       torch::allclose(out.psf_lo.select(-1, 0) + out.psf_lo.select(-1, 1),
                       expected.psf_lo, 1.e-14, 1.e-14));
-  if (dtype == torch::kFloat32) {
-    auto result = op.uniform_split(w[IDN], w[IPR], dw[IDN], dw[IPR], 10.);
-    EXPECT_TRUE(torch::equal(
-        result[1], out.psf_hi.select(-1, 0) + out.psf_hi.select(-1, 1)));
-  }
+  auto result = op.uniform_split(w[IDN], w[IPR], dw[IDN], dw[IPR], 10.);
+  EXPECT_TRUE(torch::equal(
+      result[1], out.psf_hi.select(-1, 0) + out.psf_hi.select(-1, 1)));
   EXPECT_EQ(out.psf_hi.select(-1, 1).select(-1, 13).item<double>(), 0.);
 }

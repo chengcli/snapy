@@ -25,7 +25,7 @@ HydroImpl::HydroImpl(const HydroOptions& options_, torch::nn::Module* p)
 }
 
 void HydroImpl::reset() {
-  _forcing_work = _forcing_cast = torch::Tensor();
+  _forcing_work = torch::Tensor();
   TORCH_CHECK(pmb, "[Hydro] Parent MeshBlock is null");
   TORCH_CHECK(
       options->conversion_order() == 2 || options->conversion_order() == 4,
@@ -443,10 +443,13 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
   bool boundary = fp32() || solve_float;
   if (boundary) du = du.to(row.storage);
   du[IPR].sub_(peos->internal_energy_offset(du));
+  torch::Tensor rhs_roundoff;
   auto rhs64 = solve_float ? du.clone() : torch::Tensor();
   auto wi64 = wi.to(row.storage);
   if (solve_float) {
-    du = du.to(torch::kFloat32);
+    auto narrow_rhs = du.to(torch::kFloat32);
+    rhs_roundoff = du - narrow_rhs;
+    du = narrow_rhs;
     wi = wi.to(torch::kFloat32);
   }
   auto solid = other.count("solid") ? other.at("solid") : torch::Tensor();
@@ -474,8 +477,9 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
     du = du.to(row.storage);
     correction = correction.to(row.storage);
   }
-  // the retried columns' FP64 solution (rhs64 now holds it), in place of
-  // the FP32 stage's (I-6)
+  // Apply the narrow solver's change to the original FP64 explicit RHS.
+  // The fallback already evolved that RHS directly in its retried columns.
+  if (solve_float) du += rhs_roundoff;
   if (retry.defined())
     du = torch::where(retry.unsqueeze(0).unsqueeze(-1), rhs64, du);
   du[IPR].add_(peos->internal_energy_offset(du));

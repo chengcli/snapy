@@ -146,8 +146,9 @@ class HydroReferenceX1Operator {
     if (grid_ != kX1RefUniform || n < 6 || n > 128 ||
         (IPR + 7) * n * 2 * sizeof(double) > 32768 || dr.dim() != 3 ||
         dr.size(-1) != n || dr.numel() == 0 || dp.sizes() != dr.sizes() ||
-        dr.scalar_type() != torch::kFloat32 ||
-        dp.scalar_type() != torch::kFloat32 || !(dr.is_cpu() || dr.is_cuda()))
+        (dr.scalar_type() != torch::kFloat32 &&
+         dr.scalar_type() != torch::kFloat64) ||
+        dp.scalar_type() != dr.scalar_type() || !(dr.is_cpu() || dr.is_cuda()))
       return {};
     for (auto const& t : {rho, p}) {
       if (t.device() != dr.device() || t.scalar_type() != torch::kFloat64 ||

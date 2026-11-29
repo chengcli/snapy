@@ -28,7 +28,7 @@ def main():
     rounded = initial_state(block)["hydro_w"].float()
     bv, _ = block.initialize({"hydro_w": rounded})
     assert bv["hydro_w"].dtype == torch.float64
-    assert bv["hydro_u"].dtype == torch.float32
+    assert bv["hydro_u"].dtype == torch.float64
     run_steps(block, bv, 1, dt=0.01)
     for order, stretched, outflow in (
         (2, False, False),
@@ -63,7 +63,7 @@ def main():
         noise = interior(block, bv["hydro_u"])[kIV1].abs().max().item()
         print(f"rest scheme={scheme}: momentum={noise:.3e}", flush=True)
         assert noise < 2.0e-8
-        # Retry restores the exact FP32 input, including the dtype.
+        # Retry restores the exact mixed-mode input, including the dtype.
         saved = bv["hydro_u"].clone()
         for stage in range(len(block.intg.stages)):
             block.forward(bv, 0.05, stage)
@@ -72,7 +72,7 @@ def main():
                 assert torch.equal(interior(block, expected), interior(block, saved))
         bv["hydro_u"][kIPR, 3, 3, 10] = float("nan")
         assert block.check_redo(bv) == 1
-        assert bv["hydro_u"].dtype == torch.float32
+        assert bv["hydro_u"].dtype == torch.float64
         assert torch.equal(bv["hydro_u"], expected)
     cwd = os.getcwd()
     with tempfile.TemporaryDirectory() as tmp:
@@ -87,7 +87,7 @@ def main():
             run_steps(block, bv, 3, dt=0.05)
             resume = make(True, precision="float32", scheme=9, outputs=outputs)
             rv, _ = resume.initialize_from_restart(path)
-            assert rv["hydro_u"].dtype == torch.float32
+            assert rv["hydro_u"].dtype == torch.float64
             run_steps(resume, rv, 3, dt=0.05)
             assert torch.equal(bv["hydro_u"], rv["hydro_u"])
             print("FP32 restart: bit-identical", flush=True)

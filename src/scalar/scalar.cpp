@@ -65,10 +65,8 @@ void ScalarImpl::reset() {
   auto nc2 = pcoord->options->nc2();
   auto nc3 = pcoord->options->nc3();
 
-  // R-4's coordinate reset, so boundary.prescribed books with the face areas
-  // (S step 4); the scalar fluxes stay float64, as before
-  freg.reset(pcoord.get(), PrecisionPolicy("float64"), nvar(),
-             RegisterRequest());
+  // Tracer face fluxes use the same precision as their carrier mass flux.
+  freg.reset(pcoord.get(), pmb->policy, nvar(), RegisterRequest());
   _flux1 = register_buffer("F1", freg.totals()[0]);
   _flux2 = register_buffer("F2", freg.totals()[1]);
   _flux3 = register_buffer("F3", freg.totals()[2]);
@@ -96,11 +94,13 @@ torch::Tensor ScalarImpl::forward(StepDt dt, torch::Tensor u,
   auto ph = pmb->phydro;
   // the TOTAL dry density (anomaly storage adds the reference)
   auto rho = ph->dry_density(other.at("hydro_u")).to(u.options()).unsqueeze(0);
+  auto face_u = ph->fp32() ? pmb->policy.cast(Quantity::kFlux, u) : u;
+  auto face_rho = rho.to(face_u.scalar_type());
   // r = q_face / rho_face; q / rho of cell averages is second order (S177)
   auto face_r = [&](int dim) {
     auto recon = dim == DIM1 ? precon1 : precon;
-    auto rf = recon->forward(rho, dim), r = u / rho;  // donor r if rf <= 0
-    return torch::where(rf > 0., recon->forward(u, dim) / rf,
+    auto rf = recon->forward(face_rho, dim), r = face_u / face_rho;
+    return torch::where(rf > 0., recon->forward(face_u, dim) / rf,
                         torch::stack({r.roll(1, dim), r}));
   };
   // the fluxes, by direction, and the hydro dry-mass rows they ride on: the

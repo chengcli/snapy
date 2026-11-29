@@ -102,7 +102,7 @@ ReferenceFaces X1Reference::evaluate(X1ReferenceConfig const& cfg,
   HydroReferenceX1 reference;
   ReferenceFaces out;
   auto direct =
-      in.dp.defined() && !x1_split
+      fp32 && in.dp.defined() && !x1_split
           ? op_->uniform_split(in.rho0, in.pressure0, in.drho, in.dp, g)
           : torch::Tensor();
   if (direct.defined()) {

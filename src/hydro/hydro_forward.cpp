@@ -1047,7 +1047,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   // only a block carrying tracers needs the forcings' dry-density increment
   bool track_dry =
       pmb->pscalar && pmb->pscalar->nvar() > 0 && (pgrav || !sources.empty());
-  auto dry_before = track_dry ? du[IDN].clone() : torch::Tensor();
+  auto dry_before = track_dry && !fp32() ? du[IDN].clone() : torch::Tensor();
   // x1 mass-flux w (step 8): the Coriolis rows that read rho w wait for the
   // stage's final x1 mass transfer, so Coriolis sees w = 0 here
   auto ptype = pmb->pcoord->options->type();
@@ -1055,15 +1055,11 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   auto wc1 = mass_w ? px1m->before_solve(w) : torch::Tensor();
   paam->arm(ny);  // exact: the torque of F_d, in this Coriolis call only
   auto forcing_du = du;
-  if (fp32()) {
-    // Stage-local contents in reusable storage. Keep accumulation in FP64 and
-    // the explicit rounding to FP32 before addition to du unchanged.
-    if (!_forcing_work.defined() || _forcing_work.sizes() != du.sizes() ||
-        _forcing_work.device() != du.device()) {
-      _forcing_work =
-          torch::empty(du.sizes(), du.options().dtype(torch::kFloat64));
-      _forcing_cast = torch::empty_like(du);
-    }
+  bool separate_forcing = fp32() && (pgrav || !sources.empty());
+  if (separate_forcing) {
+    // Keep the source sum independent of the transport tendency. Tracers
+    // can then read the dry source directly, even for a sub-ulp increment.
+    ensure_like(_forcing_work, du);
     forcing_du = _forcing_work.zero_();
   }
   bool split_gravity =
@@ -1076,10 +1072,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
   StageState stage{w, temp, dt, wc1};
   for (auto const& r : sources.runs(SourcePhase::pre_implicit))
     sources.run(r, forcing_du, stage);
-  if (fp32()) {
-    _forcing_cast.copy_(forcing_du);
-    du += _forcing_cast;
-  }
+  if (separate_forcing) du += forcing_du;
   paam->disarm();  // the step-8 Coriolis call must not apply it again
   if (split_flux) {
     auto force = torch::zeros_like(du);
@@ -1099,8 +1092,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
       force[IVZ] = -face_gradient(pressure_base3, DIM3);
     du.index(interior) += dt * force.index(interior);
   }
-  _forcing_dry = track_dry ? (fp32() ? forcing_du[IDN].to(du.options())
-                                     : du[IDN] - dry_before)
+  _forcing_dry = track_dry ? (fp32() ? forcing_du[IDN] : du[IDN] - dry_before)
                            : torch::Tensor();
 
   // Face work uses the x1 mass flux after positivity limiting and
@@ -1292,7 +1284,7 @@ torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
     du.index(interior) += src.index(interior);
   }
 
-  return fp32() ? du.to(torch::kFloat32) : du;
+  return du;
 }
 
 }  // namespace snap
