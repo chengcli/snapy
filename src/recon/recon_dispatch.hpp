@@ -21,6 +21,10 @@ using padded_recon_fn = void (*)(at::TensorIterator &, at::Tensor, int dim,
                                  bool per_face);
 DECLARE_DISPATCH(padded_recon_fn, call_padded_recon);
 
+// Contiguous PLM input and both padded face arrays, in [side, ...] order.
+using plm_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim);
+DECLARE_DISPATCH(plm_faces_fn, call_plm_faces);
+
 // FP32 radial pressure and density with their FP64 references. The two bool
 // outputs record the same nonpositive-total fallbacks as the face update.
 using restore_face_fn = void (*)(at::TensorIterator &);

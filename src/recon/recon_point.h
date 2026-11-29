@@ -14,8 +14,7 @@
 
 namespace snap {
 
-//! every reconstruction scheme. dc, plm and ppm are tensor code; the other
-//! four are stencil kernels with a coefficient table
+//! Reconstruction schemes. cp3, weno3, cp5 and weno5 use coefficient tables.
 enum class Scheme : int { dc, plm, ppm, cp3, weno3, cp5, weno5 };
 
 //! stencil width and coefficient count of each scheme. ncoeff is the uniform

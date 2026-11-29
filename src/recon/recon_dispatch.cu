@@ -129,6 +129,35 @@ void call_padded_recon_cuda(at::TensorIterator& iter, at::Tensor rows, int dim,
                  face_offset);
 }
 
+// As in AthenaK's cell-wise PLM sweep, one thread computes both faces
+// from one slope. Keep Snapy's limiter evaluation order and ghost faces.
+void plm_faces_cuda(const at::Tensor& w, at::Tensor& faces, int dim) {
+  at::cuda::CUDAGuard guard(w.device());
+  if (w.numel() == 0) return;
+  const int stride = w.stride(dim);
+  const int length = w.size(dim);
+  AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "plm_faces_cuda", [&]() {
+    const auto* input = w.const_data_ptr<scalar_t>();
+    auto* left = faces[ILT].data_ptr<scalar_t>();
+    auto* right = faces[IRT].data_ptr<scalar_t>();
+    at::native::launch_legacy_kernel<256, 1>(
+        w.numel(), [=] __device__(int idx) {
+          const int i = (idx / stride) % length;
+          if (i == 0 || i == length - 1) return;
+          const scalar_t center = input[idx];
+          const scalar_t dl = center - input[idx - stride];
+          const scalar_t dr = input[idx + stride] - center;
+          const scalar_t product = dl * dr;
+          const scalar_t slope =
+              product > 0 ? (scalar_t(2) * product) / (dl + dr) : scalar_t(0);
+          const scalar_t half = scalar_t(0.5) * slope;
+          const int base = idx - i * stride;
+          store_face<3>(right + base, stride, i, length, 0, center - half);
+          store_face<3>(left + base, stride, i, length, 1, center + half);
+        });
+  });
+}
+
 void restore_split_face_cuda(at::TensorIterator& iter) {
   at::cuda::CUDAGuard guard(iter.device());
   if (!iter.can_use_32bit_indexing()) {
@@ -159,6 +188,7 @@ namespace at::native {
 
 REGISTER_CUDA_DISPATCH(call_restore_split_face, &snap::restore_split_face_cuda);
 REGISTER_CUDA_DISPATCH(call_padded_recon, &snap::call_padded_recon_cuda);
+REGISTER_CUDA_DISPATCH(call_plm_faces, &snap::plm_faces_cuda);
 REGISTER_CUDA_DISPATCH(call_recon, &snap::call_recon_cuda);
 
 }  // namespace at::native

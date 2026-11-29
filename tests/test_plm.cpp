@@ -215,6 +215,40 @@ TEST_P(DeviceTest, reconstruct_preserves_a_constant_field) {
   }
 }
 
+TEST_P(DeviceTest, plm_both_faces_and_ghosts_match_tensor_interpolation) {
+  auto opts = torch::device(device).dtype(dtype);
+  auto options = ReconstructOptionsImpl::create();
+  options->interp()->type("plm");
+  Reconstruct recon(options);
+  auto interp = make_interp("plm");
+  auto w = (2. + (0.031 * torch::arange(3 * 4 * 7 * 1031, opts)).sin())
+               .reshape({3, 4, 7, 1031});
+  for (int dim : {1, 2, 3}) {
+    int n = w.size(dim);
+    auto face = torch::arange(n, opts.dtype(torch::kLong)).clamp(2, n - 2);
+    auto [minus, plus] = interp->forward(w, dim);
+    auto result = recon->forward(w, dim);
+    EXPECT_TRUE(result[IRT].equal(minus.index_select(dim, face - 1))) << dim;
+    EXPECT_TRUE(result[ILT].equal(plus.index_select(dim, face - 2))) << dim;
+  }
+}
+
+TEST_P(DeviceTest, plm_reconstruction_preserves_input_gradients) {
+  auto opts = torch::device(device).dtype(dtype);
+  auto options = ReconstructOptionsImpl::create();
+  options->interp()->type("plm");
+  Reconstruct recon(options);
+  auto x = torch::arange(1, 10, opts).square().requires_grad_(true);
+  auto expected_input = x.detach().clone().requires_grad_(true);
+  auto [minus, plus] = make_interp("plm")->forward(expected_input, 0);
+  auto face = torch::arange(x.numel(), opts.dtype(torch::kLong)).clamp(2, 7);
+  (minus.index_select(0, face - 1) + plus.index_select(0, face - 2))
+      .sum()
+      .backward();
+  recon->forward(x, 0).sum().backward();
+  EXPECT_TRUE(torch::allclose(x.grad(), expected_input.grad()));
+}
+
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

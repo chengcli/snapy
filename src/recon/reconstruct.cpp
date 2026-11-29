@@ -1,3 +1,9 @@
+// C/C++
+#include <limits>
+
+// torch
+#include <torch/csrc/autograd/functions/utils.h>
+
 // yaml
 #include <yaml-cpp/yaml.h>
 
@@ -235,10 +241,18 @@ void _apply_inplace(int dim, int il, int iu, const torch::Tensor& w,
          per_face ? pinterp->cp_x1_cast : pinterp->cp_cast, il);
     return;
   }
-  auto outl = wlr[IRT].slice(dim, il - 1, iu + 1);
-  auto outr = wlr[ILT].slice(dim, il, iu + 2);
-
-  pinterp->forward(w, dim, outl, outr);
+  if (pinterp->scheme == Scheme::plm &&
+      torch::autograd::compute_requires_grad(w)) {
+    // The first differentiable copy gives wlr a grad_fn. Create the second
+    // destination view after that copy so it inherits the updated history.
+    auto [minus, plus] = pinterp->forward(w, dim);
+    wlr[IRT].slice(dim, il - 1, iu + 1).copy_(minus);
+    wlr[ILT].slice(dim, il, iu + 2).copy_(plus);
+  } else {
+    auto outl = wlr[IRT].slice(dim, il - 1, iu + 1);
+    auto outr = wlr[ILT].slice(dim, il, iu + 2);
+    pinterp->forward(w, dim, outl, outr);
+  }
   for (int s : {(int)IRT, (int)ILT}) {  // populate dummy regions
     wlr[s].slice(dim, 0, il) = wlr[s].select(dim, il).unsqueeze(dim);
     wlr[s].slice(dim, iu + 1) = wlr[s].select(dim, iu).unsqueeze(dim);
@@ -269,15 +283,29 @@ void ReconstructImpl::set_x1_faces(torch::Tensor const& x1f) {
 torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
   auto vec = w.sizes().vec();
   vec.insert(vec.begin(), 2);
-  auto result = torch::zeros(vec, w.options());
   int nghost = pinterp1->stencils() / 2 + 1;
   int il = nghost;
   int iu = w.size(dim) - nghost;
   int nvar = w.size(0);
   TORCH_CHECK(il <= iu, "il > iu");
 
-  if (phydro == nullptr) {
+  bool fused_plm =
+      pinterp1->scheme == Scheme::plm && pinterp2->scheme == Scheme::plm &&
+      w.is_cuda() && w.is_contiguous() && !w.is_neg() &&
+      (w.scalar_type() == torch::kFloat32 ||
+       w.scalar_type() == torch::kFloat64) &&
+      w.numel() <= std::numeric_limits<int>::max() &&
+      at::native::call_plm_faces.is_device_supported(at::kCUDA) &&
+      !torch::autograd::compute_requires_grad(w) && !w._fw_grad(0).defined();
+  auto result = fused_plm ? torch::empty(vec, w.options())
+                          : torch::zeros(vec, w.options());
+  bool all_variables = fused_plm || phydro == nullptr || options->shock();
+  if (fused_plm) {
+    at::native::call_plm_faces(w.device().type(), w, result, dim);
+  } else if (all_variables) {
     _apply_inplace(dim, il, iu, w, pinterp1, result);
+  }
+  if (phydro == nullptr) {
     result.clamp_min_(0.);
     return result;
   }
@@ -318,8 +346,7 @@ torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
     pr.clamp_min_(eos->pressure_floor());
   };
 
-  if (options->shock()) {
-    _apply_inplace(dim, il, iu, w, pinterp1, result);
+  if (all_variables) {
     // the floors of the non-shock path below (V3 C10); for the species, a
     // WENO undershoot would otherwise carry vapor up the gradient
     floor_density();

@@ -114,6 +114,8 @@ DEFINE_DISPATCH(call_restore_split_face);
 REGISTER_NO_CPU_DISPATCH(call_restore_split_face);
 DEFINE_DISPATCH(call_padded_recon);
 REGISTER_NO_CPU_DISPATCH(call_padded_recon);
+DEFINE_DISPATCH(call_plm_faces);
+REGISTER_NO_CPU_DISPATCH(call_plm_faces);
 
 REGISTER_ALL_CPU_DISPATCH(call_recon, &snap::call_recon_cpu);
 
