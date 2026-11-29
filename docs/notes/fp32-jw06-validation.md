@@ -4,6 +4,80 @@ The case uses a reflecting spherical shell from 113 m to 30 km above the JW06 re
 
 The benchmark uses the dry ideal-moist EOS, HLLC, WENO5, RK3, constant gravity and traditional Coriolis forcing. All six panels run on one device in one process. FP64 uses conventional total-state fluxes. FP32 uses anomaly storage and split fluxes. Both use the same physical options, timestep and accepted-step checks.
 
+## FP32 traditional Coriolis, direct dry face thermodynamics and radial rotation
+
+These measurements compare `471d98c4` with `59da471c`.
+
+Traditional cubed-sphere Coriolis now evaluates both basis transforms and the cross product in FP32 directly from the FP64 primitive and metric buffers. The timestep product and forcing sum stay in FP64. Dry CUDA HLLC writes both sides’ energy, gamma and sound speed directly into their stage buffers. Radial face rotation evaluates the FP64 metric products in registers and writes the two final FP32 rows directly. The hydrostatic reference and cancellation-sensitive pressure differences stay in FP64.
+
+Nine rotating rounds on Quadro RTX 4000 GPUs compared the preceding FP32 revision and both precision modes of the updated binary. Each sample measured 100 accepted RK3 steps after ten warm-ups under strict CUDA graph replay. The speedup divides the same-build FP64 median by the FP32 median. The CPU used nine alternating eager pairs.
+
+| Grid and device | Conventional FP64 | Optimized FP32 | FP32 / FP64 speedup | FP32 wins |
+|---|---:|---:|---:|---:|
+| C48/L26, dart10 GPU 0 | 10.700 s | **6.991 s** | **1.53×** | 9/9 |
+| C96/L26, dart11 GPU 1 | 39.832 s | **25.085 s** | **1.59×** | 9/9 |
+| C48/L26, Apple M1 Max CPU | 20.358 s | 17.997 s | 1.13× | 9/9 |
+
+Against the preceding FP32 revision (`471d98c4`), the median went from 7.691 to 6.991 s at C48 (9.1% less wall time, 9/9 wins) and from 27.787 to 25.085 s at C96 (9.7% less wall time, 9/9 wins).
+
+On dart11 GPU 1 an independent four-way C48 control measured 9.116 s for the preceding revision, 8.680 s for Coriolis alone (4.8% less, 9/9 wins), 9.001 s for HLLC face thermodynamics alone (1.3% less, 9/9 wins), and 8.495 s for the two together (6.8% less, 9/9 wins). A separate C48 control on dart10 GPU 0 added only radial face rotation to the other two changes. Median time went from 7.577 to 7.205 s (4.9% less, 6/9 wins). Repeating that isolated comparison on dart11 GPU 0 gave 7.025 and 6.944 s (1.2% less, 9/9 wins). The full PR speed gate uses the combined changes at both resolutions.
+
+| One C48/L26 RK3 step | Conventional FP64 | Optimized FP32 |
+|---|---:|---:|
+| HLLC flux, summed kernel-ms | 8.02 | 1.65 |
+| Radial reference, summed kernel-ms | 16.26 | 10.53 |
+| Diagnostic mask counts, summed kernel-ms | 1.18 | 1.26 |
+| ATen FP64 add, multiply and divide, summed kernel-ms | 92.11 | 43.34 |
+| ATen copies, summed kernel-ms | 6.16 | 11.60 |
+| Cast-enabled copies, summed kernel-ms (included above) | 0.16 | 6.98 |
+| ATen copy kernel executions | 1,116 | 1,938 |
+| Cast-enabled copy kernel executions | 90 | 930 |
+| CUDA device-to-device transfers | 2,178 | 1,086 |
+| CUDA device-to-device transfer volume, MiB | 1,381.2 | 421.0 |
+| GPU kernel executions | 17,942 | 16,952 |
+
+The profile covers one warmed RK3 step on dart10 GPU 1. Each entry is the median of five captures, with durations summed over six overlapping streams. The HLLC row counts the 54 flux solves. The new dry face thermodynamics kernel takes 0.73 summed kernel-ms across 54 launches at C48 and 2.37 at C96. Device-to-device transfers are CUDA memcpy events measured separately from ATen copy kernels. The cast-enabled row is a subset of ATen copies. The FP64 arithmetic row counts only ATen symbols containing `CUDAFunctor_add<double>`, `MulFunctor<double>` or `DivFunctor<double>`. Mixed kernels can use both precisions.
+
+| FP32 change vs. preceding PR head | C48 before → after | C96 before → after |
+|---|---:|---:|
+| Summed FP64 add/multiply/divide kernel-ms | 53.08 → 43.34 | 154.52 → 127.74 |
+| FP64 add/multiply/divide launches | 8,568 → 7,866 | 8,568 → 7,866 |
+| ATen copies, summed kernel-ms | 12.47 → 11.60 | 32.62 → 31.19 |
+| Cast-enabled copy launches | 966 → 930 | 966 → 930 |
+| CUDA device-to-device transfers | 1,590 → 1,086 | 2,076 → 1,140 |
+| CUDA device-to-device transfer volume, MiB | 800.7 → 421.0 | 3,781.6 → 1,600.5 |
+| GPU kernel launches | 18,500 → 16,952 | 18,500 → 16,952 |
+
+Zoey reported 59% (C48) and 56% (C96) in double kernels on an RTX 5090 at an earlier revision. On these Quadros, counting demangled symbols containing the word `double` and lacking the word `float` gave 75.95 → 65.92 kernel-ms at C48 and 204.54 → 177.90 at C96. The median within-trace shares moved from 55.47% to 54.57% and from 52.56% to 51.05%, respectively. This symbol-based measure includes storage types, such as the double energy-offset argument to the FP32 face thermodynamics kernel. Measuring FP64 instructions would require hardware counters. [Zoey’s RTX 5090 measurements](https://github.com/chengcli/snapy/pull/387#pullrequestreview-6101014996)
+
+To locate the remaining work, a separate C96 eager build used NVTX ranges inside the C++ block workers. Each CUDA kernel was matched to its runtime launch and the innermost active range on that thread. Across three captures the cubed-sphere metric source accounted for 1,368 FP64 add/multiply/divide launches per step. Finer ranges placed 828 in the lateral metric terms, 378 in the radial pressure term and 162 in the radial kinetic term. The EOS perturbation calculation alone accounted for 468 launches and 15.34 summed kernel-ms. Of 930 cast-enabled copies, horizontal face reconstruction issued 72 (2.76 kernel-ms) and panel flux reconciliation issued 324 (1.40 kernel-ms). Reconstruction builds a narrow primitive tensor for each horizontal sweep and then overwrites its pressure row using the wide gauge subtraction. These timings are eager attribution measurements. The wall-time gate and kernel tables use uninstrumented binaries with CUDA graph replay.
+
+At 120 simulated seconds the disturbed and balanced FP32 runs differed from conventional FP64 by 9.45e-5 and 9.28e-5 Pa RMS in lowest-cell pressure. The corresponding FP64 C48–C96 resolution differences were both 0.532 Pa RMS. The three-step C16 field comparison against the preceding FP32 revision found maxima of 1.63e-9 Pa in pressure and 8.84e-10 m/s in velocity on both six and 24 blocks. Adding radial rotation to the other two changes gave bitwise-identical results for all five fields on both decompositions. On CPU the two precision errors were 9.56e-05 and 9.38e-05 Pa RMS.
+
+The M1 Max FP32 CTest suite passed 41/41 and the native coordinate, forcing and Riemann executables passed 3/3. The dart10 coordinate, forcing and Riemann executables passed 164 cases. The Riemann suite skipped its two FP32 parametrizations of the FP64 angular-momentum deck test. The native oracles covered CPU and CUDA, both face dtypes, strided rotation views and all six panels. The CUDA JW06 decomposition, graph replay and cell-volume checks passed.
+
+Deploy matching Snapy host and CUDA libraries for the new dispatch entries. The solution uses the existing LibTorch and Kintera dependencies and preserves the Python API, input decks, halo payloads and restart representation.
+
+```sh
+for grid in 48 96; do
+  for mode in fp32 fp64; do
+    python examples/jw06.py --resolution "$grid" --mode "$mode" --device cuda --execution cuda-graph --warmup 10 --steps 100 --dt 1
+  done
+done
+python tests/bench_jw06.py --device cpu --execution eager --resolution 48
+python tests/test_jw06.py --device cuda --subdivide 2
+for device in cpu cuda; do
+  python tests/run_jw06_science.py --device "$device" --seconds 120
+  python tests/run_jw06_science.py --device "$device" --seconds 120 --balanced
+done
+python tests/test_cubed_sphere_cell_volume.py --device cuda --split-precision float32 --yaml tests/test_cubed_sphere_cell_volume.yaml
+test_coordinate
+test_forcing
+test_riemann
+env PYTHONPATH=/tmp/jw06-python:/tmp/snapy-cv.yhXZqv/packages DYLD_LIBRARY_PATH=/tmp/snapy-mailbox-compare/build/lib GLOO_SOCKET_IFNAME=lo0 ctest --test-dir /tmp/snapy-mailbox-compare/build -L 'fp32-foundations|fp32-compute' -j2 --output-on-failure
+env PYTHONPATH=/tmp/jw06-python:/tmp/snapy-cv.yhXZqv/packages DYLD_LIBRARY_PATH=/tmp/snapy-mailbox-compare/build/lib GLOO_SOCKET_IFNAME=lo0 ctest --test-dir /tmp/snapy-mailbox-compare/build -R '^(test_coordinate|test_forcing|test_riemann)\.release$' --output-on-failure
+```
+
 ## CUDA mask counts and dry face covariance
 
 The CUDA diagnostic now counts sliced face masks in parallel, writing one integer subtotal per block into the stage's existing diagnostic buffer. In the reviewed C48 trace, 126 of 198 counts used one CUDA block each. The optimized solver groups the left and right radial floors by quantity and uses 60–169 CUDA blocks per count at C48. The dry horizontal covariance stencil also writes all five flux rows in one kernel per panel, direction and stage. It reuses the two neighbouring mass fluxes and evaluates the pressure correction in FP64.
