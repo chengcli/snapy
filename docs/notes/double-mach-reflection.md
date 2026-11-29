@@ -1,0 +1,94 @@
+# Mach-10 double Mach reflection
+
+This experiment compares Snapy with the Cartesian shock problem in Wang (2025). It also measures the standard Snapy hydro integrator on the same initial data. The controlled precision comparison uses Snapy's ideal-gas EOS, piecewise linear reconstruction (PLM) and HLLC solver in both directions. [Wang, §IV.3, Figure 9 and Table 1](https://arxiv.org/html/2501.02317v2#S4.SS3)
+
+At 4096 × 1024 the Wang-style mixed solver ran **1.82× faster than its FP64 control**. After 6,554 steps to t = 0.2 its relative L1 density difference was **0.00161%**, with a **3.51%** peak near the initial shock foot. Wang reported a peak of approximately 1% or less. [Wang, §IV.3](https://arxiv.org/html/2501.02317v2#S4.SS3)
+
+## One-GPU performance
+
+Throughput is in millions of interior cell updates per second. Each cell update includes both Heun stages. Speedups divide each throughput by the FP64 throughput in the same row.
+
+| Solver and GPU, 4096 × 1024 | FP64 | Mixed | FP32 | Mixed speedup | FP32 speedup |
+|---|---:|---:|---:|---:|---:|
+| Snapy Cartesian operator driver, Quadro RTX 4000 | 32.65 | 59.30 | 84.21 | 1.82× | 2.58× |
+| Kratos, RTX 2080 Ti | 93 | 690 | 920 | 7.42× | 9.89× |
+| Kratos, RTX 4090 | 290 | 1,600 | 2,100 | 5.52× | 7.24× |
+
+The Snapy rates are medians of six 100-step runs after ten warm-up steps, covering all six orders of the three modes on dart10 GPU 0. The ranges were 27.90–32.97 (FP64), 48.33–59.61 (mixed) and 84.12–84.27 (FP32). The clock brackets the time loop with CUDA synchronization and excludes initialization, field diagnostics and file output. Wang reports 100-step averages on different GPUs. The ratios within each row show the precision benefit on that system. [Wang, Table 1](https://arxiv.org/html/2501.02317v2#S4.T1)
+
+### Production controls
+
+At the paper's 4096 × 1024 resolution the ordinary `MeshBlock::forward` path achieved **22.89 M cells/s in FP64 and 27.05 M cells/s in atmospheric `precision=float32` (1.18×)** on dart10 GPU 0. Both modes fit on the device as a single block. At 1024 × 256 the rates were 21.41 and 24.97 M cells/s (1.17×). Both use the standard dry ideal-moist EOS, both RK2 stages and the usual accepted-step check. The atmospheric FP32 mode uses the upstream gas as the anomaly reference and enables perturbation flux. The default CUDA executor reported zero graph replays for RK2 on this revision.
+
+At 1024 × 256 on the same GPU the controlled driver achieved 32.35, 59.88 and 83.74 M cells/s (1.85× mixed and 2.59× FP32). On the Apple M1 Max CPU with four Torch threads it achieved 7.44, 10.12 and 11.91 M cells/s (1.36× and 1.60×). The production controls and the smaller-grid comparisons use the median of three runs per mode. The production and controlled drivers do different amounts of work per step, so each speedup uses its own FP64 baseline.
+
+### Where the mixed step spends time
+
+One warmed RK2 step on dart11 GPU 1 at 4096 × 1024 gave these Nsight Systems measurements. Durations are summed GPU milliseconds. The arithmetic row counts ATen add, multiply and divide functors. The tensor copy row counts ATen direct-copy kernels including dtype conversions. CUDA memcpy events appear in their own row.
+
+| One RK2 step | FP64 | Mixed | FP32 |
+|---|---:|---:|---:|
+| HLLC flux kernel, 16 launches | 18.34 | 3.89 | 3.86 |
+| Cell-centred conserved-to-primitive conversion, 8 launches | 10.26 | 10.45 | 1.18 |
+| ATen add, multiply and divide, 301 launches | 65.33 | 33.50 | 28.19 |
+| Tensor copy kernels | 11.30 | 11.91 | 5.78 |
+| All GPU kernels | 121.77 | 67.81 | 47.07 |
+| GPU kernel launches | 605 | 629 | 605 |
+| Device-to-device memcpy, 96 transfers | 4.77 | 2.55 | 2.55 |
+| Device-to-device volume, MiB | 787.2 | 393.6 | 393.6 |
+
+The mixed HLLC flux kernel ran 4.72× faster and used 5.7% of the mixed kernel time. Its cell-centred primitive recovery still took 10.45 ms in FP64. The 24 extra mixed-mode copy launches narrow the primitive field once and widen each directional face flux once per strip and stage. They account for 4.30 ms, included in the 11.91 ms copy total. The arithmetic and tensor-copy rows together account for two-thirds of the mixed kernel time. These measurements identify costs in Snapy. Quantifying how much of the cross-code gap comes from kernel organization requires running both codes on the same GPU.
+
+## Accuracy at t = 0.2
+
+![FP64 density, mixed-precision density, and their relative difference](figures/double-mach-reflection.png)
+
+Pointwise differences use `abs(rho - rho64) / rho64`. The relative L1 difference uses `sum(abs(rho - rho64)) / sum(rho64)`. Both use every interior cell, including shocks. Wang reports a maximum mixed/FP64 density difference of about 1% or less at 4096 × 1024. Each code compares against its own FP64 field. [Wang, Figure 9](https://arxiv.org/html/2501.02317v2#S4.F9)
+
+| Grid | Mixed maximum | Mixed relative L1 | FP32 maximum | FP32 relative L1 |
+|---|---:|---:|---:|---:|
+| 256 × 64 | 1.80e−6 | 6.60e−8 | 1.03e−5 | 4.81e−7 |
+| 512 × 128 | 1.42e−5 | 1.15e−7 | 5.78e−5 | 1.18e−6 |
+| 1024 × 256 | 2.40e−5 | 1.27e−7 | 1.04e−3 | 3.04e−6 |
+| 4096 × 1024 | 3.51e−2 | 1.61e−5 | 4.19e−2 | 3.37e−5 |
+
+At full resolution, 99% of cells had a mixed/FP64 difference below 0.0118%. Of 4,194,304 cells, 255 exceeded 1%. The worst was at (0.17139, 0.04053), just above the initial shock foot at x = 1/6. The FP64 density there was 19.4462 and the mixed density was 18.7635. The pure FP32 run reached a 4.19% peak at (0.18604, 0.06006). The near-top FP64 incident front at y = 0.97705 was within one cell of its analytic position. The full FP64, mixed and FP32 evolutions took 845.47, 465.77 and 327.00 seconds, respectively, on individual Quadros on dart10 and dart11. All three endpoint fields had finite conserved variables and positive density and pressure.
+
+At 1024 × 256, the two independent FP64 time updates (controlled and production) agreed to a maximum relative density difference of 2.75e−12 after 1,639 steps. Production FP32 differed from production FP64 by 4.90e−4 maximum and 4.88e−6 relative L1.
+
+## Numerical setup
+
+The domain is [0, 4] × [0, 1] with square cells and ideal-gas γ = 1.4. Ahead of the incident shock, (ρ, u, v, p) = (1.4, 0, 0, 1). Behind it the state is (8, 8.25 cos 30°, −8.25 sin 30°, 116.5). At time t the incident front lies at x = 1/6 + (y + 20t)/√3. The bottom boundary imposes the postshock state left of x = 1/6 and reflects the normal momentum to the right. The top ghost cells follow the analytic shock at each stage. The left boundary supplies postshock gas and the right boundary extrapolates.
+
+The fixed timestep is 0.2 / ceil(6.4 × Ny), giving 6,554 steps on the finest grid. Cell-centre initialization and the analytic boundary decision use FP64 coordinates across modes. The controlled solver uses Snapy's harmonic slope limiter. The paper specifies the physical problem and solver family, and leaves some implementation choices, including the timestep for this case, unspecified. The production control uses an equivalent constant-γ dry gas. [Input deck](../../examples/double_mach.yaml) · [Driver](../../examples/double_mach.cpp)
+
+| Operator or storage | FP64 | Mixed | FP32 |
+|---|---|---|---|
+| Conserved state, primitive recovery and Heun predictor | FP64 | FP64 | FP32 |
+| PLM face states and HLLC arithmetic | FP64 | FP32 | FP32 |
+| Flux differencing and RK accumulation | FP64 | FP64 | FP32 |
+
+The mixed driver widens the shared face flux before forming the conservative difference. The three controlled modes use the same eager operations and four 256-row strips at the largest resolution. Each strip reads its halo from the global stage state and runs the full stencil on both sides of a shared face. The strips keep the run on one 8 GiB GPU. Kratos keeps reconstruction data in GPU shared memory during flux calculation. The Snapy driver materializes intermediate tensors between PLM, HLLC and differencing. [Wang, §§III.2–III.3](https://arxiv.org/html/2501.02317v2#S3.SS2)
+
+## Reproduce
+
+From a configured build with tests enabled, run from the build's tests directory so kintera can find its `nasa9.dat` resource. Arguments after the deck select device, precision, number of rows, timed steps, warm-up steps, strip height and an optional raw density output. Zero steps and zero warm-ups request the full scientific integration. The output contains native-endian FP64 density in row-major order with x varying fastest.
+
+```sh
+cmake --build build --target double_mach.release -j4
+ctest --test-dir build -R '^test_double_mach$' --output-on-failure
+cd build/tests
+for mode in fp64 mixed fp32; do
+  ../bin/double_mach.release ../bin/double_mach.yaml cuda "$mode" 1024 100 10 256
+  ../bin/double_mach.release ../bin/double_mach.yaml cuda "$mode" 1024 0 0 256 "$mode.f64"
+done
+for mode in mesh-fp64 mesh-fp32; do
+  ../bin/double_mach.release ../bin/double_mach.yaml cuda "$mode" 1024 100 10 1024
+done
+python ../../docs/notes/analyze_double_mach.py fp64.f64 mixed.f64 --fp32 fp32.f64 --plot reflection.png
+python ../../tests/test_double_mach.py ../bin/double_mach.release ../bin/double_mach.yaml --device cuda
+```
+
+The CPU and CUDA regression checks advance all five modes to t = 0.2, locate the incident shock, verify reflected compression and undisturbed upstream gas, compare production and controlled RK2, and check that strip boundaries reproduce the whole-grid calculation. [Regression test](../../tests/test_double_mach.py)
+
+For the kernel profile, run `nsys profile --trace=cuda --sample=none --cpuctxsw=none -o mixed ../bin/double_mach.release ../bin/double_mach.yaml cuda mixed 1024 1 3 256` from the same directory. Repeat with the two other arithmetic modes. Export with `nsys export --type=sqlite mixed.nsys-rep`. The two `cudaDeviceSynchronize` calls in the runtime trace mark the timer boundaries. Select GPU activity starting after the first call returns and finishing by the return of the second call.

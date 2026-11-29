@@ -767,6 +767,11 @@ endif()
 # ============= #
 # Example Tests #
 # ============= #
+add_test(NAME test_double_mach
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_double_mach.py
+          $<TARGET_FILE:double_mach.${buildl}> ${CMAKE_SOURCE_DIR}/examples/double_mach.yaml)
+set_tests_properties(test_double_mach PROPERTIES TIMEOUT 120 LABELS "reference;hydro"
+                     ENVIRONMENT "OMP_NUM_THREADS=2")
 set(reference_examples straka)
 if(FULL_TESTS)
   list(APPEND reference_examples shallow_xy shallow_splash)
