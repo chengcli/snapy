@@ -98,13 +98,6 @@ void call_recon_cpu(at::TensorIterator& iter, torch::Tensor rows, int dim,
                                                  "poly5_nu");
       }
       return recon_line_cpu<Scheme::cp5, false>(iter, rows, dim, scale, "cp5");
-    case Scheme::weno5:
-      if (row_stride) {
-        return recon_line_cpu<Scheme::weno5, true>(iter, rows, dim, scale,
-                                                   "weno5_nu");
-      }
-      return recon_line_cpu<Scheme::weno5, false>(iter, rows, dim, scale,
-                                                  "weno5");
     case Scheme::wenoz:
       if (row_stride) {
         return recon_line_cpu<Scheme::wenoz, true>(iter, rows, dim, scale,
@@ -206,6 +199,8 @@ DEFINE_DISPATCH(call_padded_recon);
 REGISTER_NO_CPU_DISPATCH(call_padded_recon);
 DEFINE_DISPATCH(call_recon_faces);
 REGISTER_ALL_CPU_DISPATCH(call_recon_faces, &snap::recon_faces_cpu);
+REGISTER_MPS_DISPATCH(call_recon_faces,
+                      &snap::OnHost<&snap::recon_faces_cpu>::run);
 
 REGISTER_ALL_CPU_DISPATCH(call_recon, &snap::call_recon_cpu);
 

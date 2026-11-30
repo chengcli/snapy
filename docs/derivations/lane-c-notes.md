@@ -384,16 +384,24 @@ instantiation computes in FP32 throughout; FP64 is unchanged.
 
 ### recon_line_cuda
 
-PLM and WENO5 use a direct-load cell kernel for dense reconstruction on
-CPU and CUDA. Each cell reads its stencil, evaluates both faces and fills the
-ghost slots that copy its boundary face. WENO5 shares its scaled stencil
-between the two coefficient tables. On stretched x1 each stencil start
-selects its own row in both tables. With `shock: false`, the velocity and
-pressure group uses the same traversal with its CP5 tables. Standalone
-WENO5 interpolation on CUDA reads its strided stencil directly. The paired
-CUDA kernel applies the scalar nonnegative floor before storing either
-face. Hydro reconstruction records the density, pressure and species floor
-masks for the stage monitor.
+PLM and WENO5 use one direct-load cell kernel for standalone interpolation and
+full reconstruction on CPU and CUDA. Each cell reads its stencil, evaluates
+both faces and fills the ghost slots that copy its boundary face. WENO5 shares
+its scaled stencil between the two coefficient tables. On stretched x1 each
+stencil start selects its own row in both tables. With `shock: false`, the
+velocity and pressure group uses the same traversal with its CP5 tables.
+Compact output stores just the valid stencils. Strided inputs are made
+contiguous for the same kernel, and supplied strided output views receive the
+computed faces. The kernels accept FP32 and FP64 with 32-bit cell indices. MPS
+runs the CPU kernel through the host adapter. PLM and WENO5 are forward-only
+and report an error when autograd is requested. The paired CUDA kernel applies
+the scalar nonnegative floor before storing either face. Hydro reconstruction
+records the density, pressure and species floor masks for the stage monitor.
+
+A PLM or WENO5 row can span several 256-thread CUDA blocks in one launch.
+Each thread reads its neighbours across block boundaries directly from the
+input tensor. Row length therefore requires no separate batch or shared-memory
+tile for these schemes.
 
 The remaining CUDA line kernels stage short lines in shared memory. They
 split large variable groups into batches and tile lines longer than 1024

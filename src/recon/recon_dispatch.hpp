@@ -6,9 +6,9 @@
 
 namespace at::native {
 
-// One stub for every stencil scheme (cp3, weno3, cp5, weno5, wenoz).
+// Single-face stencil schemes (cp3, weno3, cp5, wenoz).
 // rows is the scheme's uniform table (row_stride 0), or a per-face x1 table
-// of row_stride coefficients per face (cp5, weno5); then the CPU iterator
+// of row_stride coefficients per face (cp5, wenoz); then the CPU iterator
 // carries the row view as its second input (snap::x1_nu_iterator).
 using recon_fn = void (*)(at::TensorIterator &iter, at::Tensor rows, int dim,
                           int scheme, bool scale, int64_t row_stride);
@@ -21,7 +21,8 @@ using padded_recon_fn = void (*)(at::TensorIterator &, at::Tensor, int dim,
                                  bool per_face);
 DECLARE_DISPATCH(padded_recon_fn, call_padded_recon);
 
-// Direct reconstruction of both padded faces of a contiguous cell tensor.
+// Direct reconstruction of both faces. PLM and WENO5 also accept compact
+// output.
 using recon_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim,
                                 int scheme, bool scale, const at::Tensor &cm,
                                 const at::Tensor &cp, bool per_face,

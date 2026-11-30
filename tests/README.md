@@ -58,7 +58,10 @@ pairs in which the new build was faster.
 
 | Case | Scheme | M1 Max baseline → new (ms) | CPU wins | RTX 5090 baseline → new (ms) | GPU wins |
 |---|---|---:|---:|---:|---:|
-| Straka | PLM | 13.833 → 12.210 | 9/9 | 3.914 → 3.888 | 9/9 |
-| Straka | WENO5 | 12.858 → 12.380 | 9/9 | 2.620 → 2.561 | 9/9 |
-| Bryan | PLM | 178.633 → 166.369 | 9/9 | 13.004 → 12.857 | 7/9 |
-| Bryan | WENO5 | 152.102 → 151.056 | 9/9 | 9.888 → 9.760 | 7/9 |
+| Straka | PLM | 13.944 → 12.199 | 9/9 | 3.912 → 3.886 | 8/9 |
+| Straka | WENO5 | 12.942 → 12.477 | 9/9 | 2.625 → 2.571 | 9/9 |
+| Bryan | PLM | 175.985 → 165.862 | 9/9 | 12.978 → 12.817 | 7/9 |
+| Bryan | WENO5 | 152.180 → 151.393 | 6/9 | 9.961 → 9.765 | 7/9 |
+
+Seven of eight gates passed. CPU Bryan WENO5 improved its median by 0.5%
+and won six pairs. The gate requires seven.

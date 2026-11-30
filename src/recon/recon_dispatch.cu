@@ -87,56 +87,6 @@ void recon_line_cuda(at::TensorIterator& iter, at::Tensor rows, int dim,
   });
 }
 
-// Standalone Interp.left/right and strided views can supply independently
-// strided destinations. Index each stencil start with its coefficient row.
-static void weno5_side_cuda(at::TensorIterator& line, const at::Tensor& rows,
-                            int dim, bool scale, bool per_face, int offset) {
-  at::cuda::CUDAGuard guard(line.device());
-  const auto& w = line.input();
-  const auto& out = line.output();
-  const auto length = w.size(dim);
-  const auto starts = w.narrow(dim, 0, length - 4);
-  const auto dest = offset < 0 ? out : out.narrow(dim, offset, length - 4);
-  if (per_face) {
-    TORCH_CHECK(dim == w.dim() - 1, "per-face rows require the x1 dimension");
-    x1_coeffs_check_rows(length - 4, rows, kWeno5NuCoeff, "weno5");
-  } else {
-    TORCH_CHECK(rows.is_contiguous() && rows.numel() == kWeno5NuCoeff,
-                "weno5 requires a 48-coefficient table");
-  }
-  const auto row = per_face ? x1_coeffs_row_view(rows, dest, dim)
-                            : rows.view({-1}).select(0, 0);
-  auto iter = at::TensorIteratorConfig()
-                  .resize_outputs(false)
-                  .add_output(dest)
-                  .add_input(starts)
-                  .add_input(row)
-                  .build();
-  const auto stride = w.stride(dim);
-  AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "weno5_side_cuda", [&] {
-    for (auto& part : iter.with_32bit_indexing()) {
-      if (part.numel() == 0) continue;
-      native::gpu_kernel<3>(
-          part, [=] GPU_LAMBDA(char* const data[3], unsigned int offsets[3]) {
-            const auto* src =
-                reinterpret_cast<const scalar_t*>(data[1] + offsets[1]);
-            const auto* coeff =
-                reinterpret_cast<const scalar_t*>(data[2] + offsets[2]);
-            const scalar_t stencil[] = {src[0], src[stride], src[2 * stride],
-                                        src[3 * stride], src[4 * stride]};
-            *reinterpret_cast<scalar_t*>(data[0] + offsets[0]) =
-                weno5_point(stencil, 1, coeff, scale);
-          });
-    }
-  });
-  if (offset >= 0) {
-    const int ng = SchemeTraits<Scheme::weno5>::stencil / 2 + 1;
-    out.slice(dim, 0, ng).copy_(out.select(dim, ng).unsqueeze(dim));
-    out.slice(dim, length - ng + 1)
-        .copy_(out.select(dim, length - ng).unsqueeze(dim));
-  }
-}
-
 static void dispatch_recon(at::TensorIterator& iter, at::Tensor rows, int dim,
                            int scheme, bool scale, int64_t row_stride,
                            int face_offset) {
@@ -154,9 +104,6 @@ static void dispatch_recon(at::TensorIterator& iter, at::Tensor rows, int dim,
       }
       return recon_line_cuda<Scheme::cp5, false>(iter, rows, dim, false, "cp5",
                                                  face_offset);
-    case Scheme::weno5:
-      return weno5_side_cuda(iter, rows, dim, scale, row_stride != 0,
-                             face_offset);
     case Scheme::wenoz:
       if (row_stride) {
         return recon_line_cuda<Scheme::wenoz, true>(iter, rows, dim, scale,

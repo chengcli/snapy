@@ -150,17 +150,9 @@ DISPATCH_MACRO inline T weno5_weighted(T const* phi, T vscale, T const* c) {
          (alpha0 + alpha1 + alpha2);
 }
 
-template <typename T, bool Z = false>
-DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
-                                    bool scale) {
-  T phi[5];
-  T vscale = weno_scale<5>(src, stride, scale, phi);
-  return vscale == T(0) ? T(0) : weno5_weighted<T, Z>(phi, vscale, c);
-}
-
 //! one face of a stencil scheme: the loop body of the CPU loop and the CUDA
 //! line kernel. row is the uniform table, or with Nu one face's row of a
-//! per-face x1 table (cp5, weno5)
+//! per-face x1 table (cp5, wenoz)
 template <Scheme S, typename T, bool Nu = false>
 DISPATCH_MACRO inline T recon_point(T const* src, int stride, T const* row,
                                     bool scale) {
@@ -171,9 +163,10 @@ DISPATCH_MACRO inline T recon_point(T const* src, int stride, T const* row,
   } else if constexpr (S == Scheme::weno3) {
     return weno3_point(src, stride, row, scale);
   } else {
-    static_assert(SchemeTraits<S>::weno5_table,
-                  "dc, plm and ppm are tensor code");
-    return weno5_point < T, S == Scheme::wenoz > (src, stride, row, scale);
+    static_assert(S == Scheme::wenoz, "this scheme has no single-face stencil");
+    T phi[5];
+    T vscale = weno_scale<5>(src, stride, scale, phi);
+    return vscale == T(0) ? T(0) : weno5_weighted<T, true>(phi, vscale, row);
   }
 }
 

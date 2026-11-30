@@ -12,7 +12,7 @@ namespace snap {
 
 // A cell owns both of its faces, including the ghost slots copied from them.
 // Each side of a variable-group slice has its own contiguous data pointer.
-template <Scheme S, typename T>
+template <Scheme S, typename T, bool Compact>
 struct ReconstructCell {
   const T *input;
   T *minus;
@@ -69,9 +69,17 @@ struct ReconstructCell {
         p = p <= T(0) ? T(0) : p;
       }
     }
-    const int base = idx - center * stride;
-    store_face<width>(minus + base, stride, center, length, 0, m);
-    store_face<width>(plus + base, stride, center, length, 1, p);
+    if constexpr (Compact) {
+      // Remove the stencil overhang from each preceding line and from this one.
+      const int lines = idx / (length * stride);
+      const int dst = idx - (lines * (width - 1) + radius) * stride;
+      minus[dst] = m;
+      plus[dst] = p;
+    } else {
+      const int base = idx - center * stride;
+      store_face<width>(minus + base, stride, center, length, 0, m);
+      store_face<width>(plus + base, stride, center, length, 1, p);
+    }
   }
 };
 
@@ -81,10 +89,10 @@ void launch_recon_faces(const at::Tensor &w, at::Tensor &faces, int dim,
                         int scheme, bool scale, const at::Tensor &cm,
                         const at::Tensor &cp, bool per_face, bool nonnegative,
                         Launch launch) {
-  if (w.numel() == 0) return;
+  if (w.numel() == 0 || faces.numel() == 0) return;
   const int length = w.size(dim), stride = w.stride(dim);
   AT_DISPATCH_FLOATING_TYPES(w.scalar_type(), "recon_faces", [&] {
-    auto run = [&](auto tag) {
+    auto run = [&](auto tag, auto compact) {
       constexpr Scheme s = decltype(tag)::value;
       constexpr int count = SchemeTraits<s>::ncoeff;
       const scalar_t *m = nullptr, *p = nullptr;
@@ -104,20 +112,27 @@ void launch_recon_faces(const at::Tensor &w, at::Tensor &faces, int dim,
         p = cp.const_data_ptr<scalar_t>();
       }
       auto *out = faces.data_ptr<scalar_t>();
-      launch(ReconstructCell<s, scalar_t>{
+      launch(ReconstructCell<s, scalar_t, decltype(compact)::value>{
           w.const_data_ptr<scalar_t>(), out + IRT * faces.stride(0),
           out + ILT * faces.stride(0), stride, length, scale, m, p,
           per_face ? count : 0, nonnegative});
     };
+    const bool compact = faces.size(dim + 1) != length;
+    auto paired = [&](auto tag) {
+      if (compact) return run(tag, std::true_type{});
+      return run(tag, std::false_type{});
+    };
     switch (static_cast<Scheme>(scheme)) {
       case Scheme::plm:
-        return run(std::integral_constant<Scheme, Scheme::plm>{});
+        return paired(std::integral_constant<Scheme, Scheme::plm>{});
       case Scheme::weno5:
-        return run(std::integral_constant<Scheme, Scheme::weno5>{});
+        return paired(std::integral_constant<Scheme, Scheme::weno5>{});
       case Scheme::cp5:
-        return run(std::integral_constant<Scheme, Scheme::cp5>{});
+        return run(std::integral_constant<Scheme, Scheme::cp5>{},
+                   std::false_type{});
       case Scheme::wenoz:
-        return run(std::integral_constant<Scheme, Scheme::wenoz>{});
+        return run(std::integral_constant<Scheme, Scheme::wenoz>{},
+                   std::false_type{});
       default:
         TORCH_CHECK(false, "unsupported paired reconstruction scheme ", scheme);
     }
