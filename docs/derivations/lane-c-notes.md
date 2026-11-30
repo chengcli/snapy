@@ -384,13 +384,20 @@ instantiation computes in FP32 throughout; FP64 is unchanged.
 
 ### recon_line_cuda
 
-One launcher for every stencil scheme: a line that fits one CUDA block (1024
-threads, the block limit) keeps the one-block kernel, split into launches of
-at most `per` variables when their shared memory does not fit; a longer line
-is walked in tiles (recon_line_tiled). Uniform: the table goes to shared
-memory. Nu: the per-face rows stay in global memory, indexed by face, so
-each part reads the same rows. Every output is the same point function
-either way.
+PLM and WENO5 use a direct-load cell kernel for dense reconstruction on
+CPU and CUDA. Each cell reads its stencil, evaluates both faces and fills the
+ghost slots that copy its boundary face. WENO5 shares its scaled stencil
+between the two coefficient tables. On stretched x1 each stencil start
+selects its own row in both tables. With `shock: false`, the velocity and
+pressure group uses the same traversal with its CP5 tables. Standalone
+WENO5 interpolation on CUDA reads its strided stencil directly. The paired
+CUDA kernel applies the scalar nonnegative floor before storing either
+face. Hydro reconstruction records the density, pressure and species floor
+masks for the stage monitor.
+
+The remaining CUDA line kernels stage short lines in shared memory. They
+split large variable groups into batches and tile lines longer than 1024
+cells. Per-face coefficient rows are read directly.
 
 ## src/riemann/riemann_kernels.h
 
@@ -440,7 +447,7 @@ inputs (the overhang) and calls the same shared-memory weights as the
 one-thread-per-cell kernel. Nu: coeff is a per-face x1 table, one row of
 NCoeff per output, read from global memory.
 
-## _apply_inplace (src/recon/reconstruct.cpp)
+## reconstruct_faces (src/recon/reconstruct.cpp)
 
 ```
 |<---- nghost --->|<--- interior -->|<---- nghost --->|

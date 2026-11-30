@@ -222,49 +222,25 @@ ReconstructOptions ReconstructOptionsImpl::from_node(
 }
 
 namespace {
-bool paired_layout(const torch::Tensor& w) {
-  return w.is_contiguous() && !w.is_neg() &&
+bool can_pair_faces(const torch::Tensor& w, InterpImpl const& interp,
+                    bool weno5_companion) {
+  bool supported = interp.scheme == Scheme::plm ||
+                   interp.scheme == Scheme::weno5 ||
+                   (weno5_companion && interp.scheme == Scheme::cp5) ||
+                   (interp.scheme == Scheme::wenoz && !interp.has_x1_coeffs());
+  return supported && (w.is_cpu() || w.is_cuda()) &&
+         at::native::call_recon_faces.is_device_supported(w.device().type()) &&
+         w.is_contiguous() && !w.is_neg() &&
          (w.scalar_type() == torch::kFloat32 ||
           w.scalar_type() == torch::kFloat64) &&
          w.numel() <= std::numeric_limits<int>::max() &&
          !torch::autograd::compute_requires_grad(w) && !w._fw_grad(0).defined();
 }
 
-bool paired_wenoz(const torch::Tensor& w, const Interp& interp) {
-  return interp->scheme == Scheme::wenoz && !interp->has_x1_coeffs() &&
-         (w.is_cpu() || w.is_cuda()) && paired_layout(w) &&
-         at::native::call_wenoz_faces.is_device_supported(w.device().type());
-}
-}  // namespace
-
-// faces il..iu+1 of cells il..iu; the ghost faces copy the end values
-// (index diagram: lane-c-notes.md)
-void _apply_inplace(int dim, int il, int iu, const torch::Tensor& w,
-                    Interp& pinterp, torch::Tensor wlr) {
-  if (il > iu) return;
-
-  if (paired_wenoz(w, pinterp)) {
-    at::native::call_wenoz_faces(w.device().type(), w, wlr, dim,
-                                 pinterp->options->scale());
-    return;
-  }
-  if (w.is_cuda() && pinterp->cm.defined()) {
-    bool per_face = pinterp->has_x1_coeffs();
-    auto side = [&](int s, torch::Tensor const& table, TensorCastCache& cache,
-                    int offset) {
-      auto faces = wlr[s];  // the iterator borrows this view through dispatch
-      auto iter = x1_uniform_iterator(w, dim, faces);
-      at::native::call_padded_recon(
-          w.device().type(), iter, cache.get(table, w), dim,
-          static_cast<int>(pinterp->scheme), pinterp->options->scale(), offset,
-          per_face);
-    };
-    side(IRT, per_face ? pinterp->cm_x1 : pinterp->cm,
-         per_face ? pinterp->cm_x1_cast : pinterp->cm_cast, il - 1);
-    side(ILT, per_face ? pinterp->cp_x1 : pinterp->cp,
-         per_face ? pinterp->cp_x1_cast : pinterp->cp_cast, il);
-    return;
-  }
+// Compact interpolators and differentiable PLM fill the interior before
+// extending the ends.
+void interpolate_and_pad(int dim, int il, int iu, const torch::Tensor& w,
+                         Interp& pinterp, torch::Tensor wlr) {
   if (pinterp->scheme == Scheme::plm &&
       torch::autograd::compute_requires_grad(w)) {
     // The first differentiable copy gives wlr a grad_fn. Create the second
@@ -282,6 +258,54 @@ void _apply_inplace(int dim, int il, int iu, const torch::Tensor& w,
     wlr[s].slice(dim, iu + 1) = wlr[s].select(dim, iu).unsqueeze(dim);
   }
 }
+
+enum class FaceGroup { hydro, scalar, weno5_velocity_pressure };
+
+// faces il..iu+1 of cells il..iu; the ghost faces copy the end values
+// (index diagram: lane-c-notes.md)
+void reconstruct_faces(int dim, int il, int iu, const torch::Tensor& w,
+                       Interp& pinterp, torch::Tensor wlr,
+                       FaceGroup group = FaceGroup::hydro) {
+  if (il > iu) return;
+
+  const bool per_face = pinterp->has_x1_coeffs();
+  auto coefficients = [&](int side) {
+    if (side == IRT)
+      return per_face ? pinterp->cm_x1_cast.get(pinterp->cm_x1, w)
+                      : pinterp->cm_cast.get(pinterp->cm, w);
+    return per_face ? pinterp->cp_x1_cast.get(pinterp->cp_x1, w)
+                    : pinterp->cp_cast.get(pinterp->cp, w);
+  };
+  const bool paired =
+      can_pair_faces(w, *pinterp, group == FaceGroup::weno5_velocity_pressure);
+  const bool scalar = group == FaceGroup::scalar;
+  const bool clamp_in_kernel =
+      scalar && paired && w.is_cuda() &&
+      (pinterp->scheme == Scheme::plm || pinterp->scheme == Scheme::weno5);
+  if (paired) {
+    torch::Tensor cm, cp;
+    if (pinterp->scheme == Scheme::weno5 || pinterp->scheme == Scheme::cp5) {
+      cm = coefficients(IRT);
+      cp = coefficients(ILT);
+    }
+    at::native::call_recon_faces(
+        w.device().type(), w, wlr, dim, static_cast<int>(pinterp->scheme),
+        pinterp->options->scale(), cm, cp, per_face, clamp_in_kernel);
+  } else if (w.is_cuda() && pinterp->cm.defined()) {
+    for (int s : {int(IRT), int(ILT)}) {
+      auto faces = wlr[s];  // the iterator borrows this view through dispatch
+      auto iter = x1_uniform_iterator(w, dim, faces);
+      at::native::call_padded_recon(w.device().type(), iter, coefficients(s),
+                                    dim, static_cast<int>(pinterp->scheme),
+                                    pinterp->options->scale(),
+                                    s == IRT ? il - 1 : il, per_face);
+    }
+  } else {
+    interpolate_and_pad(dim, il, iu, w, pinterp, wlr);
+  }
+  if (scalar && !clamp_in_kernel) wlr.clamp_min_(0.);
+}
+}  // namespace
 
 ReconstructImpl::ReconstructImpl(const ReconstructOptions& options_,
                                  torch::nn::Module* p)
@@ -313,91 +337,81 @@ torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
   int nvar = w.size(0);
   TORCH_CHECK(il <= iu, "il > iu");
 
-  bool fused_plm = pinterp1->scheme == Scheme::plm &&
-                   pinterp2->scheme == Scheme::plm && w.is_cuda() &&
-                   paired_layout(w) &&
-                   at::native::call_plm_faces.is_device_supported(at::kCUDA);
-  bool all_variables = fused_plm || phydro == nullptr || options->shock();
-  bool fused_wenoz = all_variables && paired_wenoz(w, pinterp1);
-  auto result = (fused_plm || fused_wenoz) ? torch::empty(vec, w.options())
-                                           : torch::zeros(vec, w.options());
-  if (fused_plm) {
-    at::native::call_plm_faces(w.device().type(), w, result, dim);
-  } else if (fused_wenoz) {
-    at::native::call_wenoz_faces(w.device().type(), w, result, dim,
-                                 pinterp1->options->scale());
-  } else if (all_variables) {
-    _apply_inplace(dim, il, iu, w, pinterp1, result);
-  }
-  if (phydro == nullptr) {
-    result.clamp_min_(0.);
-    return result;
-  }
-
-  // FaceFloor's counts: the faces a floor changes, on the computed faces;
-  // a floor that runs leaves its mask, which the sweep posts and the monitor
-  // reduces with the stage's other masks (no zero-filled slots)
-  floored.clear();
-  bool counts = phydro->options->face_event_counts();
-  auto faces = [&](torch::Tensor const& x) {
-    // face iu+1 exists only when a ghost cell follows (as the slices of
-    // _apply_inplace, which stop at the end of the axis)
-    return x.narrow(dim, il, std::min<int64_t>(iu + 2, x.size(dim)) - il);
-  };
-
-  // the species faces are floored at 0 with the eos limiter. clamp_min keeps
-  // -0., so non-negative faces are unchanged bit for bit
-  auto floor_species = [&](bool on) {
-    if (!on || nvar <= ICY) return;
-    auto y = result.narrow(1, ICY, nvar - ICY);
-    if (counts) floored.emplace_back(2, faces((y < 0.).any(1)));
-    y.clamp_min_(0.);
-  };
-
-  // density and pressure are floored with the eos limiter, on both paths
-  auto eos = phydro->options->eos();
-  bool floors = eos->limiter() && floor;
-  auto floor_density = [&] {
-    if (!floors) return;
-    auto d = result.select(1, IDN);
-    if (counts) floored.emplace_back(0, faces(d < eos->density_floor()));
-    d.clamp_min_(eos->density_floor());
-  };
-  auto floor_pressure = [&] {
-    if (!floors || result.size(1) <= IPR) return;
-    auto pr = result.select(1, IPR);
-    if (counts) floored.emplace_back(1, faces(pr < eos->pressure_floor()));
-    pr.clamp_min_(eos->pressure_floor());
-  };
-
+  bool all_variables =
+      phydro == nullptr || options->shock() ||
+      (pinterp1->scheme == Scheme::plm && pinterp2->scheme == Scheme::plm);
+  // Each variable group fills both sides, including the replicated ghost faces.
+  auto result = torch::empty(vec, w.options());
   if (all_variables) {
-    // the floors of the non-shock path below (V3 C10); for the species, a
-    // WENO undershoot would otherwise carry vapor up the gradient
-    floor_density();
-    floor_pressure();
-    floor_species(eos->limiter());
-    return result;
+    reconstruct_faces(dim, il, iu, w, pinterp1, result,
+                      phydro ? FaceGroup::hydro : FaceGroup::scalar);
+  }
+  if (phydro == nullptr) return result;
+
+  if (!all_variables) {
+    reconstruct_faces(dim, il, iu, w.narrow(0, IDN, 1), pinterp1,
+                      result.narrow(1, IDN, 1));
+    const int nv = std::min(int(IPR), nvar - 1);
+    reconstruct_faces(
+        dim, il, iu, w.narrow(0, IVX, nv), pinterp2, result.narrow(1, IVX, nv),
+        pinterp1->scheme == Scheme::weno5 ? FaceGroup::weno5_velocity_pressure
+                                          : FaceGroup::hydro);
+    if (nvar > ICY)
+      reconstruct_faces(dim, il, iu, w.narrow(0, ICY, nvar - ICY), pinterp1,
+                        result.narrow(1, ICY, nvar - ICY));
   }
 
-  // density
-  _apply_inplace(dim, il, iu, w.narrow(0, IDN, 1), pinterp1,
-                 result.narrow(1, IDN, 1));
-  floor_density();
-
-  // velocity/pressure
-  int len = std::min((int)IPR, nvar - 1);
-  _apply_inplace(dim, il, iu, w.narrow(0, IVX, len), pinterp2,
-                 result.narrow(1, IVX, len));
-  floor_pressure();
-
-  int ny = nvar - ICY;
-  if (ny <= 0) return result;
-
-  // others
-  _apply_inplace(dim, il, iu, w.narrow(0, ICY, ny), pinterp1,
-                 result.narrow(1, ICY, ny));
-  floor_species(eos->limiter());
-
+  floored.clear();
+  auto eos = phydro->options->eos();
+  if (!eos->limiter() || (!floor && nvar <= ICY)) return result;
+  // The monitor counts changes only on faces il..iu+1. The full state,
+  // including repeated ghost faces, receives the same floors.
+  auto record = [&](int row, const torch::Tensor& mask) {
+    floored.emplace_back(row, mask.slice(dim, il, iu + 2));
+  };
+  // A positive bound can round to zero in the face dtype. Keep ATen's
+  // backend-specific signed-zero behavior in that case.
+  auto positive_bound = [&](double x) {
+    if (w.scalar_type() == torch::kFloat32)
+      return x <= std::numeric_limits<float>::max() &&
+             static_cast<float>(x) > 0.f;
+    return x > 0.;
+  };
+  const bool counts = phydro->options->face_event_counts();
+  if (counts && result.numel() <= std::numeric_limits<int>::max() &&
+      (pinterp1->scheme == Scheme::plm || pinterp1->scheme == Scheme::weno5) &&
+      can_pair_faces(w, *pinterp1, false) &&
+      (!floor || (positive_bound(eos->density_floor()) &&
+                  positive_bound(eos->pressure_floor())))) {
+    // Store just the active masks, in density, pressure, species order.
+    const int nmask = int(floor) + int(floor && nvar > IPR) + int(nvar > ICY);
+    auto shape = result.sizes().vec();
+    shape[0] = nmask;
+    shape[1] = 2;
+    auto masks = torch::empty(shape, result.options().dtype(torch::kBool));
+    at::native::call_face_floors(w.device().type(), result, masks, floor,
+                                 eos->density_floor(), eos->pressure_floor());
+    int next = 0;
+    if (floor) record(0, masks[next++]);
+    if (floor && nvar > IPR) record(1, masks[next++]);
+    if (nvar > ICY) record(2, masks[next]);
+  } else {
+    if (floor) {
+      auto d = result.select(1, IDN);
+      if (counts) record(0, d < eos->density_floor());
+      d.clamp_min_(eos->density_floor());
+      if (nvar > IPR) {
+        auto pr = result.select(1, IPR);
+        if (counts) record(1, pr < eos->pressure_floor());
+        pr.clamp_min_(eos->pressure_floor());
+      }
+    }
+    if (nvar > ICY) {
+      auto y = result.narrow(1, ICY, nvar - ICY);
+      if (counts) record(2, (y < 0.).any(1));
+      y.clamp_min_(0.);
+    }
+  }
   return result;
 }
 

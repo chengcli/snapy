@@ -112,8 +112,7 @@ DISPATCH_MACRO inline T weno3_point(T const* src, int stride, T const* c,
 //! uniform table, whose d is .3, .6, .1 (V3 C9: both read d, so the weights
 //! are in the table's dtype)
 template <typename T, bool Z = false>
-DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
-                                    bool scale) {
+DISPATCH_MACRO inline T weno5_weighted(T const* phi, T vscale, T const* c) {
   T const* c1 = c;
   T const* c2 = c1 + 5;
   T const* c3 = c2 + 5;
@@ -123,10 +122,6 @@ DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
   T const* c7 = c6 + 5;
   T const* c8 = c7 + 5;
   T const* c9 = c8 + 5;
-  T phi[5];
-  T vscale = weno_scale<5>(src, stride, scale, phi);
-  if (vscale == T(0)) return T(0);
-
   T p0 = _vvdot<5>(phi, c1);
   T p1 = _vvdot<5>(phi, c2);
   T p2 = _vvdot<5>(phi, c3);
@@ -153,6 +148,14 @@ DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
 
   return vscale * (alpha0 * p0 + alpha1 * p1 + alpha2 * p2) /
          (alpha0 + alpha1 + alpha2);
+}
+
+template <typename T, bool Z = false>
+DISPATCH_MACRO inline T weno5_point(T const* src, int stride, T const* c,
+                                    bool scale) {
+  T phi[5];
+  T vscale = weno_scale<5>(src, stride, scale, phi);
+  return vscale == T(0) ? T(0) : weno5_weighted<T, Z>(phi, vscale, c);
 }
 
 //! one face of a stencil scheme: the loop body of the CPU loop and the CUDA

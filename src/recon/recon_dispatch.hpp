@@ -21,14 +21,19 @@ using padded_recon_fn = void (*)(at::TensorIterator &, at::Tensor, int dim,
                                  bool per_face);
 DECLARE_DISPATCH(padded_recon_fn, call_padded_recon);
 
-// Contiguous PLM input and both padded face arrays, in [side, ...] order.
-using plm_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim);
-DECLARE_DISPATCH(plm_faces_fn, call_plm_faces);
+// Direct reconstruction of both padded faces of a contiguous cell tensor.
+using recon_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim,
+                                int scheme, bool scale, const at::Tensor &cm,
+                                const at::Tensor &cp, bool per_face,
+                                bool nonnegative);
+DECLARE_DISPATCH(recon_faces_fn, call_recon_faces);
 
-// Uniform WENO-Z shares the cell's smoothness indicators across both faces.
-using wenoz_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim,
-                                bool scale);
-DECLARE_DISPATCH(wenoz_faces_fn, call_wenoz_faces);
+// Apply enabled hydro face floors and record one boolean per face and active
+// floor.
+using face_floors_fn = void (*)(at::Tensor &faces, at::Tensor &masks,
+                                bool floor_thermo, double density,
+                                double pressure);
+DECLARE_DISPATCH(face_floors_fn, call_face_floors);
 
 // FP32 radial pressure and density with their FP64 references. The two bool
 // outputs record the same nonpositive-total fallbacks as the face update.

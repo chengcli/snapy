@@ -13,8 +13,8 @@
 
 #include "recon_point.h"
 
-// The CUDA line kernel of every stencil scheme and its tiled launch
-// (recon_dispatch.cu). Include snap/utils/loops.cuh first: it has no include
+// CUDA shared-memory line kernels and their tiled launch (recon_dispatch.cu).
+// Include snap/utils/loops.cuh first: it has no include
 // guard, so this header does not include it again.
 
 #define INP(j, i) (inp[(j) * stride_in2 + (i) * stride_in1])

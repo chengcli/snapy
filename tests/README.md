@@ -26,3 +26,39 @@ snapy package when testing outside CI.
 Keep a regression in the smallest existing test that exercises the public
 behavior. Large uniform grids, print-only demos, and copies of production
 algorithms do not belong in the core suite.
+
+## Straka and Bryan reconstruction speed gate
+
+Build `straka.release` and `bryan.release` in each checkout with matching
+release flags and dependencies. Reserve the same CPU cores or GPU for both
+builds. For example, on a single GPU, run
+
+~~~sh
+CUDA_VISIBLE_DEVICES=0 python tests/bench_straka_bryan.py \
+    --baseline-build /path/to/baseline/build --candidate-build /path/to/candidate/build --device cuda
+~~~
+
+The gate runs the checked-in Straka density current and Bryan moist bubble
+in FP64 with PLM and WENO5. Straka uses two local blocks, including its
+passive tracer, and Bryan uses one block with moist reactions. Each pair
+uses the same decks, CFL controller and RK3 steps with file outputs disabled.
+Elapsed time spans synchronized cycle diagnostics after ten warm-up steps,
+including the diagnostic work during 50 accepted steps. PLM logs every
+attempt because the stock cases retry at their prescribed CFL. Each pair
+must agree on retry causes, cycle numbers, times and timesteps. Bryan uses
+the baseline build's `tests/nasa9.dat` for both arms (`--nasa9` overrides it).
+Each case and scheme must have a lower candidate median and at least seven wins in
+nine alternating pairs. The command emits per-pair and summary JSON lines
+and exits nonzero on failure. Use `--device cpu` on CPU hosts or `--smoke`
+for one pair to verify setup.
+
+Against baseline `e50c0866`, the direct-load implementation measured the
+following median milliseconds per accepted step. Wins are the number of
+pairs in which the new build was faster.
+
+| Case | Scheme | M1 Max baseline → new (ms) | CPU wins | RTX 5090 baseline → new (ms) | GPU wins |
+|---|---|---:|---:|---:|---:|
+| Straka | PLM | 13.833 → 12.210 | 9/9 | 3.914 → 3.888 | 9/9 |
+| Straka | WENO5 | 12.858 → 12.380 | 9/9 | 2.620 → 2.561 | 9/9 |
+| Bryan | PLM | 178.633 → 166.369 | 9/9 | 13.004 → 12.857 | 7/9 |
+| Bryan | WENO5 | 152.102 → 151.056 | 9/9 | 9.888 → 9.760 | 7/9 |

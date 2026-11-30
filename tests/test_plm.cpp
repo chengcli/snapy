@@ -223,13 +223,15 @@ TEST_P(DeviceTest, plm_both_faces_and_ghosts_match_tensor_interpolation) {
   auto interp = make_interp("plm");
   auto w = (2. + (0.031 * torch::arange(3 * 4 * 7 * 1031, opts)).sin())
                .reshape({3, 4, 7, 1031});
-  for (int dim : {1, 2, 3}) {
-    int n = w.size(dim);
-    auto face = torch::arange(n, opts.dtype(torch::kLong)).clamp(2, n - 2);
-    auto [minus, plus] = interp->forward(w, dim);
-    auto result = recon->forward(w, dim);
-    EXPECT_TRUE(result[IRT].equal(minus.index_select(dim, face - 1))) << dim;
-    EXPECT_TRUE(result[ILT].equal(plus.index_select(dim, face - 2))) << dim;
+  for (auto const &input : {w, w.transpose(2, 3)}) {
+    for (int dim : {1, 2, 3}) {
+      int n = input.size(dim);
+      auto face = torch::arange(n, opts.dtype(torch::kLong)).clamp(2, n - 2);
+      auto [minus, plus] = interp->forward(input, dim);
+      auto result = recon->forward(input, dim);
+      EXPECT_TRUE(result[IRT].equal(minus.index_select(dim, face - 1))) << dim;
+      EXPECT_TRUE(result[ILT].equal(plus.index_select(dim, face - 2))) << dim;
+    }
   }
 }
 
@@ -247,6 +249,36 @@ TEST_P(DeviceTest, plm_reconstruction_preserves_input_gradients) {
       .backward();
   recon->forward(x, 0).sum().backward();
   EXPECT_TRUE(torch::allclose(x.grad(), expected_input.grad()));
+}
+
+TEST_P(DeviceTest, scalar_faces_apply_the_nonnegative_floor) {
+  auto opts = torch::device(device).dtype(dtype);
+  auto x = torch::tensor({-2., -2., -2., -1., -0., -0., -0., 0., 1., 2., 3.,
+                          std::numeric_limits<double>::quiet_NaN()},
+                         opts)
+               .reshape({1, 1, 1, -1});
+  for (auto scheme : {"plm", "weno5"}) {
+    auto options = ReconstructOptionsImpl::create();
+    options->interp()->type(scheme);
+    Reconstruct recon(options);
+    recon->to(device, dtype);
+    auto [m, p] = recon->pinterp1->forward(x, 3);
+    int ng = recon->pinterp1->stencils() / 2 + 1;
+    auto face = torch::arange(x.size(3), opts.dtype(torch::kLong))
+                    .clamp(ng, x.size(3) - ng) -
+                ng;
+    auto expected =
+        torch::stack({p.index_select(3, face), m.index_select(3, face + 1)})
+            .clamp_min_(0.);
+    auto actual = recon->forward(x, 3);
+    EXPECT_TRUE(torch::allclose(actual, expected, 1.e-6, 1.e-6, true))
+        << scheme;
+    if (device.is_cuda())
+      EXPECT_TRUE(
+          torch::equal(torch::signbit(actual.masked_select(expected == 0.)),
+                       torch::signbit(expected.masked_select(expected == 0.))))
+          << scheme;
+  }
 }
 
 int main(int argc, char **argv) {
