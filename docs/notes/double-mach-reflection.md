@@ -187,16 +187,35 @@ same deck for the Jiang–Shu control. Run from the build's tests directory.
 ```
 
 Each configuration ran six times on dungeon3’s RTX 5090 at 4096 × 1024,
-with ten warm-up steps and 100 timed steps per run. The table shows medians.
+with ten warm-up steps and 100 timed steps per run. The tables show medians.
+The first table was measured at revision `062bf69b`, when `weno5` still used
+the single-face kernel.
 
-| Production solver | FP64 ms/step | Mixed ms/step | FP64 MCell/s | Mixed MCell/s |
+| Production solver at `062bf69b` | FP64 ms/step | Mixed ms/step | FP64 MCell/s | Mixed MCell/s |
 |---|---:|---:|---:|---:|
 | Snapy WENO5-JS | 86.59 | 30.31 | 48.44 | 138.37 |
 | Snapy WENO-Z | 30.40 | 25.80 | 137.97 | 162.60 |
 | AthenaK WENO-Z | 35.57 | — | 117.91 | — |
 
-WENO-Z improved the full Snapy step by 2.85× in FP64 and 1.18× in mixed
-precision. Snapy FP64 ran 1.17× as fast as AthenaK FP64. On an arm64 CPU
+At `062bf69b`, WENO-Z improved the full Snapy step by 2.85× in FP64 and
+1.18× in mixed precision, and Snapy FP64 ran 1.17× as fast as AthenaK FP64.
+
+Revision `5136373b` moved `weno5` onto the same paired cell kernel, which
+made the Jiang–Shu control much faster. The following medians were measured
+at `5136373b` on an RTX 5090 (nvcc 12.9.86, torch 2.10.0+cu128) with the
+deck and commands above, six rotating rounds per configuration, dropping one
+run that shared the GPU with another job. The evidence is in
+[review 6107042239 of PR #392](https://github.com/chengcli/snapy/pull/392#pullrequestreview-6107042239).
+
+| Production solver at `5136373b` | FP64 ms/step | Mixed ms/step | FP64 MCell/s | Mixed MCell/s |
+|---|---:|---:|---:|---:|
+| Snapy WENO5-JS | 57.67 | 26.79 | 72.73 | 156.56 |
+| Snapy WENO-Z | 29.67 | 25.91 | 141.37 | 161.88 |
+
+At `5136373b`, WENO-Z improves the full Snapy step by 1.94× in FP64 and
+1.03× in mixed precision. The WENO-Z time itself is unchanged within 2.5%
+between the two revisions; the smaller ratio comes from the faster
+Jiang–Shu control. On an arm64 CPU
 with two threads at 256 × 64, Snapy FP64 went from 13.32 to 9.05 ms
 (1.47×) and mixed from 13.45 to 10.36 ms (1.30×). CPU medians cover
 seven alternating runs with five warm-up and 30 timed steps.
@@ -210,11 +229,11 @@ FP32 times were 0.199 and 0.052 ms (3.83×). These are CUDA event medians
 for reconstruction alone.
 
 Nsight Systems averaged the following times over eight complete RK3 steps at
-4096 × 1024. The WENO-Z trace recorded six paired reconstruction launches
-per step, one per active direction per stage. The reconstruction row also
-includes face floors.
+4096 × 1024, measured at revision `062bf69b`. The WENO-Z trace recorded six
+paired reconstruction launches per step, one per active direction per stage.
+The reconstruction row also includes face floors.
 
-| Profiled ms per RK3 step | Snapy JS FP64 | Snapy Z FP64 | Snapy Z mixed | AthenaK Z FP64 |
+| Profiled ms per RK3 step at `062bf69b` | Snapy JS FP64 | Snapy Z FP64 | Snapy Z mixed | AthenaK Z FP64 |
 |---|---:|---:|---:|---:|
 | Reconstruction | 59.48 | 3.39 | 1.46 | 24.65 |
 | Flux divergence, tendency and RK update | 6.66 | 6.67 | 7.38 | 3.56 |
@@ -224,6 +243,15 @@ includes face floors.
 | Time outside recorded GPU activity | 0.17 | 0.17 | 0.18 | 0.15 |
 | Profiled wall time | 86.42 | 30.32 | 25.80 | 35.46 |
 | GPU kernel executions per step | 476 | 464 | 500 | 40 |
+
+At `5136373b`, where `weno5` also uses the paired kernel, an
+`nsys profile --trace=cuda` run at 4096 × 1024, differenced as (40-step − 20-step) / 20,
+gives 446 GPU kernel executions per step for both JS FP64 and Z FP64 and 482 for
+both mixed configurations. The JS FP64 reconstruction time falls to 30.26 ms
+per step, and the Z FP64 reconstruction plus face floors takes 2.54 ms. These
+head values come from
+[review 6107042239](https://github.com/chengcli/snapy/pull/392#pullrequestreview-6107042239);
+the other rows of the table were not re-profiled at the head.
 
 At 1024 × 256, both WENO-Z precisions reached t = 0.2 in 1,639 steps.
 The incident front was within 0.93 cell of the analytic position on both
