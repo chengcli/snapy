@@ -233,6 +233,12 @@ and 3.31e-3 with Jiang–Shu. Snapy mixed differed from Snapy FP64 by
 7.78e-5 with WENO-Z. AthenaK used matching density and pressure floors.
 [Upstream WENO-Z implementation](https://github.com/IAS-Astrophysics/athenak/blob/c5a0d7f9155a70149931bf0be5a4ffb673f2532a/src/reconstruct/wenoz.hpp)
 
+After moving all schemes to paired cell reconstruction, the same 4096 × 1024
+WENO-Z case ran in 29.291 ms per FP64 RK3 step and 25.670 ms per mixed step.
+The previous PR tip (`3cec242c`) took 30.329 and 25.845 ms respectively.
+Each precision won six of six alternating pairs on an RTX 5090, using eager
+execution, ten warm-up steps and 100 timed steps per run.
+
 ## Accuracy at t = 0.2
 
 ![FP64 density, mixed-precision density, and their relative difference](figures/double-mach-reflection.png)

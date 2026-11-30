@@ -258,7 +258,7 @@ TEST_P(DeviceTest,
 TEST(reconstruction_mps, paired_faces_match_cpu) {
   if (!torch::hasMPS()) GTEST_SKIP() << "MPS is unavailable";
   auto w = (2 + torch::arange(120, torch::kFloat32).sin()).reshape({2, 6, 10});
-  for (auto type : {"plm", "weno5"}) {
+  for (auto type : {"dc", "plm", "cp3", "weno3", "cp5", "weno5", "wenoz"}) {
     auto options = ReconstructOptionsImpl::create();
     options->interp()->type(type);
     Reconstruct cpu(options), mps(options);

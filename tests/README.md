@@ -52,8 +52,8 @@ nine alternating pairs. The command emits per-pair and summary JSON lines
 and exits nonzero on failure. Use `--device cpu` on CPU hosts or `--smoke`
 for one pair to verify setup.
 
-Against baseline `e50c0866`, the direct-load implementation measured the
-following median milliseconds per accepted step. Wins are the number of
+The PLM and WENO5 implementation at `3cec242c` measured the following median
+milliseconds per accepted step against `e50c0866`. Wins are the number of
 pairs in which the new build was faster.
 
 | Case | Scheme | M1 Max baseline → new (ms) | CPU wins | RTX 5090 baseline → new (ms) | GPU wins |
@@ -65,3 +65,16 @@ pairs in which the new build was faster.
 
 Seven of eight gates passed. CPU Bryan WENO5 improved its median by 0.5%
 and won six pairs. The gate requires seven.
+
+The follow-up that removed the remaining line kernels used `3cec242c` as the
+baseline. PLM and WENO5 already used paired reconstruction in that revision.
+The same nine-pair gate gave these median milliseconds per accepted FP64 step.
+
+| Case | Scheme | M1 Max baseline → unified (ms) | CPU wins | RTX 5090 baseline → unified (ms) | GPU wins |
+|---|---|---:|---:|---:|---:|
+| Straka | PLM | 13.527 → 13.537 | 4/9 | 3.894 → 3.892 | 5/9 |
+| Straka | WENO5 | 13.555 → 13.634 | 1/9 | 2.565 → 2.566 | 4/9 |
+| Bryan | PLM | 168.720 → 168.753 | 6/9 | 12.635 → 12.669 | 4/9 |
+| Bryan | WENO5 | 152.673 → 153.702 | 0/9 | 9.530 → 9.270 | 7/9 |
+
+GPU Bryan WENO5 passed. The other seven comparisons missed the speed gate.

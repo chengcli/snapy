@@ -1,5 +1,4 @@
-// Exercise short and long CUDA reconstructions, including lines around the
-// 1024-thread limit of the shared-memory schemes.
+// Check CUDA reconstruction on rows shorter and longer than 1024 cells.
 
 #include <gtest/gtest.h>
 #include <torch/torch.h>
@@ -114,8 +113,8 @@ void expect_matches_cpu(Kind kind, torch::Tensor w, int dim) {
 
 }  // namespace
 
-// The existing compact GPU interpolation supplies an independent oracle for
-// both sides of every face, including the duplicate faces at either end.
+// Both padded faces must agree with the corresponding compact values,
+// including the duplicate faces at either end.
 TEST(recon_cuda, full_faces_match_padded_compact_interpolation) {
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA device";
   for (auto dtype : {torch::kFloat32, torch::kFloat64}) {

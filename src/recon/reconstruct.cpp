@@ -77,21 +77,15 @@ void InterpImpl::reset() {
       break;
     case Scheme::weno5:
     case Scheme::wenoz: {
-      // nine stencil rows, then the linear weights d (V3 C9: the uniform
-      // table holds d like a per-face row, so FP32 reads them in FP32)
-      auto rows = torch::tensor({{-1. / 6., 5. / 6., 1. / 3., 0., 0.},
-                                 {0., 1. / 3., 5. / 6., -1. / 6., 0.},
-                                 {0., 0., 11. / 6., -7. / 6., 1. / 3.},
-                                 {1., -2., 1., 0., 0.},
-                                 {1., -4., 3., 0., 0.},
-                                 {0., 1., -2., 1., 0.},
-                                 {0., -1., 0., 1., 0.},
-                                 {0., 0., 1., -2., 1.},
-                                 {0., 0., 3., -4., 1.}},
-                                torch::kFloat64);
-      auto d = torch::tensor({.3, .6, .1}, torch::kFloat64);
-      cm = register_buffer("cm", torch::cat({rows.flatten(), d}));
-      cp = register_buffer("cp", torch::cat({rows.flip({1}).flatten(), d}));
+      auto table = [](bool plus) {
+        auto weights = torch::empty({kWeno5NuCoeff}, torch::kFloat64);
+        auto* values = weights.data_ptr<double>();
+        for (int j = 0; j < kWeno5NuCoeff; ++j)
+          values[j] = kUniformWeno5(j, plus);
+        return weights;
+      };
+      cm = register_buffer("cm", table(false));
+      cp = register_buffer("cp", table(true));
       x1_reset_tables(*this, cm_x1, cp_x1, kWeno5NuCoeff);
       break;
     }
@@ -126,8 +120,6 @@ void InterpImpl::set_x1_coeffs(torch::Tensor const& x1f) {
 }
 
 namespace {
-bool paired_scheme(Scheme s) { return s == Scheme::plm || s == Scheme::weno5; }
-
 torch::Tensor face_table(InterpImpl& interp, const torch::Tensor& w, int side) {
   if (interp.has_x1_coeffs())
     return side == IRT ? interp.cm_x1_cast.get(interp.cm_x1, w)
@@ -137,14 +129,16 @@ torch::Tensor face_table(InterpImpl& interp, const torch::Tensor& w, int side) {
 }
 
 void paired_faces(InterpImpl& interp, const torch::Tensor& w, int dim,
-                  torch::Tensor& faces, bool nonnegative = false) {
+                  torch::Tensor faces, bool compact, bool nonnegative = false) {
+  if (interp.scheme == Scheme::ppm)
+    throw std::runtime_error("PPM interpolation is not implemented yet.");
   TORCH_CHECK(
       !torch::autograd::compute_requires_grad(w) && !w._fw_grad(0).defined(),
       "paired reconstruction does not support autograd");
   TORCH_CHECK(w.numel() <= std::numeric_limits<int>::max(),
               "paired reconstruction requires 32-bit cell indices");
   torch::Tensor cm, cp;
-  if (interp.scheme == Scheme::weno5 || interp.scheme == Scheme::cp5) {
+  if (interp.cm.defined()) {
     cm = face_table(interp, w, IRT);
     cp = face_table(interp, w, ILT);
   }
@@ -152,76 +146,36 @@ void paired_faces(InterpImpl& interp, const torch::Tensor& w, int dim,
       w.device().type(),
       w.is_neg() ? w.resolve_neg().contiguous() : w.contiguous(), faces, dim,
       static_cast<int>(interp.scheme), interp.options->scale(), cm, cp,
-      interp.has_x1_coeffs(), nonnegative);
+      interp.has_x1_coeffs(), compact, nonnegative);
 }
 }  // namespace
 
 std::pair<torch::Tensor, torch::Tensor> InterpImpl::forward(
     torch::Tensor w, int dim, torch::optional<torch::Tensor> wl,
     torch::optional<torch::Tensor> wr) {
-  dim = c10::maybe_wrap_dim(dim, w.dim());
+  dim = c10::maybe_wrap_dim(dim, w.dim(), /*wrap_scalar=*/false);
   auto vec = w.sizes().vec();
   vec[dim] -= stencils() - 1;
-  if (paired_scheme(scheme)) {
-    TORCH_CHECK(vec[dim] >= 0, "line is too short for reconstruction");
-    vec.insert(vec.begin(), 2);
-    auto faces = torch::empty(vec, w.options());
-    paired_faces(*this, w, dim, faces);
-    auto destination = [&](int side,
-                           const torch::optional<torch::Tensor>& out) {
-      auto value = faces[side];
-      if (!out) return value;
-      TORCH_CHECK(out->sizes() == value.sizes(),
-                  "incorrect interpolation output shape");
-      return out->copy_(value);
-    };
-    return {destination(IRT, wl), destination(ILT, wr)};
-  }
-  if (scheme == Scheme::ppm)
-    throw std::runtime_error("PPM interpolation is not implemented yet.");
-  auto wlv = wl ? *wl : torch::empty(vec, w.options());
-  auto wrv = wr ? *wr : torch::empty(vec, w.options());
-  left(w, dim, wlv);
-  right(w, dim, wrv);
-  return {wlv, wrv};
+  TORCH_CHECK(vec[dim] >= 0, "line is too short for reconstruction");
+  vec.insert(vec.begin(), 2);
+  auto faces = torch::empty(vec, w.options());
+  paired_faces(*this, w, dim, faces, /*compact=*/true);
+  auto destination = [&](int side, const torch::optional<torch::Tensor>& out) {
+    auto value = faces[side];
+    if (!out) return value;
+    TORCH_CHECK(out->sizes() == value.sizes(),
+                "incorrect interpolation output shape");
+    return out->copy_(value);
+  };
+  return {destination(IRT, wl), destination(ILT, wr)};
 }
 
 void InterpImpl::left(torch::Tensor w, int dim, torch::Tensor const& out) {
-  if (scheme == Scheme::dc)
-    out.copy_(w.slice(dim, 0, w.size(dim)));
-  else if (paired_scheme(scheme) || scheme == Scheme::ppm)
-    forward(w, dim, out, torch::nullopt);
-  else
-    apply(w, dim, out, cm, cm_cast, cm_x1, cm_x1_cast);
+  forward(w, dim, out, torch::nullopt);
 }
 
 void InterpImpl::right(torch::Tensor w, int dim, torch::Tensor const& out) {
-  if (scheme == Scheme::dc)
-    out.copy_(w.slice(dim, 0, w.size(dim) - 1));
-  else if (paired_scheme(scheme) || scheme == Scheme::ppm)
-    forward(w, dim, torch::nullopt, out);
-  else
-    apply(w, dim, out, cp, cp_cast, cp_x1, cp_x1_cast);
-}
-
-void InterpImpl::apply(torch::Tensor const& w, int dim,
-                       torch::Tensor const& out, torch::Tensor const& table,
-                       TensorCastCache& cache, torch::Tensor const& rows,
-                       TensorCastCache& rows_cache) {
-  int s = static_cast<int>(scheme);
-  bool scale = options->scale();
-  if (has_x1_coeffs()) {
-    x1_forward_nu(w, dim, out, rows, rows_cache,
-                  scheme == Scheme::cp5 ? "cp5" : options->type().c_str(),
-                  [&](at::TensorIterator& iter, torch::Tensor const& c) {
-                    at::native::call_recon(out.device().type(), iter, c, dim, s,
-                                           scale, c.size(1));
-                  });
-    return;
-  }
-  auto iter = x1_uniform_iterator(w, dim, out);
-  at::native::call_recon(out.device().type(), iter, cache.get(table, w), dim, s,
-                         scale, /*row_stride=*/0);
+  forward(w, dim, torch::nullopt, out);
 }
 
 ReconstructOptions ReconstructOptionsImpl::from_yaml(
@@ -250,58 +204,6 @@ ReconstructOptions ReconstructOptionsImpl::from_node(
   return op;
 }
 
-namespace {
-// Other compact schemes extend the two end faces into the ghost slots.
-void interpolate_and_pad(int dim, int il, int iu, const torch::Tensor& w,
-                         Interp& pinterp, torch::Tensor wlr) {
-  auto outl = wlr[IRT].slice(dim, il - 1, iu + 1);
-  auto outr = wlr[ILT].slice(dim, il, iu + 2);
-  pinterp->forward(w, dim, outl, outr);
-  for (int s : {(int)IRT, (int)ILT}) {  // populate dummy regions
-    wlr[s].slice(dim, 0, il) = wlr[s].select(dim, il).unsqueeze(dim);
-    wlr[s].slice(dim, iu + 1) = wlr[s].select(dim, iu).unsqueeze(dim);
-  }
-}
-
-enum class FaceGroup { hydro, scalar, weno5_velocity_pressure };
-
-// faces il..iu+1 of cells il..iu; the ghost faces copy the end values
-// (index diagram: lane-c-notes.md)
-void reconstruct_faces(int dim, int il, int iu, const torch::Tensor& w,
-                       Interp& pinterp, torch::Tensor wlr,
-                       FaceGroup group = FaceGroup::hydro) {
-  if (il > iu) return;
-
-  const bool scalar = group == FaceGroup::scalar;
-  const bool clamp_in_kernel =
-      scalar && w.is_cuda() && paired_scheme(pinterp->scheme);
-  // Uniform WENO-Z has a direct formula. Its other layouts use its tables.
-  const bool uniform_wenoz =
-      pinterp->scheme == Scheme::wenoz && !pinterp->has_x1_coeffs() &&
-      (w.is_cpu() || w.is_cuda()) && w.is_contiguous() && !w.is_neg() &&
-      (w.scalar_type() == torch::kFloat32 ||
-       w.scalar_type() == torch::kFloat64) &&
-      w.numel() <= std::numeric_limits<int>::max() &&
-      !torch::autograd::compute_requires_grad(w) && !w._fw_grad(0).defined();
-  if (paired_scheme(pinterp->scheme) ||
-      group == FaceGroup::weno5_velocity_pressure || uniform_wenoz) {
-    paired_faces(*pinterp, w, dim, wlr, clamp_in_kernel);
-  } else if (w.is_cuda() && pinterp->cm.defined()) {
-    for (int s : {int(IRT), int(ILT)}) {
-      auto faces = wlr[s];  // the iterator borrows this view through dispatch
-      auto iter = x1_uniform_iterator(w, dim, faces);
-      at::native::call_padded_recon(
-          w.device().type(), iter, face_table(*pinterp, w, s), dim,
-          static_cast<int>(pinterp->scheme), pinterp->options->scale(),
-          s == IRT ? il - 1 : il, pinterp->has_x1_coeffs());
-    }
-  } else {
-    interpolate_and_pad(dim, il, iu, w, pinterp, wlr);
-  }
-  if (scalar && !clamp_in_kernel) wlr.clamp_min_(0.);
-}
-}  // namespace
-
 ReconstructImpl::ReconstructImpl(const ReconstructOptions& options_,
                                  torch::nn::Module* p)
     : options(options_) {
@@ -324,7 +226,7 @@ void ReconstructImpl::set_x1_faces(torch::Tensor const& x1f) {
 }
 
 torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
-  dim = c10::maybe_wrap_dim(dim, w.dim());
+  dim = c10::maybe_wrap_dim(dim, w.dim(), /*wrap_scalar=*/false);
   auto vec = w.sizes().vec();
   vec.insert(vec.begin(), 2);
   int nghost = pinterp1->stencils() / 2 + 1;
@@ -333,28 +235,24 @@ torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
   int nvar = w.size(0);
   TORCH_CHECK(il <= iu, "il > iu");
 
-  bool all_variables =
-      phydro == nullptr || options->shock() ||
-      (pinterp1->scheme == Scheme::plm && pinterp2->scheme == Scheme::plm);
-  // Each variable group fills both sides, including the replicated ghost faces.
   auto result = torch::empty(vec, w.options());
-  if (all_variables) {
-    reconstruct_faces(dim, il, iu, w, pinterp1, result,
-                      phydro ? FaceGroup::hydro : FaceGroup::scalar);
-  }
-  if (phydro == nullptr) return result;
-
-  if (!all_variables) {
-    reconstruct_faces(dim, il, iu, w.narrow(0, IDN, 1), pinterp1,
-                      result.narrow(1, IDN, 1));
-    const int nv = std::min(int(IPR), nvar - 1);
-    reconstruct_faces(
-        dim, il, iu, w.narrow(0, IVX, nv), pinterp2, result.narrow(1, IVX, nv),
-        pinterp1->scheme == Scheme::weno5 ? FaceGroup::weno5_velocity_pressure
-                                          : FaceGroup::hydro);
-    if (nvar > ICY)
-      reconstruct_faces(dim, il, iu, w.narrow(0, ICY, nvar - ICY), pinterp1,
-                        result.narrow(1, ICY, nvar - ICY));
+  if (phydro == nullptr || options->shock() ||
+      pinterp1->scheme == Scheme::plm || pinterp1->scheme == Scheme::dc) {
+    const bool scalar = phydro == nullptr;
+    paired_faces(*pinterp1, w, dim, result, /*compact=*/false,
+                 scalar && w.is_cuda());
+    if (scalar) {
+      if (!w.is_cuda()) result.clamp_min_(0.);
+      return result;
+    }
+  } else {
+    auto group = [&](Interp& interp, int first, int count) {
+      paired_faces(*interp, w.narrow(0, first, count), dim,
+                   result.narrow(1, first, count), /*compact=*/false);
+    };
+    group(pinterp1, IDN, 1);
+    group(pinterp2, IVX, std::min(int(IPR), nvar - 1));
+    if (nvar > ICY) group(pinterp1, ICY, nvar - ICY);
   }
 
   floored.clear();
@@ -375,7 +273,7 @@ torch::Tensor ReconstructImpl::forward(torch::Tensor w, int dim, bool floor) {
   };
   const bool counts = phydro->options->face_event_counts();
   if (counts && result.numel() <= std::numeric_limits<int>::max() &&
-      paired_scheme(pinterp1->scheme) && (w.is_cpu() || w.is_cuda()) &&
+      (w.is_cpu() || w.is_cuda()) &&
       (!floor || (positive_bound(eos->density_floor()) &&
                   positive_bound(eos->pressure_floor())))) {
     // Store just the active masks, in density, pressure, species order.

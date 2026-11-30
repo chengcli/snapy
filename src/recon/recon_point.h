@@ -11,8 +11,7 @@
 
 #include "wenoz.hpp"
 
-// One definition of each reconstruction at one face, for the CPU and CUDA
-// line loops; constants typed T (V3 C9). See lane-c-notes.md.
+// Stencil arithmetic shared by CPU and CUDA. Constants use the face dtype.
 
 namespace snap {
 
@@ -41,6 +40,25 @@ struct SchemeTraits {
 
 constexpr int kWeno5NuCoeff = SchemeTraits<Scheme::weno5>::ncoeff_nu;
 constexpr int kPoly5NuCoeff = SchemeTraits<Scheme::cp5>::ncoeff_nu;
+
+// Shared coefficient definition for module buffers and the WENO-Z formula.
+struct UniformWeno5 {
+  double rows[9][5] = {{-1. / 6., 5. / 6., 1. / 3., 0., 0.},
+                       {0., 1. / 3., 5. / 6., -1. / 6., 0.},
+                       {0., 0., 11. / 6., -7. / 6., 1. / 3.},
+                       {1., -2., 1., 0., 0.},
+                       {1., -4., 3., 0., 0.},
+                       {0., 1., -2., 1., 0.},
+                       {0., -1., 0., 1., 0.},
+                       {0., 0., 1., -2., 1.},
+                       {0., 0., 3., -4., 1.}};
+  double weights[3] = {.3, .6, .1};
+  DISPATCH_MACRO constexpr double operator()(int i, bool plus) const {
+    if (i >= 45) return weights[i - 45];
+    return rows[i / 5][plus ? 4 - i % 5 : i % 5];
+  }
+};
+inline constexpr UniformWeno5 kUniformWeno5{};
 
 template <int N, typename T>
 DISPATCH_MACRO inline T _vvdot(T const* v1, T const* v2) {
@@ -72,12 +90,13 @@ DISPATCH_MACRO constexpr T weno_eps() {
 template <int N, typename T>
 DISPATCH_MACRO inline T weno_scale(T const* src, int stride, bool scale,
                                    T* phi) {
-  T vscale = T(1.0);
-  if (scale) {
-    T sum = std::fabs(src[0]);
-    for (int k = 1; k < N; ++k) sum += std::fabs(src[k * stride]);
-    vscale = sum / T(N);
+  if (!scale) {
+    for (int k = 0; k < N; ++k) phi[k] = src[k * stride];
+    return T(1);
   }
+  T sum = std::fabs(src[0]);
+  for (int k = 1; k < N; ++k) sum += std::fabs(src[k * stride]);
+  T vscale = sum / T(N);
   if (vscale != T(0))
     for (int k = 0; k < N; ++k) phi[k] = src[k * stride] / vscale;
   return vscale;
@@ -85,15 +104,11 @@ DISPATCH_MACRO inline T weno_scale(T const* src, int stride, bool scale,
 
 //! WENO3: c = two candidate rows, then two smoothness rows (3 each)
 template <typename T>
-DISPATCH_MACRO inline T weno3_point(T const* src, int stride, T const* c,
-                                    bool scale) {
+DISPATCH_MACRO inline T weno3_weighted(T const* phi, T vscale, T const* c) {
   T const* c1 = c;
   T const* c2 = c1 + 3;
   T const* c3 = c2 + 3;
   T const* c4 = c3 + 3;
-  T phi[3];
-  T vscale = weno_scale<3>(src, stride, scale, phi);
-  if (vscale == T(0)) return T(0);
 
   T p0 = _vvdot<3>(phi, c1);
   T p1 = _vvdot<3>(phi, c2);
@@ -150,35 +165,10 @@ DISPATCH_MACRO inline T weno5_weighted(T const* phi, T vscale, T const* c) {
          (alpha0 + alpha1 + alpha2);
 }
 
-//! one face of a stencil scheme: the loop body of the CPU loop and the CUDA
-//! line kernel. row is the uniform table, or with Nu one face's row of a
-//! per-face x1 table (cp5, wenoz)
-template <Scheme S, typename T, bool Nu = false>
-DISPATCH_MACRO inline T recon_point(T const* src, int stride, T const* row,
-                                    bool scale) {
-  if constexpr (S == Scheme::cp3) {
-    return poly_point<T, 3>(src, stride, row);
-  } else if constexpr (S == Scheme::cp5) {
-    return poly_point<T, 5>(src, stride, row);
-  } else if constexpr (S == Scheme::weno3) {
-    return weno3_point(src, stride, row, scale);
-  } else {
-    static_assert(S == Scheme::wenoz, "this scheme has no single-face stencil");
-    T phi[5];
-    T vscale = weno_scale<5>(src, stride, scale, phi);
-    return vscale == T(0) ? T(0) : weno5_weighted<T, true>(phi, vscale, row);
-  }
-}
-
 // The owning thread replicates its boundary face directly from the register.
-// An ordinary Interp call receives a compact output view and stores one value.
 template <int Stencil, typename T>
 DISPATCH_MACRO inline void store_face(T* out, int stride, int start, int nline,
                                       int face_offset, T value) {
-  if (face_offset < 0) {
-    out[start * stride] = value;
-    return;
-  }
   constexpr int first = Stencil / 2 + 1;
   int last = nline - first, face = start + face_offset;
   if (face < first || face > last) return;

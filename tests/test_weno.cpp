@@ -41,6 +41,91 @@ double wenoz_face(std::vector<double> const& q, int i, int direction) {
 }
 }  // namespace
 
+TEST_P(DeviceTest, compact_and_padded_faces_on_long_linear_rows) {
+  constexpr int n = 1031;
+  constexpr double slope = 1. / 256.;
+  auto opts = torch::TensorOptions().device(device).dtype(dtype);
+  auto rows = 3. + 0.25 * torch::arange(6, opts).reshape({2, 1, 3, 1}) +
+              slope * torch::arange(n, opts);
+  double tol = dtype == torch::kFloat32 ? 2.e-6 : 2.e-13;
+  for (auto name : {"dc", "cp3", "weno3", "cp5", "wenoz"}) {
+    auto config = ReconstructOptionsImpl::create();
+    config->interp()->type(name);
+    Reconstruct recon(config);
+    recon->to(device, dtype);
+    const int r = recon->pinterp1->stencils() / 2;
+    auto face =
+        torch::arange(n, opts.dtype(torch::kLong)).clamp(r + 1, n - r - 1);
+    for (int dim : {1, 3}) {
+      SCOPED_TRACE(::testing::Message() << name << " dim " << dim);
+      auto w = rows.transpose(dim, 3).contiguous();
+      auto centers = w.narrow(dim, r, n - 2 * r);
+      // DC supplies the cell value on both faces. All higher-order schemes
+      // reproduce both edge values of a linear profile.
+      double half = r == 0 ? 0. : 0.5 * slope;
+      auto minus = centers - half, plus = centers + half;
+      auto compact = recon->pinterp1->forward(w, dim);
+      EXPECT_TRUE(torch::allclose(compact.first, minus, tol, tol));
+      EXPECT_TRUE(torch::allclose(compact.second, plus, tol, tol));
+      auto padded = recon->forward(w, dim);
+      EXPECT_TRUE(torch::allclose(padded[IRT],
+                                  minus.index_select(dim, face - r), tol, tol));
+      EXPECT_TRUE(torch::allclose(
+          padded[ILT], plus.index_select(dim, face - r - 1), tol, tol));
+    }
+  }
+}
+
+TEST_P(DeviceTest, compact_dc_accepts_a_zero_stride_singleton) {
+  auto w = torch::arange(5, torch::device(device).dtype(dtype))
+               .as_strided({5, 1}, {1, 0});
+  ASSERT_TRUE(w.is_contiguous());
+  auto [minus, plus] = make_interp("dc")->forward(w, 1);
+  EXPECT_TRUE(minus.equal(w));
+  EXPECT_TRUE(plus.equal(w));
+}
+
+TEST_P(DeviceTest, wenoz_faces_track_edits_to_each_coefficient_table) {
+  constexpr int n = 1031;
+  auto opts = torch::TensorOptions().device(device).dtype(dtype);
+  auto w = (3. + torch::sin(0.43 * torch::arange(2 * n, opts)))
+               .reshape({2, 1, 1, n});
+  auto face = torch::arange(n, opts.dtype(torch::kLong)).clamp(3, n - 3);
+  double tol = dtype == torch::kFloat32 ? 4.e-6 : 2.e-13;
+  auto config = ReconstructOptionsImpl::create();
+  config->interp()->type("wenoz");
+  Reconstruct recon(config);
+  // A different buffer dtype also exercises invalidation of the FP32 casts.
+  recon->to(device, torch::kFloat64);
+  auto interp = recon->pinterp1;
+  for (bool stretched : {false, true}) {
+    SCOPED_TRACE(stretched ? "stretched" : "uniform");
+    if (stretched) {
+      auto x = torch::arange(n + 1, torch::kFloat64);
+      recon->set_x1_faces(x + 0.2 * x.sin());
+    }
+    auto [minus, plus] = interp->forward(w, 3);
+    // Scaling the three candidate polynomial rows scales the reconstructed
+    // face by the same factor, independently of the nonlinear weights.
+    auto m = stretched ? interp->cm_x1 : interp->cm;
+    auto p = stretched ? interp->cp_x1 : interp->cp;
+    auto gain = stretched ? 1. + torch::arange(n - 4, m.options()).remainder(3)
+                          : torch::full({1}, 2., m.options());
+    m.view({-1, kWeno5NuCoeff}).narrow(1, 0, 15).mul_(gain.unsqueeze(1));
+    p.view({-1, kWeno5NuCoeff}).narrow(1, 0, 15).div_(gain.unsqueeze(1));
+    auto expected_m = minus * gain.to(dtype),
+         expected_p = plus / gain.to(dtype);
+    auto compact = interp->forward(w, 3);
+    EXPECT_TRUE(torch::allclose(compact.first, expected_m, tol, tol));
+    EXPECT_TRUE(torch::allclose(compact.second, expected_p, tol, tol));
+    auto padded = recon->forward(w, 3);
+    EXPECT_TRUE(torch::allclose(
+        padded[IRT], expected_m.index_select(3, face - 2), tol, tol));
+    EXPECT_TRUE(torch::allclose(
+        padded[ILT], expected_p.index_select(3, face - 3), tol, tol));
+  }
+}
+
 TEST_P(DeviceTest, wenoz_faces_match_reference_including_shock_and_ghosts) {
   // Density across the Double Mach shock gives both a zero beta and nonzero
   // tau. Squaring tau / epsilon directly in FP32 overflows on that stencil.

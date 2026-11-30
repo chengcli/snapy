@@ -368,44 +368,31 @@ Caller owns anchor relay and any background cache. Output dtype/device
 follow rho; geometry and anchor are converted before scanning. Returns
 {lower, upper} face pressure for each cell, including ghosts.
 
-## src/recon/recon_point.h
+## Cell reconstruction on CPU and CUDA
 
-### recon_point.h
+DC, PLM, CP3, WENO3, CP5, WENO5 and WENO-Z share the cell traversal in
+`src/recon/recon_faces.hpp`. Each cell reads its stencil and computes
+its minus and plus faces. Compact interpolation returns the two faces for
+each valid stencil. Full reconstruction places them at mesh face indices and
+copies the boundary values into the ghost slots. For DC, compact output has
+one value per input cell on each side.
 
-One definition of each reconstruction at one face, shared by the CPU line
-loop (recon_dispatch.cpp) and the CUDA line kernel (recon_line.cuh). src
-points at the first of the stencil's inputs, which are stride apart; c holds
-the scheme's coefficient rows. With scale, the stencil is divided by its
-mean absolute value before the nonlinear weights and multiplied back after;
-a stencil of zeros gives 0. Every constant is typed T (V3 C9), so a float
-instantiation computes in FP32 throughout; FP64 is unchanged.
+The CPU parallelizes the traversal over contiguous runs. CUDA launches one
+thread per cell in 256-thread blocks. A stencil can read across block
+boundaries directly from the input tensor at any row length. Strided inputs
+are made contiguous on their device. Supplied strided output views receive
+the computed faces. The kernels accept FP32 and FP64 with 32-bit cell indices.
+MPS uses the CPU kernel through the host adapter. These are forward-only
+operators.
 
-## src/recon/recon_dispatch.cu
-
-### recon_line_cuda
-
-PLM and WENO5 use one direct-load cell kernel for standalone interpolation and
-full reconstruction on CPU and CUDA. Each cell reads its stencil, evaluates
-both faces and fills the ghost slots that copy its boundary face. WENO5 shares
-its scaled stencil between the two coefficient tables. On stretched x1 each
-stencil start selects its own row in both tables. With `shock: false`, the
-velocity and pressure group uses the same traversal with its CP5 tables.
-Compact output stores just the valid stencils. Strided inputs are made
-contiguous for the same kernel, and supplied strided output views receive the
-computed faces. The kernels accept FP32 and FP64 with 32-bit cell indices. MPS
-runs the CPU kernel through the host adapter. PLM and WENO5 are forward-only
-and report an error when autograd is requested. The paired CUDA kernel applies
-the scalar nonnegative floor before storing either face. Hydro reconstruction
-records the density, pressure and species floor masks for the stage monitor.
-
-A PLM or WENO5 row can span several 256-thread CUDA blocks in one launch.
-Each thread reads its neighbours across block boundaries directly from the
-input tensor. Row length therefore requires no separate batch or shared-memory
-tile for these schemes.
-
-The remaining CUDA line kernels stage short lines in shared memory. They
-split large variable groups into batches and tile lines longer than 1024
-cells. Per-face coefficient rows are read directly.
+On stretched x1 grids, CP5, WENO5 and WENO-Z read the two coefficient rows for
+each stencil. Standard uniform WENO-Z shares the three smoothness indicators
+between faces. Edited tables supply their own candidates and weights in both
+compact and full reconstruction. With `shock: false`, WENO3 reconstructs the
+velocity and pressure group with CP3, and both fifth-order WENO schemes use CP5.
+The CUDA kernel applies the scalar nonnegative floor before storing either face.
+Hydro reconstruction records the density, pressure and species floor masks for
+the stage monitor.
 
 ## src/riemann/riemann_kernels.h
 
@@ -445,17 +432,7 @@ w = W(u - L u) + L W(u), fourth order where W(u) is second, and W(u) in a
 cell where u - L u or its primitives are not admissible. At a reflecting
 x1 wall the ghosts come from the owned cells (wall4_rows).
 
-## src/recon/recon_line.cuh
-
-### recon_line_tiled
-
-One CUDA block cannot hold a line longer than 1024 threads. Walk that
-line in tiles of blockDim.x outputs. A tile loads blockDim.x + Stencil - 1
-inputs (the overhang) and calls the same shared-memory weights as the
-one-thread-per-cell kernel. Nu: coeff is a per-face x1 table, one row of
-NCoeff per output, read from global memory.
-
-## reconstruct_faces (src/recon/reconstruct.cpp)
+## Face indexing in ReconstructImpl::forward
 
 ```
 |<---- nghost --->|<--- interior -->|<---- nghost --->|

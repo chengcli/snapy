@@ -6,27 +6,11 @@
 
 namespace at::native {
 
-// Single-face stencil schemes (cp3, weno3, cp5, wenoz).
-// rows is the scheme's uniform table (row_stride 0), or a per-face x1 table
-// of row_stride coefficients per face (cp5, wenoz); then the CPU iterator
-// carries the row view as its second input (snap::x1_nu_iterator).
-using recon_fn = void (*)(at::TensorIterator &iter, at::Tensor rows, int dim,
-                          int scheme, bool scale, int64_t row_stride);
-
-DECLARE_DISPATCH(recon_fn, call_recon);
-
-// CUDA stencils write a complete face line, including its ghost slots.
-using padded_recon_fn = void (*)(at::TensorIterator &, at::Tensor, int dim,
-                                 int scheme, bool scale, int face_offset,
-                                 bool per_face);
-DECLARE_DISPATCH(padded_recon_fn, call_padded_recon);
-
-// Direct reconstruction of both faces. PLM and WENO5 also accept compact
-// output.
+// Reconstruct both faces of each cell into compact or ghost-padded output.
 using recon_faces_fn = void (*)(const at::Tensor &w, at::Tensor &faces, int dim,
                                 int scheme, bool scale, const at::Tensor &cm,
                                 const at::Tensor &cp, bool per_face,
-                                bool nonnegative);
+                                bool compact, bool nonnegative);
 DECLARE_DISPATCH(recon_faces_fn, call_recon_faces);
 
 // Apply enabled hydro face floors and record one boolean per face and active

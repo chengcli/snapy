@@ -602,11 +602,11 @@ TEST(X1Coeffs, a_non_x1_dimension_is_refused) {
   EXPECT_THROW(cp5->right(u, 2, out), c10::Error);
 }
 
-TEST(X1Coeffs, cuda_matches_cpu_on_both_launch_paths) {
+TEST(X1Coeffs, cuda_matches_cpu_on_short_and_long_stretched_rows) {
   if (!snapy_cuda_test_enabled()) {
     GTEST_SKIP() << "CUDA is not available";
   }
-  for (int nc1 : {64, 1100, 2600}) {  // 64 -> block path, > 1024 -> tiled path
+  for (int nc1 : {64, 1100, 2600}) {
     const int nvar = 5, nc3 = 2, nc2 = 3;
     auto x1f = faces_irregular(nc1 + 1, 0.5, 31 + nc1);
     auto u = torch::zeros({nvar, nc3, nc2, nc1}, torch::kFloat64);
@@ -657,10 +657,9 @@ TEST(X1Coeffs, cuda_matches_cpu_on_both_launch_paths) {
                    (gpl.cpu() == pl).sum().item<int64_t>() +
                    (gpr.cpu() == pr).sum().item<int64_t>();
     int64_t ntot = 4 * gwl.numel();
-    std::cout << "  nc1 = " << nc1 << (nc1 > 1024 ? " (tiled)" : " (block)")
-              << "  max|cuda - cpu|  weno5 " << dwl << " / " << dwr << "  cp5 "
-              << dpl << " / " << dpr << "   bitwise equal " << nbit << " / "
-              << ntot << std::endl;
+    std::cout << "  nc1 = " << nc1 << "  max|cuda - cpu|  weno5 " << dwl
+              << " / " << dwr << "  cp5 " << dpl << " / " << dpr
+              << "   bitwise equal " << nbit << " / " << ntot << std::endl;
     EXPECT_LT(dwl, 1.e-12) << "nc1 = " << nc1;
     EXPECT_LT(dwr, 1.e-12) << "nc1 = " << nc1;
     EXPECT_LT(dpl, 1.e-12) << "nc1 = " << nc1;

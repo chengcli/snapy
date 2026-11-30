@@ -45,9 +45,9 @@ Scheme parse_scheme(std::string const& type);
 //! them with cp5 and weno3 with cp3; every other scheme is its own partner
 Scheme velocity_pressure_scheme(Scheme s);
 
-//! PLM and WENO5 compute both faces together for interpolation and full-line
-//! reconstruction. The coefficient schemes can install per-face x1 rows with
-//! set_x1_coeffs (cp5, weno5 and wenoz).
+//! All implemented schemes compute both faces together for interpolation and
+//! full-line reconstruction. The coefficient schemes can install per-face x1
+//! rows with set_x1_coeffs (cp5, weno5 and wenoz).
 class InterpImpl : public torch::nn::Cloneable<InterpImpl> {
  public:
   //! Create and register an `Interp` module of scheme s
@@ -84,11 +84,6 @@ class InterpImpl : public torch::nn::Cloneable<InterpImpl> {
 
   void left(torch::Tensor w, int dim, torch::Tensor const& out);
   void right(torch::Tensor w, int dim, torch::Tensor const& out);
-
- private:
-  void apply(torch::Tensor const& w, int dim, torch::Tensor const& out,
-             torch::Tensor const& table, TensorCastCache& cache,
-             torch::Tensor const& rows, TensorCastCache& rows_cache);
 };
 using Interp = std::shared_ptr<InterpImpl>;
 
