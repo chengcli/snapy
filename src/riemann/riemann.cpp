@@ -195,10 +195,12 @@ torch::Tensor RiemannSolverImpl::forward_perturbations(
     torch::Tensor wl, torch::Tensor wr, int dim, torch::Tensor flx,
     torch::Tensor reference_pressure, torch::Tensor face_pressure_delta,
     torch::Tensor central) {
-  TORCH_CHECK(kind == RiemannKind::hllc,
-              "Riemann solver perturbations need hllc, not ", options->type());
+  TORCH_CHECK(kind == RiemannKind::hllc || kind == RiemannKind::lmars,
+              "Riemann solver perturbations need hllc or lmars, not ",
+              options->type());
   TORCH_CHECK(reference_pressure.defined(),
-              "HLLC perturbations require a shared face pressure background");
+              "Riemann solver perturbations require a shared face pressure "
+              "background");
   TORCH_CHECK(!central.defined() || central.scalar_type() == flx.scalar_type(),
               "riemann.central must have the flux dtype");
   return solve(wl, wr, dim, flx, face_pressure_delta, reference_pressure,
@@ -231,19 +233,22 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
   // FaceThermo: one EOS face pass, (2, ...) e, gamma and c, in each kind's
   // order of the EOS calls
   torch::Tensor e, gamma, c;
-  if (kind == RiemannKind::hllc) {
+  if (reference_pressure.defined())
+    reference_pressure = reference_pressure.to(wl.options()).expand_as(wl[IPR]);
+  if (kind == RiemannKind::hllc || kind == RiemannKind::lmars) {
+    // the face thermo in the face states' dtype (FP32 under
+    // dynamics/precision float32) and on their device
     for (auto* buffer : {&elr, &clr, &glr}) {
       if (buffer->scalar_type() != wl.scalar_type() ||
           buffer->device() != wl.device())
         buffer->set_data(torch::empty(buffer->sizes(), wl.options()));
     }
+  }
+  if (kind == RiemannKind::hllc) {
     // the perturbation entry: the EOS sees the totals
     auto* moist = dynamic_cast<IdealMoistImpl*>(peos.get());
     bool dry_split = reference_pressure.defined() && moist &&
                      wl.scalar_type() == torch::kFloat32 && wl.size(0) == ICY;
-    if (reference_pressure.defined())
-      reference_pressure =
-          reference_pressure.to(wl.options()).expand_as(wl[IPR]);
     if (dry_split) {
       // The dry EOS needs only density and total pressure at a face. Keep
       // both input states in their residual representation for HLLC.
@@ -289,6 +294,11 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
     e = elr, gamma = glr, c = clr;
   } else if (kind == RiemannKind::lmars) {
     for (auto [side, w] : {std::pair{ILT, wl}, std::pair{IRT, wr}}) {
+      // the perturbation entry: the EOS sees the totals, as for hllc
+      if (reference_pressure.defined()) {
+        w = w.clone();
+        w[IPR] += reference_pressure;
+      }
       elr[side] = peos->compute("W->I", {w}) / w[IDN];
       glr[side] = peos->adiabatic_index(w);
     }
@@ -332,10 +342,10 @@ torch::Tensor RiemannSolverImpl::solve(torch::Tensor wl, torch::Tensor wr,
       .add_output(flx);
   torch::Tensor face_pressure_out;
   if (kind != RiemannKind::shallow_roe) {
-    // hllc: a face pressure of another dtype is written through a copy
+    // a face pressure of another dtype (FP64 beside FP32 face states) is
+    // written through a copy
     bool direct = face_pressure.defined() &&
-                  (kind != RiemannKind::hllc ||
-                   face_pressure.scalar_type() == wl.scalar_type());
+                  face_pressure.scalar_type() == wl.scalar_type();
     face_pressure_out = direct ? face_pressure : torch::empty_like(wl[IDN]);
     config.add_owned_output(face_pressure_out.unsqueeze(0));
   }

@@ -16,11 +16,11 @@ namespace snap {
 // riemann_face<K, C, E>, C when the iterator carries riemann.central, E
 // when it carries roe's LLF flag.
 template <RiemannKind K, int N, bool C, bool E>
-void riemann_cuda_loop(at::TensorIterator &iter, int dim,
-                       RiemannParams const &params,
-                       torch::Tensor const &inv_mu_ratio_m1,
-                       torch::Tensor const &cv_ratio_m1,
-                       torch::Tensor const &u0) {
+void riemann_cuda_loop(at::TensorIterator& iter, int dim,
+                       RiemannParams const& params,
+                       torch::Tensor const& inv_mu_ratio_m1,
+                       torch::Tensor const& cv_ratio_m1,
+                       torch::Tensor const& u0) {
   AT_DISPATCH_FLOATING_TYPES(iter.common_dtype(), "riemann_cuda", [&]() {
     auto nhydro = at::native::ensure_nonempty_size(iter.output(0), 0);
     auto stride = at::native::ensure_nonempty_stride(iter.output(0), 0);
@@ -29,7 +29,7 @@ void riemann_cuda_loop(at::TensorIterator &iter, int dim,
         dim,
         static_cast<int>(nhydro - ICY),
         static_cast<int>(stride),
-        N == (C ? 9 : 8) + (E ? 1 : 0),
+        iter.ninputs() == (K == RiemannKind::lmars ? 5 : 6),
         moist,
         params.nvapor,
         scalar_t(params.gammad),
@@ -39,11 +39,11 @@ void riemann_cuda_loop(at::TensorIterator &iter, int dim,
         params.dir_yz};
 
     native::gpu_kernel<N>(
-        iter, [=] GPU_LAMBDA(char *const data[N], unsigned int strides[N]) {
-          scalar_t *p[(C ? 9 : 8) + (E ? 1 : 0)];
+        iter, [=] GPU_LAMBDA(char* const data[N], unsigned int strides[N]) {
+          scalar_t* p[(C ? 9 : 8) + (E ? 1 : 0)];
 #pragma unroll
           for (int k = 0; k < N; ++k)
-            p[k] = reinterpret_cast<scalar_t *>(data[k] + strides[k]);
+            p[k] = reinterpret_cast<scalar_t*>(data[k] + strides[k]);
           riemann_face<K, C, E>(p, a);
         });
   });
@@ -52,31 +52,31 @@ void riemann_cuda_loop(at::TensorIterator &iter, int dim,
 // Each side writes (energy, gamma, sound speed). The inputs are the two
 // (density, residual pressure) pairs, the shared pressure and the EOS offset.
 template <typename Offset>
-void dry_face_thermo_loop(at::TensorIterator &iter, double gm1) {
+void dry_face_thermo_loop(at::TensorIterator& iter, double gm1) {
   const float gamma = 1.f + static_cast<float>(gm1);
   // Match ATen CUDA division by a host scalar and its two rounded products.
   const float inv_gm1 = static_cast<float>(1. / gm1);
-  native::gpu_kernel<12>(iter, [=] __device__(char *const data[12],
-                                              unsigned int strides[12]) {
-    auto at = [&](int k) -> float & {
-      return *reinterpret_cast<float *>(data[k] + strides[k]);
-    };
-    float ref = at(10);
-    float offset = *reinterpret_cast<const Offset *>(data[11] + strides[11]);
-    for (int side = 0; side < 2; ++side) {
-      float rho = at(6 + 2 * side);
-      float p = at(7 + 2 * side) + ref;
-      at(3 * side) = __fmul_rn(p, inv_gm1) + __fmul_rn(rho, offset);
-      at(3 * side + 1) = gamma;
-      at(3 * side + 2) = sqrtf((gamma * p) / rho);
-    }
-  });
+  native::gpu_kernel<12>(
+      iter, [=] __device__(char* const data[12], unsigned int strides[12]) {
+        auto at = [&](int k) -> float& {
+          return *reinterpret_cast<float*>(data[k] + strides[k]);
+        };
+        float ref = at(10);
+        float offset = *reinterpret_cast<const Offset*>(data[11] + strides[11]);
+        for (int side = 0; side < 2; ++side) {
+          float rho = at(6 + 2 * side);
+          float p = at(7 + 2 * side) + ref;
+          at(3 * side) = __fmul_rn(p, inv_gm1) + __fmul_rn(rho, offset);
+          at(3 * side + 1) = gamma;
+          at(3 * side + 2) = sqrtf((gamma * p) / rho);
+        }
+      });
 }
 
-void dry_face_thermo_cuda(at::TensorIterator &iter, double gm1) {
+void dry_face_thermo_cuda(at::TensorIterator& iter, double gm1) {
   at::cuda::CUDAGuard guard(iter.device());
   if (!iter.can_use_32bit_indexing()) {
-    for (auto &sub : iter.with_32bit_indexing()) dry_face_thermo_cuda(sub, gm1);
+    for (auto& sub : iter.with_32bit_indexing()) dry_face_thermo_cuda(sub, gm1);
     return;
   }
   if (!iter.numel()) return;
@@ -86,10 +86,10 @@ void dry_face_thermo_cuda(at::TensorIterator &iter, double gm1) {
     dry_face_thermo_loop<float>(iter, gm1);
 }
 
-void riemann_cuda(at::TensorIterator &iter, int kind, int dim,
-                  RiemannParams const &params,
-                  torch::Tensor const &inv_mu_ratio_m1,
-                  torch::Tensor const &cv_ratio_m1, torch::Tensor const &u0) {
+void riemann_cuda(at::TensorIterator& iter, int kind, int dim,
+                  RiemannParams const& params,
+                  torch::Tensor const& inv_mu_ratio_m1,
+                  torch::Tensor const& cv_ratio_m1, torch::Tensor const& u0) {
   at::cuda::CUDAGuard device_guard(iter.device());
   auto k = static_cast<RiemannKind>(kind);
   bool c = params.central;
@@ -103,6 +103,7 @@ void riemann_cuda(at::TensorIterator &iter, int kind, int dim,
       if (iter.ninputs() == 6) SNAP_RIEMANN_CUDA(RiemannKind::hllc, 8);
       SNAP_RIEMANN_CUDA(RiemannKind::hllc, 7);
     case RiemannKind::lmars:
+      if (iter.ninputs() == 5) SNAP_RIEMANN_CUDA(RiemannKind::lmars, 7);
       SNAP_RIEMANN_CUDA(RiemannKind::lmars, 6);
     case RiemannKind::roe:
       if (params.llf)

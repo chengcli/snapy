@@ -122,8 +122,9 @@ class EquationOfStateImpl {
    *  - "W->U": convert primitive variables to conserved variables
    *  - "U->W": convert conserved variables to primitive variables
    *
-   * Under anomaly storage (fp32 roadmap Step 1; ideal-moist only) "U->W" and
-   * "W->U" keep meaning totals; "U'->W" and "W->U'" take or give the stored
+   * Under anomaly storage (fp32 roadmap Step 1; ideal-moist and ideal-gas)
+   * "U->W" and "W->U" keep meaning totals; "U'->W" and "W->U'" take or give
+   * the stored
    * representation, whose rows {IDN, IPR} are anomalies about hydro.ref.
    * `forward` converts the stored representation.
    *  - "WA->L": compute sound speed from primitive variables and adiabatic

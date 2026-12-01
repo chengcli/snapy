@@ -196,25 +196,34 @@ void DISPATCH_MACRO hllc_impl(T* flx, T* wl, T* wr, T el, T er, T gammal,
 template <typename T>
 void DISPATCH_MACRO lmars_impl(T* flx, T* wl, T* wr, T hl, T hr, T gammal,
                                T gammar, int dim, int ny, int stride_w,
-                               int stride_f, T* face_pressure = nullptr) {
+                               int stride_f, T* face_pressure = nullptr,
+                               T reference_pressure = T(0)) {
   auto [ivx, ivy, ivz] = face_axes(dim);
 
   T wli[5] = {WL(IDN), WL(ivx), WL(ivy), WL(ivz), WL(IPR)};
   T wri[5] = {WR(IDN), WR(ivx), WR(ivy), WR(ivz), WR(IPR)};
 
+  // With a shared face background, the pressure rows, the face pressure and
+  // the pressure in the normal momentum flux are perturbations about it (the
+  // caller books the background's gradient). The enthalpy and the sound
+  // speed use the totals. Without one the two are the same values.
+  bool shifted = reference_pressure != T(0);
+  T pl = shifted ? reference_pressure + wli[IPR] : wli[IPR];
+  T pr = shifted ? reference_pressure + wri[IPR] : wri[IPR];
+
   // Enthalpies. Typed constants (V3 C9) keep a float instantiation on FP32
   // arithmetic throughout; FP64 is unchanged.
   hl +=
       T(0.5) * (SNAP_SQR(wli[IVX]) + SNAP_SQR(wli[IVY]) + SNAP_SQR(wli[IVZ])) +
-      wli[IPR] / wli[IDN];
+      pl / wli[IDN];
   hr +=
       T(0.5) * (SNAP_SQR(wri[IVX]) + SNAP_SQR(wri[IVY]) + SNAP_SQR(wri[IVZ])) +
-      wri[IPR] / wri[IDN];
+      pr / wri[IDN];
 
   // Average density, average sound speed, pressure, velocity
   T rhobar = T(0.5) * (wli[IDN] + wri[IDN]);
   T gamma_bar = T(0.5) * (gammal + gammar);
-  T cbar = std::sqrt(T(0.5) * gamma_bar * (wli[IPR] + wri[IPR]) / rhobar);
+  T cbar = std::sqrt(T(0.5) * gamma_bar * (pl + pr) / rhobar);
 
   T pbar = T(0.5) * (wli[IPR] + wri[IPR]) +
            T(0.5) * (rhobar * cbar) * (wli[IVX] - wri[IVX]);
@@ -502,7 +511,9 @@ namespace snap {
 template <typename T>
 struct RiemannArgs {
   int dim, ny, stride;
-  bool background;  // hllc: the operand after c is the face background p0
+  //! the last operand is the face background p0: after c for hllc, after
+  //! gamma for lmars
+  bool background;
   bool ideal_moist;
   int nvapor;
   T gammad;
@@ -547,8 +558,9 @@ DISPATCH_MACRO void riemann_face(T* const* p, RiemannArgs<T> const& a) {
               *(p[i + 3] + s), *p[i + 4], *(p[i + 4] + s), a.dim, a.ny, s, s,
               p[1], p0);
   } else if constexpr (K == RiemannKind::lmars) {
+    auto p0 = a.background ? *p[i + 4] : T(0);
     lmars_impl(p[0], p[i], p[i + 1], *p[i + 2], *(p[i + 2] + s), *p[i + 3],
-               *(p[i + 3] + s), a.dim, a.ny, s, s, p[1]);
+               *(p[i + 3] + s), a.dim, a.ny, s, s, p[1], p0);
   } else if constexpr (K == RiemannKind::roe) {
     roe_impl(p[0], p[i], p[i + 1], *p[i + 2], *(p[i + 2] + s), *p[i + 3],
              *(p[i + 3] + s), *p[i + 4], *(p[i + 4] + s), a.dim, a.ny,

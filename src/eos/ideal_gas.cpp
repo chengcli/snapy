@@ -10,6 +10,7 @@
 
 #include "eos_dispatch.hpp"
 #include "ideal_gas.hpp"
+#include "ideal_moist.hpp"
 
 namespace snap {
 
@@ -27,9 +28,34 @@ torch::Tensor IdealGasImpl::specific_heat_cv(torch::Tensor prim,
 }
 
 torch::Tensor IdealGasImpl::compute(std::string ab,
-                                    std::vector<torch::Tensor> const &args) {
+                                    std::vector<torch::Tensor> const& args) {
   torch::Tensor out;
-  if (convert_(ab, args, &out)) {
+  if (ab == "W->U'") {
+    // the stored representation: totals, then rows {IDN, IPR} minus the
+    // reference (as ideal-moist); totals when there is no reference
+    auto w = args[0];
+    auto u = args.size() > 1 ? args[1] : torch::empty_like(w);
+    _prim2cons(w, u);
+    phydro->sub_reference_(u);
+    return u;
+  } else if (ab == "U'->W") {
+    // limit the stored anomalies in place (anomaly-space floors), then
+    // convert the totals they stand for; `u` itself keeps anomalies
+    auto u = args[0];
+    auto w =
+        args.size() > 1
+            ? args[1]
+            : torch::empty(u.sizes(), phydro->fp32()
+                                          ? u.options().dtype(torch::kFloat64)
+                                          : u.options());
+    if (!phydro->has_reference()) {
+      _cons2prim(u, w);
+      return w;
+    }
+    apply_conserved_limiter_(u);
+    _cons2prim(phydro->total_u(u), w, /*limit=*/false);
+    return w;
+  } else if (convert_(ab, args, &out)) {
     return out;
   } else if (ab == "W->I") {
     auto w = args[0];
@@ -51,7 +77,7 @@ torch::Tensor IdealGasImpl::compute(std::string ab,
   }
 }
 
-void IdealGasImpl::_prim2cons(torch::Tensor prim, torch::Tensor &cons) {
+void IdealGasImpl::_prim2cons(torch::Tensor prim, torch::Tensor& cons) {
   apply_primitive_limiter_(prim);
 
   // den -> den
@@ -67,11 +93,14 @@ void IdealGasImpl::_prim2cons(torch::Tensor prim, torch::Tensor &cons) {
   cons[IPR] = _prim2intEng(prim);
   cons[IPR] += ke;
 
-  apply_conserved_limiter_(cons);
+  // `cons` holds totals (no change without a hydro reference)
+  apply_conserved_limiter_(cons, /*whole_column=*/false, /*totals=*/true);
 }
 
-void IdealGasImpl::_cons2prim(torch::Tensor cons, torch::Tensor &prim) {
-  apply_conserved_limiter_(cons);
+void IdealGasImpl::_cons2prim(torch::Tensor cons, torch::Tensor& prim,
+                              bool limit) {
+  if (limit)
+    apply_conserved_limiter_(cons, /*whole_column=*/false, /*totals=*/true);
   auto pcoord = phydro->pmb->pcoord;
 
   auto gammad = options->gammad();
@@ -95,6 +124,28 @@ void IdealGasImpl::_cons2prim(torch::Tensor cons, torch::Tensor &prim) {
   at::native::ideal_gas_cons2prim(cons.device().type(), iter, gammad);
 
   apply_primitive_limiter_(prim);
+}
+
+IdealMoistPerturbations IdealGasImpl::perturbations(
+    torch::Tensor const& stored) const {
+  TORCH_CHECK(phydro->has_reference(),
+              "ideal-gas perturbations require an anomaly background");
+  auto u = stored.to(torch::kFloat64);
+  auto ref = phydro->u_ref_like(u);
+  auto density0 = ref[0];
+  auto density_delta = u[IDN];
+  auto density = density0 + density_delta;
+  auto momentum = u.narrow(0, IVX, 3);
+  auto raised = momentum.clone();
+  coord_vec_raise_(raised, phydro->pmb->pcoord->cosine_cell_kj);
+  auto ke = 0.5 * (momentum * raised).sum(0) / density;
+  // p = (gamma - 1) (E - KE) is linear in the energy and the reference is at
+  // rest: its pressure and the increment follow without a cancellation
+  double gm1 = options->gammad() - 1.;
+  auto pressure0 = gm1 * ref[1];
+  auto pressure_delta = gm1 * (u[IPR] - ke);
+  return {density0, pressure0, density_delta.to(stored.scalar_type()),
+          pressure_delta.to(stored.scalar_type())};
 }
 
 torch::Tensor IdealGasImpl::_prim2intEng(torch::Tensor prim) {

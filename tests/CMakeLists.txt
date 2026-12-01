@@ -584,6 +584,11 @@ set_tests_properties(
   PROPERTIES SKIP_RETURN_CODE 125)
 snapy_add_python_test(test_fp32_restart TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-restart")
 snapy_add_python_test(test_fp32_policy TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-compute")
+# float32, anomaly storage and perturbation fluxes with ideal-gas and lmars
+snapy_add_python_test(test_fp32_ideal_gas TIMEOUT 600 LABELS "python;hydro;fp32-foundations;fp32-compute")
+snapy_add_python_test(test_fp32_ideal_gas_cuda SCRIPT test_fp32_ideal_gas.py
+  ARGS --device cuda TIMEOUT 600 LABELS "python;hydro;fp32-foundations;fp32-compute;cuda")
+set_tests_properties(test_fp32_ideal_gas_cuda_python PROPERTIES SKIP_RETURN_CODE 125)
 snapy_add_python_test(test_fp32_implicit TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-compute")
 snapy_add_python_test(test_fp32_vic_pivot TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-compute")
 snapy_add_python_test(test_fp32_compute_1000 SCRIPT test_fp32_compute.py

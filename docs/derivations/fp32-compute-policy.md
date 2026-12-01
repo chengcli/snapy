@@ -16,6 +16,13 @@ integration:
   implicit-fallback-fp64: true
 ```
 
+The `ideal-gas` equation of state and the `lmars` Riemann solver take the
+same policy: `precision: float32` with either equation of state and either
+solver, with or without `anomaly` and `perturbation-flux` (`ideal-gas` on a
+Cartesian grid). `lmars` reads the shared face background as `hllc` does: its
+face pressure and the pressure in its normal momentum flux are increments on
+it, and its sound speed and enthalpy use the total.
+
 The default dynamics policy remains `float64`. `implicit-precision: auto`
 follows the dynamics policy; `float32` and `float64` explicitly select the
 vertical solve precision. Vertical implicit correction still requires one
