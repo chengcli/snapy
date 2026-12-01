@@ -36,6 +36,12 @@ rank after NSTEPS steps with dt changing every step:
             after two steps: it recaptures while rank 1 replays
   mixed     co4, rank 1 runs execution: eager: rank 0 captures and replays
             against an eager rank
+  x1        co4 split along x1 as well (layout cubed, nb1 = 2, nb2 = 2, two
+            blocks per rank): an x1 split is not cut yet (P2, P3), its relays
+            talk to the other rank inside the stage, so every block refuses
+            capture with the x1-split reason under cuda-graph and auto, runs
+            eager (bitwise to eager), and strict raises. The pz > 1 refusal
+            is what keeps those relays out of a rehearsal
   cpu       the plume arm on CPU ranks (Gloo), execution: auto: eager
 
   python test_rank_capture.py
@@ -75,7 +81,7 @@ class _TopCooling(torch.nn.Module):
         return {"hydro_du": du}
 
 
-def cartesian_deck(case, execution, strict, nb2):
+def cartesian_deck(case, execution, strict, nb2, nb1=1):
     plume = case == "plume"
     walls = "periodic" if plume else "reflecting"
     d = {
@@ -85,7 +91,8 @@ def cartesian_deck(case, execution, strict, nb2):
                                 "x3max": 3200.0 if plume else 1.0},
                      "cells": {"nx1": 32, "nx2": 64, "nx3": 8 if plume else 1,
                                "nghost": 3}},
-        "distribute": {"layout": "slab", "nb2": nb2, "nb3": 1, "verbose": False},
+        "distribute": {"layout": "cubed" if nb1 > 1 else "slab", "nb1": nb1,
+                       "nb2": nb2, "nb3": 1, "verbose": False},
         "boundary-condition": {"external": {
             "x1-inner": "reflecting", "x1-outer": "reflecting",
             "x2-inner": walls, "x2-outer": walls,
@@ -165,7 +172,8 @@ def build(a, execution):
         if a.case == "sphere-diffusion":
             cfg["forcing"]["diffusion"] = {"nu_iso": 1.0e5, "kappa_iso": 2.0e5}
     else:
-        cfg = cartesian_deck(a.case, execution, a.strict, a.nranks * a.bpp)
+        cfg = cartesian_deck(a.case, execution, a.strict,
+                             a.nranks * a.bpp // a.nb1, a.nb1)
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(cfg, f)
     try:
@@ -255,8 +263,10 @@ def free_port():
 
 def launch(out, tag, case, execution, strict=False, bpp=1, device="cuda",
            eager_rank=-1, bump_rank=-1, bare=False, nranks=2, split=1,
-           timeout=TIMEOUT):
-    """Runs one arm on `nranks` ranks; returns each rank's saved result."""
+           nb1=1, timeout=TIMEOUT, refusal=None):
+    """Runs one arm on `nranks` ranks; returns each rank's saved result.
+    With `refusal`, the ranks must exit with an error that names it (a strict
+    refusal) and the torchrun output is returned instead."""
     env = os.environ.copy()
     env["DEVICE"] = device
     env["BACKEND"] = "ucx" if device == "cuda" else "gloo"
@@ -264,7 +274,7 @@ def launch(out, tag, case, execution, strict=False, bpp=1, device="cuda",
     args = [str(Path(__file__).resolve()),
             "--worker", "--out", out, "--tag", tag, "--case", case,
             "--execution", execution, "--bpp", str(bpp),
-            "--nranks", str(nranks), "--split", str(split),
+            "--nranks", str(nranks), "--split", str(split), "--nb1", str(nb1),
             "--eager-rank", str(eager_rank), "--bump-rank", str(bump_rank)]
     if strict:
         args.append("--strict")
@@ -287,6 +297,11 @@ def launch(out, tag, case, execution, strict=False, bpp=1, device="cuda",
                 "(their in-stage exchanges never met)") from None
         if proc.returncode == 0 or "EADDRINUSE" not in stdout:
             break
+    if refusal is not None:
+        assert proc.returncode != 0 and refusal in stdout, (
+            tag, "the ranks should have refused:", refusal, proc.returncode,
+            stdout[-2000:])
+        return stdout
     print("\n".join(line for line in stdout.splitlines()
                     if line.startswith(("rank ", "[W")) or proc.returncode),
           flush=True)
@@ -406,6 +421,25 @@ def check_cuda(out):
     assert graph[0]["reasons"] == [[]], graph[0]["reasons"]
     print("mixed: a capturing rank against an eager rank, bitwise", flush=True)
 
+    # x1: an x1 split is not cut yet; its relays (gather_x1, the anchors) talk
+    # to the other rank inside the stage with no rehearsal branch, so the
+    # pz > 1 refusal must hold on every block, under cuda-graph and auto
+    x1 = "an x1 split (pz > 1)"
+    eager = launch(out, "x1_eager", "co4", "eager", bpp=2, nb1=2)
+    for execution in ("cuda-graph", "auto"):
+        run = launch(out, f"x1_{execution}", "co4", execution, bpp=2, nb1=2)
+        assert_bitwise(run, eager, f"x1 {execution}")
+        for r in range(2):
+            rep, why = run[r]["report"], run[r]["reasons"]
+            assert len(why) == 2 and all(
+                len(w) == 1 and w[0].startswith(x1) for w in why), (r, why)
+            assert rep["captures"] == 0 and rep["replays"] == 0, (r, rep)
+            assert rep["eager"] == 2 * nstages, (r, rep)
+    launch(out, "x1_strict", "co4", "cuda-graph", strict=True, bpp=2, nb1=2,
+           timeout=300, refusal="integration/execution-strict")
+    print("x1: an x1 split refuses capture on every rank, eager bitwise, "
+          "strict raises", flush=True)
+
 
 def check_cpu(out):
     auto = launch(out, "cpu_auto", "plume", "auto", device="cpu")
@@ -428,6 +462,7 @@ def main():
     p.add_argument("--bpp", type=int, default=1)
     p.add_argument("--nranks", type=int, default=2)
     p.add_argument("--split", type=int, default=1)
+    p.add_argument("--nb1", type=int, default=1)
     p.add_argument("--eager-rank", type=int, default=-1)
     p.add_argument("--bump-rank", type=int, default=-1)
     p.add_argument("--arms", default="cpu,cuda")
