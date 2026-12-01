@@ -108,11 +108,11 @@ def main():
     parser.add_argument("--x1-mass-covariance", action="store_true")
     test_covariance = parser.parse_args().x1_mass_covariance
     torch.set_num_threads(1)
-    for invalid in ({"anomaly": False}, {"solver": "lmars"}):
+    for invalid in ({"anomaly": False}, {"solver": "roe"}):
         try:
             make(True, **invalid)
         except RuntimeError as error:
-            assert "requires anomaly storage and HLLC" in str(error)
+            assert "requires anomaly storage and the hllc or lmars" in str(error)
         else:
             raise AssertionError(f"unsupported configuration accepted: {invalid}")
     for order, scheme, nh, kind, gravity in [

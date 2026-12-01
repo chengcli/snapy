@@ -158,8 +158,13 @@ reads only conserved variables can call
 redo is disabled and the run has no configured outputs. In that case
 ``hydro_w`` contains the primitives at the start of the last RK stage.
 
-In mixed precision, ``dynamics.perturbation-flux: false`` makes HLLC carry
-the total pressure in its momentum flux. This skips the perturbation EOS,
+``dynamics.precision: float32`` takes the ``ideal-moist`` and ``ideal-gas``
+equations of state with the ``hllc`` and ``lmars`` Riemann solvers, and so do
+``dynamics.anomaly`` and ``dynamics.perturbation-flux`` (``ideal-gas`` on a
+Cartesian grid).
+
+In mixed precision, ``dynamics.perturbation-flux: false`` makes the solver
+carry the total pressure in its momentum flux. This skips the perturbation EOS,
 background pressure shifts at faces, and separate background gradient.
 The Cartesian shock sweeps share one FP32 copy of the primitive state.
 The Double Mach reflection example uses total pressure. In a stratified

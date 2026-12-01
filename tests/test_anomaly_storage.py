@@ -222,13 +222,13 @@ def arm_keys(device):
 def arm_switch(device):
     failures = []
     try:
-        make_block(device, anomaly=True, eos_type="ideal-gas")
-        failures.append("anomaly with an ideal-gas EOS was accepted")
+        make_block(device, anomaly=True, eos_type="moist-mixture")
+        failures.append("anomaly with a moist-mixture EOS was accepted")
     except Exception as exc:  # noqa: BLE001
         if "anomaly" not in str(exc):
-            failures.append("ideal-gas + anomaly raised without naming it: %s" % exc)
+            failures.append("moist-mixture + anomaly raised without naming it: %s" % exc)
         else:
-            print("switch     ideal-gas refuses anomaly")
+            print("switch     moist-mixture refuses anomaly")
     res = subprocess.run([sys.executable, __file__, "--child", "env", "--device", device],
                          env=dict(os.environ, SNAP_ANOMALY="1"), capture_output=True, text=True)
     print("switch     SNAP_ANOMALY=1 child: %s" % res.stdout.strip().splitlines()[-1:])

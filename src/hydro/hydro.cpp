@@ -35,9 +35,16 @@ void HydroImpl::reset() {
               "dynamics/precision must be float64 or float32");
   // conserve-axial-momentum: lane A's consumer makes the mode's refusals
   paam = std::make_shared<AxialMomentum>(this);
-  TORCH_CHECK(!fp32() || (options->eos()->type() == "ideal-moist" &&
-                          options->riemann()->type() == "hllc"),
-              "dynamics/precision float32 requires ideal-moist and HLLC");
+  {
+    auto const& eos = options->eos()->type();
+    auto const& riemann = options->riemann()->type();
+    TORCH_CHECK(!fp32() || ((eos == "ideal-moist" || eos == "ideal-gas") &&
+                            (riemann == "hllc" || riemann == "lmars")),
+                "dynamics/precision float32 requires an ideal-moist or "
+                "ideal-gas equation of state and the hllc or lmars Riemann "
+                "solver, got ",
+                eos, " and ", riemann);
+  }
 
   //// ---- (1) set up equation-of-state model ---- ////
   peos = EquationOfStateImpl::create(options->eos(), this);
@@ -119,20 +126,27 @@ void HydroImpl::reset() {
 
   //// ---- (5b) anomaly storage (fp32 roadmap, Step 1) ---- ////
   if (options->anomaly()) {
-    TORCH_CHECK(options->eos()->type() == "ideal-moist",
-                "dynamics: anomaly is implemented for the ideal-moist "
-                "equation of state only, got '",
-                options->eos()->type(), "'; unset it (or SNAP_ANOMALY)");
+    auto const& eos = options->eos()->type();
+    TORCH_CHECK(eos == "ideal-moist" || eos == "ideal-gas",
+                "dynamics: anomaly is implemented for the ideal-moist and "
+                "ideal-gas equations of state only, got '",
+                eos, "'; unset it (or SNAP_ANOMALY)");
     TORCH_CHECK(
         !pmb->pcoord || pmb->pcoord->options->type() == "cartesian" ||
             pmb->pcoord->options->type() == "gnomonic-equiangle",
         "anomaly storage requires Cartesian or gnomonic-equiangle geometry");
+    TORCH_CHECK(eos != "ideal-gas" || !pmb->pcoord ||
+                    pmb->pcoord->options->type() == "cartesian",
+                "anomaly storage with the ideal-gas equation of state "
+                "requires Cartesian geometry");
     pref = register_module("ref", Fp64Store());
   }
 
   if (options->perturbation_flux()) {
-    TORCH_CHECK(options->anomaly() && options->riemann()->type() == "hllc",
-                "dynamics/perturbation-flux requires anomaly storage and HLLC");
+    auto const& riemann = options->riemann()->type();
+    TORCH_CHECK(options->anomaly() && (riemann == "hllc" || riemann == "lmars"),
+                "dynamics/perturbation-flux requires anomaly storage and the "
+                "hllc or lmars Riemann solver");
   }
 
   //// ---- (6) set up implicit solver ---- ////
