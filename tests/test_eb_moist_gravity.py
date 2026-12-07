@@ -13,6 +13,9 @@ hydrostatic state. Vapor and condensates are departures from it.
 4. The terrain wall pressure is recovered from the vertical momentum budget
    when the composition varies along the wall.
 5. dynamics/eb-background-temperature falls back to reference-state Tref.
+6. Uniform vapor whose total density and pressure equal the dry reference is
+   a fixed point over a ridge: redistribution leaves the initial state alone
+   and the column stays at rest to round-off (#407).
 
 RED before the moist embedded-gravity change: the deck key is unknown and
 the guard admits only dry ideal-gas dynamics.
@@ -262,6 +265,51 @@ def check_rest_implicit(directory, eos, scheme):
     assert rms < 5.0e-3 and vmax < 2.0e-2, (rms, vmax)
 
 
+def check_moist_column_at_reference_rest(directory, eos, scheme, q, flat):
+    """#407: uniform vapor whose total density and pressure are the dry
+    reference's at the centroids, over an Agnesi ridge (or a flat floor).
+
+    Redistribution must leave the initial state unchanged, and the column
+    must stay at rest to round-off on cut and regular cells.
+    """
+    half_width = 24000.0 if scheme else 12000.0
+    block = deck(directory, eos, nx1=24, nx2=48, scheme=scheme, half_width=half_width,
+                 height=6000.0, temp=300.0)
+    z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
+    _, xx = torch.meshgrid(y, x, indexing="ij")
+    surface = torch.zeros_like(xx) if flat else 600.0 / (1.0 + (xx / 2000.0) ** 2)
+    eb = snapy.EmbeddedBoundaryGeometry.from_height_field(surface, z, x, y)
+    block.set_embedded_boundary(eb)
+    interior = block.part((0, 0, 0), False)[1:]
+    alpha = eb.volume_fraction[interior]
+    fluid = alpha > 0
+    if flat:
+        assert torch.equal(alpha, torch.ones_like(alpha))
+    else:
+        assert ((alpha > 0) & (alpha < 0.01)).any()
+    rd = RGAS * block.module("hydro.eos.thermo").buffer("inv_mu")[0].item()
+    zc = eb.cell_centroid[0]
+    w = torch.zeros_like(block.buffer("hydro.D"))
+    w[snapy.kIPR] = P0 * torch.exp(-G * zc / (rd * 300.0))
+    w[snapy.kIDN] = w[snapy.kIPR] / (rd * 300.0)
+    w[snapy.kICY] = q
+    w0 = w[(slice(None), *interior)].clone()
+    fields, _ = block.initialize({"hydro_w": w})
+    wi = fields["hydro_w"][(slice(None), *interior)]
+    dp = ((wi[snapy.kIPR] / w0[snapy.kIPR] - 1).abs())[fluid].max().item()
+    dq = (wi[snapy.kICY] - q).abs()[fluid].max().item()
+    step(block, fields, 5 if scheme else 40, 1.5 if scheme else None)
+    u = fields["hydro_u"][(slice(None), *interior)]
+    rho = u[snapy.kIDN] + u[snapy.kICY:].sum(0)
+    speed = (u[snapy.kIV1:snapy.kIV1 + 3].square().sum(0).sqrt()
+             / torch.where(fluid, rho, 1.0))[fluid].max().item()
+    print(f"moist column at the dry reference {eos} scheme={scheme} q={q} "
+          f"{'flat' if flat else 'ridge'}: initial |dp|/p {dp:.3e}, |dq| {dq:.3e}; "
+          f"max speed {speed:.3e}")
+    assert dp < 1.0e-13 and dq < 1.0e-13 and speed < 1.0e-10, (dp, dq, speed)
+    return speed
+
+
 def check_wall_pressure_moist(directory, eos, curvature):
     """Recover the wall pressure with composition varying along the wall."""
     block = deck(directory, eos)
@@ -371,6 +419,14 @@ class MoistEmbeddedGravityTest(unittest.TestCase):
         for scheme in (1, 9):
             with self.subTest(scheme=scheme):
                 check_rest_implicit(self.dir, "ideal-moist", scheme)
+
+    def test_moist_column_at_reference_stays_at_rest(self):
+        cases = [("ideal-moist", 0, 0.01, False), ("moist-mixture", 0, 0.01, False),
+                 ("ideal-moist", 1, 0.01, False), ("ideal-moist", 9, 0.01, False),
+                 ("ideal-moist", 0, 0.0, False), ("ideal-moist", 0, 0.01, True)]
+        for eos, scheme, q, flat in cases:
+            with self.subTest(eos=eos, scheme=scheme, q=q, flat=flat):
+                check_moist_column_at_reference_rest(self.dir, eos, scheme, q, flat)
 
     def test_wall_pressure_composition_varies_along_wall(self):
         for eos in EOS:
