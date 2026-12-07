@@ -416,6 +416,9 @@ snapy_add_python_test(test_eb_gravity TIMEOUT 120 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_moist_gravity TIMEOUT 300 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_sedimentation TIMEOUT 300 LABELS "python;weighted-srd")
 snapy_add_python_test(test_eb_distributed TIMEOUT 120 LABELS "python;weighted-srd")
+# #405: flux-covariance with embedded gravity, paired with the corrected-PE
+# gravity work (mask, raised floor, onset over a ridge, seams, conservation)
+snapy_add_python_test(test_eb_flux_covariance TIMEOUT 900 LABELS "python;weighted-srd")
 snapy_add_python_test(test_mesh_exchange LABELS "python;exchange")
 snapy_add_python_test(test_cubed_sphere_vertical_velocity_exchange
                       LABELS "python;exchange;cubed-sphere;diagnostic")
@@ -654,6 +657,11 @@ snapy_add_python_test(test_density_ref_width_jump TIMEOUT 300 LABELS "python;hyd
 
 # CUDA variants reuse the same scripts and assertions.
 if(CUDA)
+  snapy_add_python_test(test_eb_flux_covariance_cuda
+    SCRIPT test_eb_flux_covariance.py ARGS --device cuda
+    TIMEOUT 900 LABELS "python;weighted-srd;cuda")
+  set_tests_properties(test_eb_flux_covariance_cuda_python
+    PROPERTIES SKIP_RETURN_CODE 125)
   snapy_add_python_test(test_fp32_horizontal_sweep_cuda
     SCRIPT test_fp32_horizontal_sweep.py ARGS --device cuda
     TIMEOUT 120 LABELS "python;hydro;cuda;fp32-foundations;fp32-compute")
