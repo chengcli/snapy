@@ -65,7 +65,8 @@ static torch::Tensor centroid_shift_x1(CoordinateImpl const& coord,
 
 torch::Tensor HydroImpl::_flux_covariance(
     torch::Tensor const& wl, torch::Tensor const& wr, int dim,
-    torch::Tensor const& mean_pressure) const {
+    torch::Tensor const& mean_pressure,
+    torch::Tensor const& density_scale) const {
   // #289: the finite-volume flux through an x2/x3 face is the FACE AVERAGE of
   // the point flux, but the solver evaluates the flux FROM the cell values.
   // Expanding about the face's AREA centroid, with r_v the centroid of the
@@ -173,6 +174,8 @@ torch::Tensor HydroImpl::_flux_covariance(
   }
   auto ds = centroid_shift_x1(*pcoord, p);
   bool centroid = ds.defined();
+  TORCH_CHECK(!density_scale.defined() || !centroid,
+              "the normalized face-flux covariance is Cartesian only");
   auto rho = wbar[IDN];
   auto dx1 =
       (x1v.narrow(0, 2, n1 - 2) - x1v.narrow(0, 0, n1 - 2)).to(p.options());
@@ -200,7 +203,15 @@ torch::Tensor HydroImpl::_flux_covariance(
   };
   // sigma1^2 rho a_1 b_1 : the covariance of a density-weighted product;
   // sigma1^2 rho and D1[u_n] are shared by every row, so formed once
-  auto s2rho = cell(s2) * cell(rho);
+  // #405, embedded gravity: wl/wr are normalized by the isothermal
+  // reference, the state the embedded reconstruction works on. h, u_n and the
+  // mass fractions are ratios, unchanged by the normalization, so they are
+  // differenced as normalized; only the density weight takes the face's
+  // restoring factor. An isothermal state then keeps D1[h] = 0 as it does
+  // without gravity, and rest keeps D1[u_n] = 0.
+  auto s2rho = cell(s2) * cell(density_scale.defined()
+                                   ? rho * density_scale.to(rho.options())
+                                   : rho);
   auto dun = d1(un);
   // -delta d_1(F) : the centroid part, the same rule for every row
   auto ctr = [&](torch::Tensor const& f) { return -cell(ds) * d1(f); };
@@ -889,11 +900,16 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     }
     torch::Tensor dcov;
     FaceHook covariance;
+    // #405, embedded gravity: the face states as the embedded reconstruction
+    // made them, normalized by the isothermal reference, before restore()
+    torch::Tensor normalized;
     if (flux_covariance()) {
       covariance = [&](torch::Tensor const& wlr, int dim) {
-        auto [cwl, cwr] = x1_seam_rows(wlr[ILT], wlr[IRT], dir.seam_tag);
+        auto const& src = normalized.defined() ? normalized : wlr;
+        auto [cwl, cwr] = x1_seam_rows(src[ILT], src[IRT], dir.seam_tag);
         dcov = _flux_covariance(
-            cwl, cwr, dim, pressure.defined() ? background : torch::Tensor());
+            cwl, cwr, dim, pressure.defined() ? background : torch::Tensor(),
+            normalized.defined() ? eg->face_sigma[3 - dim] : torch::Tensor());
         if (cut && dcov.defined()) {
           auto near =
               cut->irregular_faces(dim, precon23->pinterp1->stencils() / 2 + 1);
@@ -916,6 +932,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
             ? cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1)
             : faces;
     if (terrain && dir.dim == DIM2) terrain->side_faces(lr, terrain_coeff);
+    if (eg && covariance && !dir.disabled) normalized = lr.clone();
     if (eg) eg->restore(lr, 3 - dir.dim);
     solve_faces(*this, dir, lr, split, background, c2, covariance);
     if (dir.disabled) return false;

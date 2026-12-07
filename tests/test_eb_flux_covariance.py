@@ -568,7 +568,9 @@ def check_pair():
               f"embedded term on {embedded:+.5f}, embedded term off {off:+.5f}")
         assert regular < -0.2, regular
         assert abs(embedded - regular) < PAIR, (embedded, regular)
-        assert abs(off) < 1e-6, off
+        # off: no corrected-PE work; the remainder is the face-centroid work
+        # less the uniform-grid face form used here (about 2e-5)
+        assert abs(off) < 1e-4, off
 
 
 # ---------------------------------------------------------- 6. multiblock
