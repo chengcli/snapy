@@ -32,6 +32,11 @@ one-cell margin, is regular fluid. Checked:
   6. multiblock: two blocks along x2 in one process (slab layouts keep x1
      whole): the shared x2 face carries one flux, and the run equals the
      single block to round-off.
+  8. seam_edge: a terrain step whose booking-mask edge falls exactly on an
+     x2 block seam. The edge work of docs/derivations/405-embedded-corrected-
+     pe-edge-work.md is booked once, from the halo mask and the shared face
+     flux: two blocks equal one block to round-off, both close E + PE + P to
+     round-off, and the rest state stays at rest.
   7. pair: one stage of the onset box (eps = 0), seeded minus unseeded, on a
      geometry with no cut cell: the corrected-PE part of the energy source
      (the source less the face-form work) matches the regular path's in
@@ -523,6 +528,89 @@ def check_onset(h0=0.05):
     assert not failures, "; ".join(failures)
 
 
+# ----------------------------------------------------------- 8. seam_edge
+def step_height(xx):
+    """terrain 300 m high left of x = -300 m, below the grid from x = -150 m:
+    the steep cut column is global column 14 of 32, so the booking mask is
+    off in column 15 (one-cell margin) and on in column 16, the first column
+    of the second block when the mesh splits x2 in two"""
+    return torch.where(xx <= -299.0, torch.full_like(xx, 300.0), torch.full_like(xx, -1000.0))
+
+
+def seam_run(layout, moving, steps=5, dt=0.1):
+    mesh = make_mesh(deck(layout=layout, nx1=24, nx2=32))
+    blocks = list(mesh.blocks)
+    init, geos = [], []
+    rd = None
+    for b in blocks:
+        eb = height_geometry(b, step_height)
+        b.set_embedded_boundary(eb)
+        geos.append(eb)
+        rd = gas_constant(b)
+        if moving:
+            w = lapse_state(b, eb.cell_centroid[0], eb.cell_centroid[1])
+        else:
+            w = blank(b)
+            w[snapy.kIPR] = PREF * torch.exp(GRAV * eb.cell_centroid[0] / (rd * TREF))
+            w[snapy.kIDN] = w[snapy.kIPR] / (rd * TREF)
+        w[:, eb.volume_fraction == 0] = 0.0
+        init.append({"hydro_w": w.to(DEVICE)})
+    mv, _ = mesh.initialize(init)
+
+    def totals():
+        out = torch.zeros(2, dtype=torch.float64)
+        for b, v, eb in zip(blocks, mv, geos):
+            sl = interior(b)[1:]
+            alpha = eb.volume_fraction[sl]
+            zc = eb.cell_centroid[0][sl]
+            u = v["hydro_u"].cpu()
+            mass = u[snapy.kIDN][sl] * alpha
+            pe = (mass * torch.where(alpha > 0, -GRAV * zc, 0.0)).sum()
+            z1 = b.module("coord").buffer("x1v").cpu()
+            dz = float(z1[NG + 1] - z1[NG])
+            slope = torch.gradient(u[snapy.kIDN][sl], spacing=dz, dim=-1, edge_order=2)[0]
+            p_corr = torch.where(cpe_cells(eb)[sl], -GRAV * dz * dz / 12.0 * slope, 0.0).sum()
+            out += torch.stack([mass.sum(), (u[snapy.kIPR][sl] * alpha).sum() + pe + p_corr])
+        return out
+
+    initial = totals()
+    for step in range(steps):
+        mesh.set_cycle(step + 1)
+        for stage in range(stages(blocks[0])):
+            mesh.forward(mv, dt, stage)
+        assert mesh.check_redo(mv) == 0
+    err = ((totals() - initial) / initial).abs()
+    states = []
+    speed = 0.0
+    for b, v, eb in zip(blocks, mv, geos):
+        x1v = b.buffer("coord.x1v").cpu()[NG:-NG]
+        x2v = b.buffer("coord.x2v").cpu()[NG:-NG]
+        u = v["hydro_u"].cpu()
+        states.append((x1v, x2v, u[:, :, NG:-NG, NG:-NG].clone()))
+        sl = interior(b)[1:]
+        fluid = eb.volume_fraction[sl] > 0
+        speed = max(speed, float((u[1:4][(slice(None), *sl)] / u[snapy.kIDN][sl])[:, fluid].abs().max()))
+    return states, err, speed, geos
+
+
+def check_seam_edge():
+    # the mask edge sits on the seam: off in global column 15, on in column 16
+    _, _, _, geos = seam_run((1, 1), False, steps=0)
+    m = cpe_cells(geos[0])[0, NG:-NG, NG:-NG]
+    assert bool((~m[15] & m[16]).any()), "no mask switch on the seam face"
+    single, err1, _, _ = seam_run((1, 1), True)
+    split, err2, _, _ = seam_run((1, 2), True)
+    d = rel(assemble(split), assemble(single))
+    _, _, speed, _ = seam_run((1, 2), False)
+    print(f"seam_edge: mask switches on the seam in {int((~m[15] & m[16]).sum())} rows; "
+          f"two blocks vs one {d:.3e}; mass/E+PE+P drift one block "
+          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}; "
+          f"rest max speed {speed:.3e}")
+    assert d < ROUND, d
+    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
+    assert speed < REST_SPEED, speed
+
+
 # ---------------------------------------------------------------- 7. pair
 def cpe_part(nz, cov, geometry):
     """eps_eff nz^2 of the source less the face-form work g (F_lo + F_hi)/2,
@@ -651,6 +739,7 @@ CHECKS = {
     "onset": check_onset,
     "multiblock": check_multiblock,
     "pair": check_pair,
+    "seam_edge": check_seam_edge,
 }
 
 
