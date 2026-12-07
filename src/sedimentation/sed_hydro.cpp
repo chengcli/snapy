@@ -100,10 +100,8 @@ SedKernelArgs& SedHydroImpl::kernel_args(torch::Tensor const& like) {
   if (eb) {
     // face i of the kernel is the lower x1 face of cell i: the first nc1 of
     // the nc1 + 1 faces along x1
-    a.open1 = eb->face_fraction[0]
-                  .narrow(-1, 0, like.size(3))
-                  .to(o)
-                  .contiguous();
+    a.open1 =
+        eb->face_fraction[0].narrow(-1, 0, like.size(3)).to(o).contiguous();
     a.flags = eb->flags.to(like.device(), torch::kUInt8).contiguous();
   } else {
     a.open1 = torch::Tensor();

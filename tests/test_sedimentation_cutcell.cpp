@@ -96,8 +96,8 @@ TEST(sedimentation_cutcell, closed_faces_seal_and_covered_cells_do_not_donate) {
     plain.run();
     auto open1 = torch::ones({1, 1, geom.nc1}, torch::kFloat64);
     auto flags = torch::zeros({1, 1, geom.nc1}, torch::kUInt8);
-    open1[0][0][1] = 0.;  // between the two covered cells
-    open1[0][0][2] = 0.;  // the terrain surface under cell 2
+    open1[0][0][1] = 0.;   // between the two covered cells
+    open1[0][0][2] = 0.;   // the terrain surface under cell 2
     open1[0][0][3] = 0.4;  // a partly open face stays a donor face
     flags[0][0][0] = 2;
     flags[0][0][1] = 2;
@@ -114,7 +114,8 @@ TEST(sedimentation_cutcell, closed_faces_seal_and_covered_cells_do_not_donate) {
       EXPECT_EQ(geom.at(geom.vsed[0], i), 0.) << "face " << i;
     }
     for (int i = 3; i < geom.nc1; ++i) {
-      EXPECT_EQ(geom.at(geom.flux[ICY + 1], i), plain.at(plain.flux[ICY + 1], i))
+      EXPECT_EQ(geom.at(geom.flux[ICY + 1], i),
+                plain.at(plain.flux[ICY + 1], i))
           << "face " << i;
       EXPECT_EQ(geom.at(geom.flux[IPR], i), plain.at(plain.flux[IPR], i))
           << "face " << i;

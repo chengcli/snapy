@@ -35,6 +35,5 @@ void sedimentation_flux_cuda(torch::Tensor w, torch::Tensor temp,
 }  // namespace snap
 
 namespace at::native {
-REGISTER_CUDA_DISPATCH(call_sedimentation_flux,
-                       &snap::sedimentation_flux_cuda);
+REGISTER_CUDA_DISPATCH(call_sedimentation_flux, &snap::sedimentation_flux_cuda);
 }  // namespace at::native
