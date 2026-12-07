@@ -6,10 +6,6 @@
 // base
 #include <configure.h>
 
-#ifdef USE_UCX
-#include <commux/process_group_ucx.hpp>
-#endif
-
 // torch
 #include <c10/util/intrusive_ptr.h>
 
@@ -60,24 +56,6 @@ std::string external_process_group_key(
   return os.str();
 }
 
-#ifdef USE_UCX
-void configure_ucx_progress(c10d::Backend& backend, LayoutOptions const& opts,
-                            bool shared) {
-  bool active = opts->device() == "cuda" && opts->blocks_per_process() == 1;
-  // A cached worker can serve several meshes. Keep its default timed once a
-  // multi-block or CPU layout shares it, regardless of mesh creation order.
-  if (shared && active) return;
-  auto& group = static_cast<commux::ProcessGroupUCX&>(backend);
-  bool previous = group.active_progress();
-  group.set_active_progress_default(active);
-  if (opts->verbose() && (!shared || previous != group.active_progress())) {
-    std::cout << "[Process " << opts->process_rank() << "] UCX progress mode: "
-              << (group.active_progress() ? "busy polling" : "timed wait")
-              << "\n";
-  }
-}
-#endif
-
 void check_ucx_tensor_support(std::vector<torch::Tensor> const& tensors) {
 #ifndef COMMUX_WITH_CUDA_RUNTIME
   for (auto const& tensor : tensors) {
@@ -103,10 +81,8 @@ std::shared_ptr<ProcessGroupContext> ProcessGroupContext::create(
   auto it = cache.find(key);
   if (it != cache.end()) {
     if (auto existing = it->second.lock()) {
-#ifdef USE_UCX
       if (existing->ucx_)
-        configure_ucx_progress(*existing->ucx_, opts, /*shared=*/true);
-#endif
+        existing->_configure_ucx_progress(opts, /*shared=*/true);
       return existing;
     }
   }
@@ -150,9 +126,6 @@ void ProcessGroupContext::_init() {
 
   if (backend == "ucx") {
     _init_ucx();
-#ifdef USE_UCX
-    configure_ucx_progress(*ucx_, options_, /*shared=*/false);
-#endif
   } else if (backend == "gloo") {
     _init_gloo();
   } else {
@@ -315,12 +288,5 @@ CommWorkPtr ProcessGroupContext::end_coalescing() const {
   if (!supports_coalescing()) return nullptr;
   return std::make_shared<C10dWork>(ucx_->endCoalescing());
 }
-
-#ifndef USE_UCX
-void ProcessGroupContext::_init_ucx() {
-  throw std::runtime_error(
-      "backend=ucx requested, but snapy was built without UCX support");
-}
-#endif
 
 }  // namespace snap
