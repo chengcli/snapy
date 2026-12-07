@@ -1199,7 +1199,41 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
                                         X1Measure::plain, below >= 0,
                                         above >= 0, &_pe_work);
         }
-        auto keep = eg->cpe_cells.slice(-1, is, ie).to(work.device());
+        auto mask = eg->cpe_cells.to(work.device());
+        auto keep = mask.slice(-1, is, ie);
+        // the edge work (docs/derivations/405-embedded-corrected-pe-edge-
+        // work.md): on x2/x3 faces where the mask switches, the corrected-PE
+        // change of the face's mass flux does not cancel between neighbours.
+        // corrected_pe_work of q = dt A G / V through such a face books it
+        // in the booked cell on its side; the mask is read one column into
+        // the halo, so a seam books it once with the shared face flux.
+        auto volume = pmb->pcoord->cell_volume().reshape_as(mask).to(
+            work.options());
+        std::array<torch::Tensor, 2> lateral{_flux2, _flux3};
+        std::array<torch::Tensor, 2> areas{pmb->pcoord->face_area2(),
+                                           pmb->pcoord->face_area3()};
+        for (int k = 0; k < 2; ++k) {
+          int ax = 1 - k;  // x2: axis 1, x3: axis 0 of (nc3, nc2, nc1)
+          int n = mask.size(ax);
+          if (n == 1 || !lateral[k].defined() ||
+              (k == 0 ? options->disable_flux_x2()
+                      : options->disable_flux_x3()))
+            continue;
+          auto g_lo = eg->total_mass(lateral[k]).to(work.options());
+          auto g_hi = g_lo.roll(-1, ax);
+          auto a = areas[k].to(work.options());
+          auto q_lo = dt.value() * a.narrow(ax, 0, n) * g_lo / volume;
+          auto q_hi = dt.value() * a.narrow(ax, 1, n) * g_hi / volume;
+          auto cpe = [&](torch::Tensor const& q) {
+            return corrected_pe_work(q.slice(-1, is, ie), pmb->pcoord->x1f,
+                                     pmb->pcoord->x1v, is, ie, eg->g,
+                                     X1Measure::plain, &_pe_work);
+          };
+          auto off_lo = mask.roll(1, ax).logical_not().slice(-1, is, ie);
+          auto off_hi = mask.roll(-1, ax).logical_not().slice(-1, is, ie);
+          work = work - torch::where(off_hi, cpe(q_hi), 0.) +
+                 torch::where(off_lo, cpe(q_lo), 0.);
+        }
         balanced[IPR].slice(-1, is, ie) +=
             torch::where(keep, work.to(balanced.dtype()), 0.);
       }
