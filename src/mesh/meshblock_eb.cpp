@@ -535,15 +535,27 @@ void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
         !sphere && gravity->grav2() == 0. && gravity->grav3() == 0. &&
             gravity->non_hydrostatic() == 1. && !pscalar->nvar() &&
             !phydro->fp32() && phydro->options->conversion_order() == 2 &&
-            !phydro->flux_covariance() && !phydro->x1_mass_covariance() &&
             options->coord()->nx1() > 1 && !disabled[0] &&
             (!disabled[1] || options->coord()->global_nx2() == 1) &&
             (!disabled[2] || options->coord()->global_nx3() == 1) &&
             !options->layout()->periodic_z() &&
             Exchange(this).kind(0) != FaceKind::periodic,
         "experimental embedded gravity requires Cartesian FP64 dynamics, "
-        "vertical gravity, nonperiodic x1, second-order conversion and no flux "
-        "covariance or passive scalars");
+        "vertical gravity, nonperiodic x1, second-order conversion and no "
+        "passive scalars");
+    // #405: flux-covariance is paired with the corrected-PE gravity work.
+    // x1-mass-covariance corrects the well-balanced x1 reconstruction, which
+    // the embedded path replaces with the normalized one.
+    TORCH_CHECK(!phydro->x1_mass_covariance(),
+                "experimental embedded gravity does not support "
+                "x1-mass-covariance: true (its x1 reconstruction is the "
+                "normalized one, which the correction does not reach); "
+                "flux-covariance is supported with explicit x1 dynamics");
+    TORCH_CHECK(!phydro->flux_covariance() || !phydro->options->icorr(),
+                "experimental embedded gravity with flux-covariance: true "
+                "requires explicit x1 dynamics (implicit-scheme 0): the "
+                "vertical implicit solve books no corrected-PE gravity work "
+                "to pair with the covariance");
     TORCH_CHECK(
         e->thermo() && eb_background_temperature(*this) > 0. &&
             e->thermo()->Pref() > 0.,

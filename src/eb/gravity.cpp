@@ -67,6 +67,18 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
     work_high[d] = inv * hi * (phi - pf.narrow(ax, 1, n));
   }
   force0.mul_(inv);
+  // #405: the corrected-PE work's x1 slope reads cells i - 1 .. i + 1; one
+  // more cell in every direction keeps redistribution next to a cut cell out
+  // of the cells it reads
+  auto bad = eb.flags.ne(0);
+  auto near = bad.clone();
+  for (int axis = 0; axis < 3; ++axis) {
+    if (bad.size(axis) == 1) continue;
+    int reach = axis == bad.dim() - 1 ? 2 : 1;
+    for (int k = -reach; k <= reach; ++k)
+      if (k) near.logical_or_(bad.roll(k, axis));
+  }
+  cpe_cells = near.logical_not();
 }
 
 Tensor EBGravity::normalized(Tensor const& w, MeshBlockImpl const& b) const {

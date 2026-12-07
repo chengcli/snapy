@@ -1167,6 +1167,42 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     if (eg) {
       auto balanced = torch::zeros_like(du);
       eg->add(balanced, w[IDN], {_flux1, _flux2, _flux3}, dt.value());
+      // #405: the corrected-PE gravity work, the O(dx1^2) partner of the
+      // x2/x3 covariance (the regular path books it below as part of its
+      // face gravity work). Booked with flux-covariance only, so without it
+      // embedded gravity books neither term, and only on cpe_cells, where
+      // the x1 slope reads regular fluid. P = sum V (-grav1 dx1^2/12
+      // drho/dx1) over those cells is then the corrected PE of E + PE + P.
+      if (flux_covariance() && _flux1.defined() &&
+          !options->disable_flux_x1()) {
+        int is = pmb->pcoord->il();
+        int ie = pmb->pcoord->iu() + 1;
+        auto area1 = pmb->pcoord->face_area1();
+        auto volume1 = pmb->pcoord->cell_volume();
+        auto drho = -dt.value() *
+                    pmb->pcoord->x1_face_difference(eg->total_mass(_flux1),
+                                                    area1) /
+                    volume1.slice(-1, is, ie);
+        auto [below, above] = x1_neighbors();
+        torch::Tensor work;
+        if (below < 0 && above < 0) {
+          work = corrected_pe_work(drho, pmb->pcoord->x1f, pmb->pcoord->x1v,
+                                   is, ie, eg->g, X1Measure::plain, &_pe_work);
+        } else {
+          auto shape = drho.sizes().vec();
+          shape.back() = pmb->pcoord->x1v.size(0);
+          auto full = torch::zeros(shape, drho.options());
+          full.slice(-1, is, ie).copy_(drho);
+          Exchange(pmb).x1_rows({full}, 1, false, kTagGravityWork);
+          work = corrected_pe_work_seam(full, pmb->pcoord->x1f,
+                                        pmb->pcoord->x1v, is, ie, eg->g,
+                                        X1Measure::plain, below >= 0,
+                                        above >= 0, &_pe_work);
+        }
+        auto keep = eg->cpe_cells.slice(-1, is, ie).to(work.device());
+        balanced[IPR].slice(-1, is, ie) +=
+            torch::where(keep, work.to(balanced.dtype()), 0.);
+      }
       du.index(interior).add_(balanced.index(interior));
     }
     _eb_transport = du.clone();
