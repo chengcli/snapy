@@ -1,15 +1,11 @@
 #include <gtest/gtest.h>
 
-#include <commux/process_group_ucx.hpp>
 #include <cstdlib>
 #include <snap/layout/layout.hpp>
 #include <snap/layout/process_group.hpp>
 #include <string>
 
 TEST(UCX, shared_worker_progress_default) {
-#ifndef COMMUX_HAS_ACTIVE_PROGRESS_DEFAULT
-  GTEST_SKIP() << "commux predates per-worker wait policies";
-#else
   // Only group setup and a host barrier are needed to test the layout hint.
   auto opts = snap::LayoutOptionsImpl::create();
   ASSERT_EQ(opts->process_world_size(), 2);
@@ -38,5 +34,4 @@ TEST(UCX, shared_worker_progress_default) {
   log = testing::internal::GetCapturedStdout();
   EXPECT_EQ(reused, multi);
   EXPECT_EQ(log.find("UCX progress mode:"), std::string::npos);
-#endif
 }

@@ -341,7 +341,6 @@ endif()
 
 if(UCX_FOUND)
   setup_parallel_test(test_ucx_progress_default 2)
-  target_link_libraries(test_ucx_progress_default.${buildl} PRIVATE commux::commux)
   add_test(
     NAME test_exchange_ucx
     COMMAND torchrun

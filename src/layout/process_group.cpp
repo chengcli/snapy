@@ -60,7 +60,7 @@ std::string external_process_group_key(
   return os.str();
 }
 
-#ifdef COMMUX_HAS_ACTIVE_PROGRESS_DEFAULT
+#ifdef USE_UCX
 void configure_ucx_progress(c10d::Backend& backend, LayoutOptions const& opts,
                             bool shared) {
   bool active = opts->device() == "cuda" && opts->blocks_per_process() == 1;
@@ -103,7 +103,7 @@ std::shared_ptr<ProcessGroupContext> ProcessGroupContext::create(
   auto it = cache.find(key);
   if (it != cache.end()) {
     if (auto existing = it->second.lock()) {
-#ifdef COMMUX_HAS_ACTIVE_PROGRESS_DEFAULT
+#ifdef USE_UCX
       if (existing->ucx_)
         configure_ucx_progress(*existing->ucx_, opts, /*shared=*/true);
 #endif
@@ -150,7 +150,7 @@ void ProcessGroupContext::_init() {
 
   if (backend == "ucx") {
     _init_ucx();
-#ifdef COMMUX_HAS_ACTIVE_PROGRESS_DEFAULT
+#ifdef USE_UCX
     configure_ucx_progress(*ucx_, options_, /*shared=*/false);
 #endif
   } else if (backend == "gloo") {
