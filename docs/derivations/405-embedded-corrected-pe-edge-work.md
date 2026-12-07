@@ -1,0 +1,53 @@
+# Corrected-PE work at the lateral edges of the embedded mask (#405)
+
+With `flux-covariance: true`, embedded gravity books the x2/x3 covariance (#289) together with its O(dx1²) partner, the corrected-PE gravity work. That work is booked only on cells whose 3-point x1 slope reads regular fluid: the per-cell mask m (`EBGravity::cpe_cells`). This note shows which work makes E + PE + P telescope exactly when m varies from column to column, and that the term vanishes where m is uniform.
+
+## Setting
+Cartesian grid, uniform cell volume V in the region considered, regular cells (flags 0, so every face is fully open). For one column, S is the 3-point x1 slope of `centroid_slope_stencil`: centred in the interior, one-sided through the first and last three cells of the block's x1 range. It acts on the x1 index alone, with the same weights in every column. g is grav1 and σ² = <(x1 − r_c)²> = dx1²/12. The corrected PE of the booked cells is
+
+    P = Σ_c m_c V (−g σ²) (S ρ)_c ,                                   (1)
+
+which is linear in ρ. For any density change Δρ,
+
+    ΔP = −g σ² V Σ_c m_c (S Δρ)_c .                                   (2)
+
+The booked gas-energy work must be ΔE_P = −ΔP. Then E + PE + P changes only by what E + PE already conserves: the face fluxes telescope, and the face-centroid work W[M] cancels the PE flux.
+
+## The x1 part
+The regular path books, cell by cell, K¹_c = g σ² (S Δρ¹)_c with Δρ¹ = −dt (A₊G₊ − A₋G₋)/V from the x1 mass flux (`corrected_pe_work`). Restricted to the mask, Σ_c m_c V K¹_c = g σ² V Σ_c m_c (S Δρ¹)_c = −ΔP¹ exactly. This is what the embedded booking does already.
+
+## The x2 part
+Write the x2 density change of cell (j, k) (column j, row k) as
+
+    Δρ²_{j,k} = −(dt/Δx₂) (G_{j+½,k} − G_{j−½,k}) ,
+
+with G the total mass flux through the x2 face (dry plus species rows), single-valued on every face. Insert this in (2) and collect by face. Face j+½ enters column j with −G and column j+1 with +G, both through the same weights S_{ik}, since the x1 grid is shared:
+
+    ΔP² = −g σ² V (dt/Δx₂) Σ_faces Σ_i (m_{j+1,i} − m_{j,i}) Σ_k S_{ik} G_{j+½,k} .   (3)
+
+Each face contributes only where the mask switches across it in the booking row i. In a region where m is uniform along x2, every term cancels, and the x2 part needs no work there. That is why the regular path, where m ≡ 1 along whole rows, books none.
+
+## The edge work
+For each booked cell (m_{j,i} = 1), book
+
+    K^e_{j,i} = g σ² [ −(1 − m_{j+1,i}) (S q₊)_i + (1 − m_{j−1,i}) (S q₋)_i ] ,
+    q± = dt A_{j±½} G_{j±½} / V ,                                    (4)
+
+which is `corrected_pe_work` applied to the density change that the x2 mass flux carries through a face where the mask switches. Summing (4) over the booked cells:
+
+- Where m_{j,i} = 1 and m_{j+1,i} = 0, the face term of (3), −g σ² V (dt/Δx₂)(0 − 1)(S G)_i, is matched by V K^e from column j, with the sign reversed.
+- Where m_{j,i} = 0 and m_{j+1,i} = 1, it is matched by the q₋ term of column j+1.
+- Where both are booked or both are not, (3) has no term and (4) books nothing.
+
+So Σ_c V K^e_c = −ΔP² exactly, and with the x1 part
+
+    Δ(E + PE + P) = 0                                                  (5)
+
+to round-off, for any geometry-only mask. x3 faces are identical, with Δx₃ and G through the x3 faces.
+
+## Properties used by the implementation and its tests
+- **Rest:** at rest every mass flux is zero, so K¹ = K^e = 0 and the isothermal rest state stays a fixed point.
+- **No mask edges:** where m ≡ 1 (no cut cell anywhere) K^e ≡ 0, so the geometry-free equivalence and the pair check are unchanged.
+- **Halo:** (4) reads m one column beyond the block (m_{j±1}) and the shared face flux G_{j±½}. m is computed from the block's geometry including the ghost columns, so at a block seam each side knows the other's mask. The face where the mask switches books its work once, in the booked cell on its side, with the same G on both blocks.
+- **Mask margin:** m excludes cells within one cell of a cut or covered cell. The redistribution of small cut cells then does not change any density that (1) reads, so transport is the only density change P sees. This is an assumption about the redistribution's reach, checked by the moving Agnesi budget.
+- **One-sided ends:** the x1 slope is one-sided at the block's x1 ends, exactly as in the regular path. (3) and (4) use the same S in every column, so the cancellation does not depend on it.
