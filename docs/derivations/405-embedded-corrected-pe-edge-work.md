@@ -51,3 +51,16 @@ to round-off, for any geometry-only mask. x3 faces are identical, with Δx₃ an
 - **Halo:** (4) reads m one column beyond the block (m_{j±1}) and the shared face flux G_{j±½}. m is computed from the block's geometry including the ghost columns, so at a block seam each side knows the other's mask. The face where the mask switches books its work once, in the booked cell on its side, with the same G on both blocks.
 - **Mask margin:** m excludes cells within one cell of a cut or covered cell. The redistribution of small cut cells then does not change any density that (1) reads, so transport is the only density change P sees. This is an assumption about the redistribution's reach, checked by the moving Agnesi budget.
 - **One-sided ends:** the x1 slope is one-sided at the block's x1 ends, exactly as in the regular path. (3) and (4) use the same S in every column, so the cancellation does not depend on it.
+
+## What the onset checks verify, and what they do not
+The onset gate (CANOE-51) is the growth rate of a seeded convective roll with embedded gravity on a geometry with **no cut cells**, compared with the flat, geometry-free run with `flux-covariance: true`. The run is inviscid, with eps = 4e-3 over 150 time units, and the rate is a least-squares fit of log |amplitude| (seeded minus unseeded run) over the last half of the run, t = 75–150. Against the flat rate 0.03918 (nz 64), the pair gives +4.03% / +0.48% / +0.07% at nz 16 / 32 / 64. This shows that, without terrain, the embedded pair reproduces the regular scheme.
+
+**Onset over terrain is not verified.** Over a 0.05-high cos² ridge, the fitted rate depends on the fitting window: the amplitude stalls near t ≈ 110–125 and then grows again. Rates with the pair on, relative to 0.03918:
+
+| nz | last half (t = 75–150) | third quarter (t = 75–112.5) |
+|---|---|---|
+| 16 | 0.02481 (−36.7%) | 0.03427 (−12.5%) |
+| 32 | 0.03359 (−14.3%) | 0.03983 (+1.7%) |
+| 64 | 0.03693 (−5.7%) | 0.03882 (−0.9%) |
+
+These ridge numbers do not gate. That interference between modes coupled by the ridge causes the stall is an untested hypothesis. The ridge onset is to be measured independently, with a fitting window stated up front.
