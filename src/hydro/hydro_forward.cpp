@@ -1199,6 +1199,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
                                         X1Measure::plain, below >= 0,
                                         above >= 0, &_pe_work);
         }
+        int seam_lo = below, seam_hi = above;  // for the lambdas below
         auto mask = eg->cpe_cells.to(work.device());
         auto keep = mask.slice(-1, is, ie);
         // the edge work (docs/derivations/405-embedded-corrected-pe-edge-
@@ -1224,10 +1225,23 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
           auto a = areas[k].to(work.options());
           auto q_lo = dt.value() * a.narrow(ax, 0, n) * g_lo / volume;
           auto q_hi = dt.value() * a.narrow(ax, 1, n) * g_hi / volume;
+          // across an x1 seam the slope of a seam cell is the centred one a
+          // single block takes, as for the x1 booking above: the
+          // neighbour's row of q one cell past the seam
+          if (seam_lo >= 0 || seam_hi >= 0) {
+            q_lo = q_lo.contiguous();
+            q_hi = q_hi.contiguous();
+            Exchange(pmb).x1_rows({q_lo, q_hi}, 1, false, kTagGravityEdge + k);
+          }
           auto cpe = [&](torch::Tensor const& q) {
-            return corrected_pe_work(q.slice(-1, is, ie), pmb->pcoord->x1f,
-                                     pmb->pcoord->x1v, is, ie, eg->g,
-                                     X1Measure::plain, &_pe_work);
+            if (seam_lo < 0 && seam_hi < 0)
+              return corrected_pe_work(q.slice(-1, is, ie), pmb->pcoord->x1f,
+                                       pmb->pcoord->x1v, is, ie, eg->g,
+                                       X1Measure::plain, &_pe_work);
+            return corrected_pe_work_seam(q, pmb->pcoord->x1f, pmb->pcoord->x1v,
+                                          is, ie, eg->g, X1Measure::plain,
+                                          seam_lo >= 0, seam_hi >= 0,
+                                          &_pe_work);
           };
           auto off_lo = mask.roll(1, ax).logical_not().slice(-1, is, ie);
           auto off_hi = mask.roll(-1, ax).logical_not().slice(-1, is, ie);
