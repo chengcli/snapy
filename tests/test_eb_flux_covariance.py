@@ -18,9 +18,9 @@ default path is covered by test_eb_gravity). One test per promise:
                 diagonal to it (ramp) or one row beyond the one-sided slope at
                 the reflecting top wall (wall).
   seams         the corrected-PE edge work at a booking-mask edge on an x2
-                seam, and across an x1 seam, is booked once: two blocks equal
-                one and both close E + PE + P (docs/derivations/405-embedded-
-                corrected-pe-edge-work.md).
+                seam (three ghost layers and one), and across an x1 seam, is
+                booked once: two blocks equal one and both close E + PE + P
+                (docs/derivations/405-embedded-corrected-pe-edge-work.md).
 """
 
 import math
@@ -43,7 +43,7 @@ REST_SPEED, BUDGET = 1.0e-9, 2.0e-12
 
 
 def deck(*, cov=True, x1cov=False, x2=(-2400.0, 2400.0), periodic2=False,
-         layout=None, scale=False, scheme=0):
+         layout=None, scale=False, scheme=0, ng=NG):
     cfg = {
         "reference-state": {"Tref": TREF, "Pref": PREF},
         "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
@@ -51,7 +51,7 @@ def deck(*, cov=True, x1cov=False, x2=(-2400.0, 2400.0), periodic2=False,
             "type": "cartesian",
             "bounds": {"x1min": 0.0, "x1max": 2400.0, "x2min": x2[0],
                        "x2max": x2[1], "x3min": 0.0, "x3max": 1.0},
-            "cells": {"nx1": 24, "nx2": 32, "nx3": 1, "nghost": NG},
+            "cells": {"nx1": 24, "nx2": 32, "nx3": 1, "nghost": ng},
         },
         "forcing": {"const-gravity": {"grav1": GRAV}},
         "dynamics": {
@@ -78,6 +78,8 @@ def deck(*, cov=True, x1cov=False, x2=(-2400.0, 2400.0), periodic2=False,
         # an x1 split needs the cubed layout (slab keeps x1 whole)
         cfg["distribute"] = {"layout": "cubed" if nb1 > 1 else "slab", "nb1": nb1, "nb2": nb2,
                              "nb3": 1, "blocks_per_process": nb1 * nb2}
+    if ng == 1:  # the piecewise-constant reconstruction needs one ghost layer
+        cfg["dynamics"]["reconstruct"] = {d: {"type": "dc"} for d in ("vertical", "horizontal")}
     return cfg
 
 
@@ -239,6 +241,7 @@ def cpe_cells(eb, block=None, margin=1,
     installs them, and a block face inside the domain is an x1 seam"""
     bad = eb.flags.ne(0)
     seam_lo = seam_hi = False
+    ng = NG if block is None else block.options.coord().nghost()
     if block is not None:
         co = block.options.coord()
         seam_lo, seam_hi = co.x1min() != bounds[0][0], co.x1max() != bounds[0][1]
@@ -246,10 +249,10 @@ def cpe_cells(eb, block=None, margin=1,
                                        (1, co.x2min(), co.x2max(), bounds[1])):
             n = bad.size(ax)
             if lo == glo:
-                bad.narrow(ax, 0, NG).copy_(bad.narrow(ax, NG, NG).flip(ax))
+                bad.narrow(ax, 0, ng).copy_(bad.narrow(ax, ng, ng).flip(ax))
             if hi == ghi:
-                bad.narrow(ax, n - NG, NG).copy_(
-                    bad.narrow(ax, n - 2 * NG, NG).flip(ax))
+                bad.narrow(ax, n - ng, ng).copy_(
+                    bad.narrow(ax, n - 2 * ng, ng).flip(ax))
     writable = bad
     for axis in (2, 1, 0):
         if writable.size(axis) == 1:
@@ -259,7 +262,7 @@ def cpe_cells(eb, block=None, margin=1,
             grown |= writable.roll(k, axis)
         writable = grown
     n1 = bad.size(2)
-    is_, ie = NG, n1 - NG
+    is_, ie = ng, n1 - ng
     lo, hi = is_ - int(seam_lo), ie + int(seam_hi)
     j = torch.arange(hi - lo).clamp(1, hi - lo - 2) - 1   # centroid_slope_stencil
     rows = (lo + j)[is_ - lo:ie - lo]
@@ -368,8 +371,8 @@ def step_height(xx, top=300.0):
     return torch.where(xx <= -299.0, torch.full_like(xx, top), torch.full_like(xx, -1000.0))
 
 
-def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
-    mesh = make_mesh(deck(layout=layout))
+def seam_run(layout, moving, steps=5, dt=0.1, top=300.0, ng=NG):
+    mesh = make_mesh(deck(layout=layout, ng=ng))
     blocks = list(mesh.blocks)
     init, geos = [], []
     rd = None
@@ -395,8 +398,8 @@ def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
         for b, v, eb in zip(blocks, mv, geos):
             sl = interior(b)[1:]
             u = v["hydro_u"].cpu()
-            x1 = float(b.buffer("coord.x1v").cpu()[NG])
-            x2 = float(b.buffer("coord.x2v").cpu()[NG])
+            x1 = float(b.buffer("coord.x1v").cpu()[ng])
+            x2 = float(b.buffer("coord.x2v").cpu()[ng])
             parts.setdefault(x2, []).append((x1, u[snapy.kIDN][sl], u[snapy.kIPR][sl],
                                              eb.volume_fraction[sl], eb.cell_centroid[0][sl],
                                              cpe_cells(eb, b)[sl]))
@@ -421,9 +424,9 @@ def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
     err = ((totals() - initial) / initial).abs()
     states = []
     for b, v in zip(blocks, mv):
-        x1v = b.buffer("coord.x1v").cpu()[NG:-NG]
-        x2v = b.buffer("coord.x2v").cpu()[NG:-NG]
-        states.append((x1v, x2v, v["hydro_u"].cpu()[:, :, NG:-NG, NG:-NG].clone()))
+        x1v = b.buffer("coord.x1v").cpu()[ng:-ng]
+        x2v = b.buffer("coord.x2v").cpu()[ng:-ng]
+        states.append((x1v, x2v, v["hydro_u"].cpu()[:, :, ng:-ng, ng:-ng].clone()))
     return states, err, geos
 
 
@@ -446,6 +449,15 @@ def check_seams():
     split, err2, _ = seam_run((2, 1), True, top=1300.0)
     d = rel(assemble(split), assemble(single))
     print(f"seams x1: two blocks along x1 vs one {d:.3e}; mass/E+PE+P drift one block "
+          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
+    assert d < ROUND, d
+    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
+    # the x2 seam with one ghost layer: the booking mask one column past the
+    # seam needs the neighbour's geometry two columns deep, beyond the halo
+    single, err1, _ = seam_run((1, 1), True, ng=1)
+    split, err2, _ = seam_run((1, 2), True, ng=1)
+    d = rel(assemble(split), assemble(single))
+    print(f"seams x2, one ghost layer: two blocks vs one {d:.3e}; mass/E+PE+P drift one block "
           f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
     assert d < ROUND, d
     assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
