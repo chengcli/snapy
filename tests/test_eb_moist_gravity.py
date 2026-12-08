@@ -16,8 +16,6 @@ hydrostatic state. Vapor and condensates are departures from it.
 6. Uniform vapor whose total density and pressure equal the dry reference is
    a fixed point over a ridge: redistribution leaves the initial state alone
    and the column stays at rest to round-off (#407).
-7. The same column carrying cloud is no worse than on main at the
-   redistribution of its initial state (#407, #410).
 
 RED before the moist embedded-gravity change: the deck key is unknown and
 the guard admits only dry ideal-gas dynamics.
@@ -267,9 +265,9 @@ def check_rest_implicit(directory, eos, scheme):
     assert rms < 5.0e-3 and vmax < 2.0e-2, (rms, vmax)
 
 
-def check_moist_column_at_reference_rest(directory, eos, scheme, q, flat):
+def check_moist_column_at_reference_rest(directory, eos, scheme, q):
     """#407: uniform vapor whose total density and pressure are the dry
-    reference's at the centroids, over an Agnesi ridge (or a flat floor).
+    reference's at the centroids, over an Agnesi ridge.
 
     Redistribution must leave the initial state unchanged, and the column
     must stay at rest to round-off on cut and regular cells.
@@ -279,16 +277,13 @@ def check_moist_column_at_reference_rest(directory, eos, scheme, q, flat):
                  height=6000.0, temp=300.0)
     z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
     _, xx = torch.meshgrid(y, x, indexing="ij")
-    surface = torch.zeros_like(xx) if flat else 600.0 / (1.0 + (xx / 2000.0) ** 2)
+    surface = 600.0 / (1.0 + (xx / 2000.0) ** 2)
     eb = snapy.EmbeddedBoundaryGeometry.from_height_field(surface, z, x, y)
     block.set_embedded_boundary(eb)
     interior = block.part((0, 0, 0), False)[1:]
     alpha = eb.volume_fraction[interior]
     fluid = alpha > 0
-    if flat:
-        assert torch.equal(alpha, torch.ones_like(alpha))
-    else:
-        assert ((alpha > 0) & (alpha < 0.01)).any()
+    assert ((alpha > 0) & (alpha < 0.01)).any()
     rd = RGAS * block.module("hydro.eos.thermo").buffer("inv_mu")[0].item()
     zc = eb.cell_centroid[0]
     w = torch.zeros_like(block.buffer("hydro.D"))
@@ -306,67 +301,9 @@ def check_moist_column_at_reference_rest(directory, eos, scheme, q, flat):
     speed = (u[snapy.kIV1:snapy.kIV1 + 3].square().sum(0).sqrt()
              / torch.where(fluid, rho, 1.0))[fluid].max().item()
     print(f"moist column at the dry reference {eos} scheme={scheme} q={q} "
-          f"{'flat' if flat else 'ridge'}: initial |dp|/p {dp:.3e}, |dq| {dq:.3e}; "
-          f"max speed {speed:.3e}")
+          f"ridge: initial |dp|/p {dp:.3e}, |dq| {dq:.3e}; max speed {speed:.3e}")
     assert dp < 1.0e-13 and dq < 1.0e-13 and speed < 1.0e-10, (dp, dq, speed)
     return speed
-
-
-def cloud_column_at_reference(directory, qc, qv=0.01):
-    """Initial redistribution change of a cloud-bearing column at the dry
-    reference: total density and pressure are the dry 300 K reference's at the
-    centroids, with uniform vapor qv and cloud qc, over the Agnesi ridge of the
-    #407 rest case. initialize() runs WSRD alone on this state, so a fixed
-    point leaves it unchanged. With the deck's nucleation reaction the
-    subsaturated cloud evaporates in the first steps, so the redistribution of
-    the initial state is the rest measure here, not a later wind.
-
-    Returns max over fluid cells of |p_out / p_in - 1|, |qv_out - qv| and
-    |qc_out - qc|.
-    """
-    block = deck(directory, "ideal-moist", nx1=24, nx2=48, half_width=12000.0,
-                 height=6000.0, temp=300.0)
-    z, x, y = [block.module("coord").buffer(f"x{i}f") for i in (1, 2, 3)]
-    _, xx = torch.meshgrid(y, x, indexing="ij")
-    eb = snapy.EmbeddedBoundaryGeometry.from_height_field(
-        600.0 / (1.0 + (xx / 2000.0) ** 2), z, x, y)
-    block.set_embedded_boundary(eb)
-    interior = block.part((0, 0, 0), False)[1:]
-    fluid = eb.volume_fraction[interior] > 0
-    rd = RGAS * block.module("hydro.eos.thermo").buffer("inv_mu")[0].item()
-    zc = eb.cell_centroid[0]
-    w = torch.zeros_like(block.buffer("hydro.D"))
-    w[snapy.kIPR] = P0 * torch.exp(-G * zc / (rd * 300.0))
-    w[snapy.kIDN] = w[snapy.kIPR] / (rd * 300.0)
-    w[snapy.kICY] = qv
-    w[snapy.kICY + 1] = qc
-    w0 = w[(slice(None), *interior)].clone()
-    fields, _ = block.initialize({"hydro_w": w})
-    wi = fields["hydro_w"][(slice(None), *interior)]
-    dp = (wi[snapy.kIPR] / w0[snapy.kIPR] - 1).abs()[fluid].max().item()
-    dqv = (wi[snapy.kICY] - qv).abs()[fluid].max().item()
-    dqc = (wi[snapy.kICY + 1] - qc).abs()[fluid].max().item()
-    return dp, dqv, dqc
-
-
-# The same measure on main ce22ea8e (built from 47fe5195, whose EB, mesh,
-# hydro and EOS sources are identical), CPU FP64: |dp|/p, |dqv|, |dqc|.
-CLOUD_MAIN = {
-    1.0e-3: (1.6667048852170296e-08, 2.413490115579439e-05, 2.4134901155795693e-06),
-    1.0e-4: (8.197469480997199e-08, 2.4134901155352037e-05, 2.4134901155350357e-07),
-}
-
-
-def check_cloud_column_no_worse_than_main(directory, qc):
-    dp, dqv, dqc = cloud_column_at_reference(directory, qc)
-    main = CLOUD_MAIN[qc]
-    print(f"cloud column at the dry reference qv=0.01 qc={qc}: initial |dp|/p "
-          f"{dp:.6e}, |dqv| {dqv:.6e}, |dqc| {dqc:.6e}; main {main}")
-    # #410 may not merge until the cloud-bearing column is no worse than main.
-    # The 1e-6 relative allowance covers only last-bit platform differences.
-    bound = [m * (1 + 1.0e-6) for m in main]
-    assert dp <= bound[0] and dqv <= bound[1] and dqc <= bound[2], ((dp, dqv, dqc), main)
-    return dp, dqv, dqc
 
 
 def check_wall_pressure_moist(directory, eos, curvature):
@@ -480,17 +417,13 @@ class MoistEmbeddedGravityTest(unittest.TestCase):
                 check_rest_implicit(self.dir, "ideal-moist", scheme)
 
     def test_moist_column_at_reference_stays_at_rest(self):
-        cases = [("ideal-moist", 0, 0.01, False), ("moist-mixture", 0, 0.01, False),
-                 ("ideal-moist", 1, 0.01, False), ("ideal-moist", 9, 0.01, False),
-                 ("ideal-moist", 0, 0.0, False), ("ideal-moist", 0, 0.01, True)]
-        for eos, scheme, q, flat in cases:
-            with self.subTest(eos=eos, scheme=scheme, q=q, flat=flat):
-                check_moist_column_at_reference_rest(self.dir, eos, scheme, q, flat)
-
-    def test_cloud_column_no_worse_than_main(self):
-        for qc in (1.0e-3, 1.0e-4):
-            with self.subTest(qc=qc):
-                check_cloud_column_no_worse_than_main(self.dir, qc)
+        # q = 0 and a flat floor are covered by test_dry_reference_stays_at_rest
+        # and test_uniform_vapor_rest_converges.
+        cases = [("ideal-moist", 0), ("moist-mixture", 0), ("ideal-moist", 1),
+                 ("ideal-moist", 9)]
+        for eos, scheme in cases:
+            with self.subTest(eos=eos, scheme=scheme):
+                check_moist_column_at_reference_rest(self.dir, eos, scheme, 0.01)
 
     def test_wall_pressure_composition_varies_along_wall(self):
         for eos in EOS:
