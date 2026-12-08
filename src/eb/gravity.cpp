@@ -69,18 +69,18 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
     work_high[d] = inv * hi * (phi - pf.narrow(ax, 1, n));
   }
   force0.mul_(inv);
+  // The booking mask is set by book_corrected_pe once the reach of state
+  // redistribution is known; until then no cell books the work.
+  cpe_cells = torch::zeros_like(phi, torch::kBool);
+}
+
+void EBGravity::book_corrected_pe(MeshBlockImpl const& b, Tensor writable) {
   // #405: a cell books the corrected-PE work only if no input of its own x1
-  // slope can be written by state redistribution. Redistribution writes
-  // within one cell of a cut or covered cell, diagonals included; the inputs
-  // are read from the stencil corrected_pe_works uses (centred, one-sided at
-  // a physical x1 end, centred across an x1 seam with the neighbour's row).
-  auto writable = eb.flags.ne(0);
-  for (int axis = 0; axis < 3; ++axis) {
-    if (writable.size(axis) == 1) continue;
-    auto grown = writable.clone();
-    for (int k : {-1, 1}) grown.logical_or_(writable.roll(k, axis));
-    writable = grown;
-  }
+  // slope can be written by state redistribution (writable, on the block's
+  // cells, ghosts included). The inputs are read from the stencil
+  // corrected_pe_works uses (centred, one-sided at a physical x1 end,
+  // centred across an x1 seam with the neighbour's row).
+  auto c = b.pcoord;
   cpe_cells = torch::zeros_like(writable);
   int is = c->il(), ie = c->iu() + 1;
   auto [below, above] = Exchange(&b).x1_neighbors();
