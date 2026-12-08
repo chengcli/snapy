@@ -33,7 +33,7 @@ one-cell margin, is regular fluid. Checked:
      whole): the shared x2 face carries one flux, and the run equals the
      single block to round-off.
   8. seam_edge: a terrain step whose booking-mask edge falls exactly on an
-     x2 block seam. The edge work of docs/derivations/405-embedded-corrected-
+     x2 block seam, and a taller step whose edge crosses an x1 seam. The edge work of docs/derivations/405-embedded-corrected-
      pe-edge-work.md is booked once, from the halo mask and the shared face
      flux: two blocks equal one block to round-off, both close E + PE + P to
      round-off, and the rest state stays at rest.
@@ -105,7 +105,8 @@ def deck(*, cov=True, x1cov=False, x1min=0.0, x1max=2400.0, nx1=24, nx2=32,
         cfg["boundary-condition"]["external"]["x2-outer"] = "periodic"
     if layout:
         nb1, nb2 = layout
-        cfg["distribute"] = {"layout": "slab", "nb1": nb1, "nb2": nb2,
+        # an x1 split needs the cubed layout (slab keeps x1 whole)
+        cfg["distribute"] = {"layout": "cubed" if nb1 > 1 else "slab", "nb1": nb1, "nb2": nb2,
                              "nb3": 1, "blocks_per_process": nb1 * nb2}
     return cfg
 
@@ -529,21 +530,22 @@ def check_onset(h0=0.05):
 
 
 # ----------------------------------------------------------- 8. seam_edge
-def step_height(xx):
-    """terrain 300 m high left of x = -300 m, below the grid from x = -150 m:
+def step_height(xx, top=300.0):
+    """terrain top m high left of x = -300 m, below the grid from x = -150 m:
     the steep cut column is global column 14 of 32, so the booking mask is
     off in column 15 (one-cell margin) and on in column 16, the first column
-    of the second block when the mesh splits x2 in two"""
-    return torch.where(xx <= -299.0, torch.full_like(xx, 300.0), torch.full_like(xx, -1000.0))
+    of the second block when the mesh splits x2 in two. With top = 1300 m
+    the mask switch spans rows 0-15 and crosses the x1 midplane (row 12)"""
+    return torch.where(xx <= -299.0, torch.full_like(xx, top), torch.full_like(xx, -1000.0))
 
 
-def seam_run(layout, moving, steps=5, dt=0.1):
+def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
     mesh = make_mesh(deck(layout=layout, nx1=24, nx2=32))
     blocks = list(mesh.blocks)
     init, geos = [], []
     rd = None
     for b in blocks:
-        eb = height_geometry(b, step_height)
+        eb = height_geometry(b, lambda xx: step_height(xx, top))
         b.set_embedded_boundary(eb)
         geos.append(eb)
         rd = gas_constant(b)
@@ -558,19 +560,27 @@ def seam_run(layout, moving, steps=5, dt=0.1):
     mv, _ = mesh.initialize(init)
 
     def totals():
-        out = torch.zeros(2, dtype=torch.float64)
+        # the corrected PE reads the x1 slope of the whole column, so the
+        # blocks of an x1 split are joined first (x2 splits join trivially)
+        parts = {}
         for b, v, eb in zip(blocks, mv, geos):
             sl = interior(b)[1:]
-            alpha = eb.volume_fraction[sl]
-            zc = eb.cell_centroid[0][sl]
             u = v["hydro_u"].cpu()
-            mass = u[snapy.kIDN][sl] * alpha
+            x1 = float(b.buffer("coord.x1v").cpu()[NG])
+            x2 = float(b.buffer("coord.x2v").cpu()[NG])
+            parts.setdefault(x2, []).append((x1, u[snapy.kIDN][sl], u[snapy.kIPR][sl],
+                                             eb.volume_fraction[sl], eb.cell_centroid[0][sl],
+                                             cpe_cells(eb)[sl]))
+        out = torch.zeros(2, dtype=torch.float64)
+        for col in parts.values():
+            col.sort(key=lambda c: c[0])
+            rho, e, alpha, zc, keep = [torch.cat([c[i] for c in col], -1) for i in range(1, 6)]
+            mass = rho * alpha
             pe = (mass * torch.where(alpha > 0, -GRAV * zc, 0.0)).sum()
-            z1 = b.module("coord").buffer("x1v").cpu()
-            dz = float(z1[NG + 1] - z1[NG])
-            slope = torch.gradient(u[snapy.kIDN][sl], spacing=dz, dim=-1, edge_order=2)[0]
-            p_corr = torch.where(cpe_cells(eb)[sl], -GRAV * dz * dz / 12.0 * slope, 0.0).sum()
-            out += torch.stack([mass.sum(), (u[snapy.kIPR][sl] * alpha).sum() + pe + p_corr])
+            dz = 2400.0 / 24
+            slope = torch.gradient(rho, spacing=dz, dim=-1, edge_order=2)[0]
+            p_corr = torch.where(keep, -GRAV * dz * dz / 12.0 * slope, 0.0).sum()
+            out += torch.stack([mass.sum(), (e * alpha).sum() + pe + p_corr])
         return out
 
     initial = totals()
@@ -609,6 +619,15 @@ def check_seam_edge():
     assert d < ROUND, d
     assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
     assert speed < REST_SPEED, speed
+    # the same edge across an x1 seam: a 1300 m step puts the switch in rows
+    # 0-15, across the x1 midplane of a 24-row column split in two
+    single, err1, _, _ = seam_run((1, 1), True, top=1300.0)
+    split, err2, _, _ = seam_run((2, 1), True, top=1300.0)
+    d = rel(assemble(split), assemble(single))
+    print(f"seam_edge x1: two blocks along x1 vs one {d:.3e}; mass/E+PE+P drift one block "
+          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
+    assert d < ROUND, d
+    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
 
 
 # ---------------------------------------------------------------- 7. pair
