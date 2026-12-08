@@ -296,31 +296,44 @@ def check_raised_floor(steps=10):
 
 def cpe_cells(eb, block=None, margin=1,
               bounds=((0.0, 2400.0), (-2400.0, 2400.0))):
-    """cells whose corrected-PE work is booked: every cell of the 3-point x1
-    stencil, and every cell within margin of it diagonals included (the reach
-    of state redistribution), is regular fluid (flags 0). With block, the
-    ghost layers at the domain's reflecting walls (bounds) are mirrored, as
-    set_embedded_boundary installs them"""
-    out = eb.flags.ne(0)
+    """cells whose corrected-PE work is booked: no input of the cell's own x1
+    slope (centred, one-sided at a physical x1 end, centred across an x1
+    seam) lies within margin of a cut or covered cell, diagonals included
+    (the reach of state redistribution). With block, the ghost layers at the
+    domain's reflecting walls (bounds) are mirrored, as set_embedded_boundary
+    installs them, and a block face inside the domain is an x1 seam"""
+    bad = eb.flags.ne(0)
+    seam_lo = seam_hi = False
     if block is not None:
         co = block.options.coord()
+        seam_lo, seam_hi = co.x1min() != bounds[0][0], co.x1max() != bounds[0][1]
         for ax, lo, hi, (glo, ghi) in ((2, co.x1min(), co.x1max(), bounds[0]),
                                        (1, co.x2min(), co.x2max(), bounds[1])):
-            n = out.size(ax)
+            n = bad.size(ax)
             if lo == glo:
-                out.narrow(ax, 0, NG).copy_(out.narrow(ax, NG, NG).flip(ax))
+                bad.narrow(ax, 0, NG).copy_(bad.narrow(ax, NG, NG).flip(ax))
             if hi == ghi:
-                out.narrow(ax, n - NG, NG).copy_(
-                    out.narrow(ax, n - 2 * NG, NG).flip(ax))
-    for axis, reach in ((2, 1 + margin), (1, margin), (0, margin)):
-        if out.size(axis) == 1:
+                bad.narrow(ax, n - NG, NG).copy_(
+                    bad.narrow(ax, n - 2 * NG, NG).flip(ax))
+    writable = bad
+    for axis in (2, 1, 0):
+        if writable.size(axis) == 1:
             continue
-        grown = out.clone()
-        for k in range(-reach, reach + 1):
-            grown |= out.roll(k, axis)
-        out = grown
-    return ~out
-
+        grown = writable.clone()
+        for k in range(-margin, margin + 1):
+            grown |= writable.roll(k, axis)
+        writable = grown
+    n1 = bad.size(2)
+    is_, ie = NG, n1 - NG
+    lo, hi = is_ - int(seam_lo), ie + int(seam_hi)
+    j = torch.arange(hi - lo).clamp(1, hi - lo - 2) - 1   # centroid_slope_stencil
+    rows = (lo + j)[is_ - lo:ie - lo]
+    touched = torch.zeros_like(bad[..., is_:ie])
+    for k in range(3):
+        touched |= writable.index_select(-1, rows + k)
+    out = torch.zeros_like(bad)
+    out[..., is_:ie] = ~touched
+    return out
 
 def agnesi_height(xx):
     return 215.0 + 400.0 / (1.0 + (xx / 600.0) ** 2)

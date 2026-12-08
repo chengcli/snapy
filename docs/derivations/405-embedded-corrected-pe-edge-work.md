@@ -49,8 +49,17 @@ to round-off, for any geometry-only mask. x3 faces are identical, with Δx₃ an
 - **Rest:** at rest every mass flux is zero, so K¹ = K^e = 0 and the isothermal rest state stays a fixed point.
 - **No mask edges:** where m ≡ 1 (no cut cell anywhere) K^e ≡ 0, so the geometry-free equivalence and the (historical) pair check are unchanged. The pair check was removed from the tests in the trim (`261cd63d`, `19fd8638` before the rebase). It can be reproduced from the pre-trim module: `git show c451c119907c46b5d75590f6f430a9fb74294a08:tests/test_eb_flux_covariance.py > tests/test_eb_flux_covariance.py`.
 - **Halo:** (4) reads m one column beyond the block (m_{j±1}) and the shared face flux G_{j±½}. m is computed from the block's geometry including the ghost columns, so at a block seam each side knows the other's mask. The face where the mask switches books its work once, in the booked cell on its side, with the same G on both blocks.
-- **Mask margin:** state redistribution writes within one cell of a small cut cell, diagonals included (its neighbourhood box is at most ±1 per axis). m therefore excludes every cell whose 3-point x1 stencil lies within that box of a cut or covered cell: the irregular cells are dilated by x1 ±2 and x2, x3 ±1 jointly, not axis by axis. Redistribution then does not change any density that (1) reads, so transport is the only density change P sees.
-  - An axial-only dilation missed cut cells on a diagonal. Over a ramp whose small cut cells sit diagonal to booked cells, redistribution wrote to booked slope inputs and E + PE + P drifted 3.4e-9 (`test_diagonal_mask` in `tests/test_eb_flux_covariance.py`).
+- **Mask margin:** state redistribution writes within one cell of a small cut cell, diagonals included (its neighbourhood box is at most ±1 per axis). m therefore books a cell only if no input of its own x1 slope lies within that box of a cut or covered cell. The inputs are read from the stencil `corrected_pe_works` uses, so every case is covered by construction:
+
+  | booked row | slope inputs | must be out of reach of redistribution |
+  |---|---|---|
+  | interior (centred) | i−1, i, i+1 | i−2 .. i+2 |
+  | lower physical x1 end | is, is+1, is+2 | is−1 .. is+3 |
+  | upper physical x1 end | ie−3, ie−2, ie−1 | ie−4 .. ie |
+  | next to an x1 seam (centred, the neighbour's row) | i−1, i, i+1 | i−2 .. i+2, in the halo geometry |
+
+  Redistribution then does not change any density that (1) reads, so transport is the only density change P sees.
+  - Two earlier versions missed part of this. An axial-only dilation missed cut cells on a diagonal: over a ramp, redistribution wrote to booked slope inputs and E + PE + P drifted 3.4e-9. A box dilation (x1 ±2) missed the fourth row from a physical x1 end, which the one-sided slope's reach needs: with a floor at 2075 m under the reflecting top, E + PE + P drifted 2.3e-8. `test_diagonal_mask` in `tests/test_eb_flux_covariance.py` covers both.
 - **One-sided ends:** the x1 slope is one-sided at the physical x1 ends, exactly as in the regular path. (3) and (4) use the same S in every column, so the cancellation does not depend on it.
 - **x1 seams:** S in (1) is the slope of the whole column. At an internal x1 seam, a seam cell must therefore take the centred slope that one block takes, not a one-sided one. The x1 booking does this already (`corrected_pe_work_seam` on the density change, with the neighbour's row past the seam). The edge work (4) does the same with q±: their row past the seam is exchanged before the slope.
   - Before this was added, a mask edge crossing an x1 seam made two blocks differ from one by 1.0e-5, and E + PE + P drifted 1.1e-9.

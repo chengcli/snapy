@@ -35,9 +35,10 @@ struct EBGravity {
   std::shared_ptr<HeightGraphVelocity> terrain_velocity;
   torch::Tensor sigma, rho0, energy0, phi, wall_sigma, force0;
   //! #405: cells that book the corrected-PE gravity work when
-  //! flux-covariance is on: the 3-point x1 slope stencil and every cell
-  //! within one cell of it, diagonals included, are regular fluid (flags 0).
-  //! Geometry only.
+  //! flux-covariance is on: no input of the cell's own x1 slope (the
+  //! stencil corrected_pe_works uses) lies within one cell of a cut or
+  //! covered cell, diagonals included (the reach of state redistribution).
+  //! Geometry and the block's x1 seams only.
   torch::Tensor cpe_cells;
   std::array<torch::Tensor, 3> face_sigma, work_low, work_high;
 };

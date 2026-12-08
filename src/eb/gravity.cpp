@@ -1,6 +1,8 @@
 #include "gravity.hpp"
 
 #include <kintera/thermo/thermo.hpp>
+#include <snap/hydro/gravity_work.hpp>
+#include <snap/layout/exchange.hpp>
 #include <snap/mesh/meshblock.hpp>
 
 namespace snap {
@@ -67,20 +69,32 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
     work_high[d] = inv * hi * (phi - pf.narrow(ax, 1, n));
   }
   force0.mul_(inv);
-  // #405: the corrected-PE work's x1 slope reads cells i - 1 .. i + 1, and
-  // state redistribution writes within one cell of a cut cell, diagonals
-  // included. Dilating the irregular cells by that box (axis by axis, so the
-  // reaches compose) keeps every cell the slope reads out of its reach.
-  auto near = eb.flags.ne(0);
+  // #405: a cell books the corrected-PE work only if no input of its own x1
+  // slope can be written by state redistribution. Redistribution writes
+  // within one cell of a cut or covered cell, diagonals included; the inputs
+  // are read from the stencil corrected_pe_works uses (centred, one-sided at
+  // a physical x1 end, centred across an x1 seam with the neighbour's row).
+  auto writable = eb.flags.ne(0);
   for (int axis = 0; axis < 3; ++axis) {
-    if (near.size(axis) == 1) continue;
-    int reach = axis == near.dim() - 1 ? 2 : 1;
-    auto grown = near.clone();
-    for (int k = -reach; k <= reach; ++k)
-      if (k) grown.logical_or_(near.roll(k, axis));
-    near = grown;
+    if (writable.size(axis) == 1) continue;
+    auto grown = writable.clone();
+    for (int k : {-1, 1}) grown.logical_or_(writable.roll(k, axis));
+    writable = grown;
   }
-  cpe_cells = near.logical_not();
+  cpe_cells = torch::zeros_like(writable);
+  int is = c->il(), ie = c->iu() + 1;
+  auto [below, above] = Exchange(&b).x1_neighbors();
+  int lo = below >= 0 ? is - 1 : is, hi = above >= 0 ? ie + 1 : ie;
+  auto slope = centroid_slope_stencil(c->x1v.slice(0, lo, hi));
+  if (slope.idx[0].defined()) {
+    auto touched = torch::zeros_like(writable.slice(-1, is, ie));
+    for (int k = 0; k < 3; ++k) {
+      auto rows =
+          slope.idx[k].narrow(0, is - lo, ie - is).to(writable.device()) + lo;
+      touched.logical_or_(writable.index_select(-1, rows));
+    }
+    cpe_cells.slice(-1, is, ie).copy_(touched.logical_not());
+  }
 }
 
 Tensor EBGravity::normalized(Tensor const& w, MeshBlockImpl const& b) const {
