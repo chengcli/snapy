@@ -16,8 +16,10 @@ test per promise:
   agnesi        over an Agnesi ridge the isothermal rest state stays at rest,
                 and a moving state conserves mass and E + PE + P (P the
                 corrected PE of the booked cells), covered cells untouched.
-  diagonal_mask E + PE + P also closes over a ramp whose small cut cells lie
-                diagonal to booked cells, within reach of redistribution.
+  diagonal_mask E + PE + P also closes where redistribution could reach a
+                booked slope input: a ramp whose small cut cells lie diagonal
+                to booked cells, and a cut row one row beyond the one-sided
+                slope at the reflecting top wall.
   multiblock    two blocks along x2 carry one flux on the shared face and
                 equal one block.
   seam_edge     the corrected-PE edge work at a booking-mask edge on an x2
@@ -330,6 +332,13 @@ def ramp_height(xx):
     return (600.0 + xx).clamp(-1000.0, 2000.0)
 
 
+def wall_height(xx):
+    """a flat floor at 2075 m under the reflecting top at 2400 m: the cut row
+    (fraction 1/4) can redistribute into the rows the top row's one-sided
+    slope reads"""
+    return torch.full_like(xx, 2075.0)
+
+
 def agnesi_run(cov, moving, steps=30, height=agnesi_height):
     block = make_block(deck(cov=cov))
     eb = height_geometry(block, height)
@@ -588,12 +597,15 @@ class EmbeddedFluxCovariance(unittest.TestCase):
         check_agnesi()
 
     def test_diagonal_mask(self):
-        # E + PE + P closes where a cut cell lies diagonal to a booked cell
-        err, _, untouched, _ = agnesi_run(True, True, height=ramp_height)
-        print(f"diagonal mask (ramp), term on: mass/E+PE+P drift "
-              f"{err[0]:.2e}/{err[1]:.2e}, covered untouched {untouched}")
-        self.assertLess(float(err[:2].max()), BUDGET)
-        self.assertTrue(untouched)
+        # E + PE + P closes where redistribution could reach a booked cell's
+        # slope inputs: a cut cell diagonal to it (ramp), or one row beyond
+        # the one-sided slope at a reflecting wall (wall)
+        for name, height in (("ramp", ramp_height), ("wall", wall_height)):
+            err, _, untouched, _ = agnesi_run(True, True, height=height)
+            print(f"diagonal mask ({name}), term on: mass/E+PE+P drift "
+                  f"{err[0]:.2e}/{err[1]:.2e}, covered untouched {untouched}")
+            self.assertLess(float(err[:2].max()), BUDGET, name)
+            self.assertTrue(untouched, name)
 
     def test_multiblock(self):
         check_multiblock()
