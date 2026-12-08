@@ -67,16 +67,18 @@ EBGravity::EBGravity(MeshBlockImpl const& b) {
     work_high[d] = inv * hi * (phi - pf.narrow(ax, 1, n));
   }
   force0.mul_(inv);
-  // #405: the corrected-PE work's x1 slope reads cells i - 1 .. i + 1; one
-  // more cell in every direction keeps redistribution next to a cut cell out
-  // of the cells it reads
-  auto bad = eb.flags.ne(0);
-  auto near = bad.clone();
+  // #405: the corrected-PE work's x1 slope reads cells i - 1 .. i + 1, and
+  // state redistribution writes within one cell of a cut cell, diagonals
+  // included. Dilating the irregular cells by that box (axis by axis, so the
+  // reaches compose) keeps every cell the slope reads out of its reach.
+  auto near = eb.flags.ne(0);
   for (int axis = 0; axis < 3; ++axis) {
-    if (bad.size(axis) == 1) continue;
-    int reach = axis == bad.dim() - 1 ? 2 : 1;
+    if (near.size(axis) == 1) continue;
+    int reach = axis == near.dim() - 1 ? 2 : 1;
+    auto grown = near.clone();
     for (int k = -reach; k <= reach; ++k)
-      if (k) near.logical_or_(bad.roll(k, axis));
+      if (k) grown.logical_or_(near.roll(k, axis));
+    near = grown;
   }
   cpe_cells = near.logical_not();
 }

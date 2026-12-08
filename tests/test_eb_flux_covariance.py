@@ -292,16 +292,31 @@ def check_raised_floor(steps=10):
     assert effect > 1.0e3 * ROUND, effect
 
 
-def cpe_cells(eb, margin=1):
+def cpe_cells(eb, block=None, margin=1,
+              bounds=((0.0, 2400.0), (-2400.0, 2400.0))):
     """cells whose corrected-PE work is booked: every cell of the 3-point x1
-    stencil, and its neighbours within margin, is regular fluid (flags 0)"""
-    bad = eb.flags.ne(0)
-    out = bad.clone()
+    stencil, and every cell within margin of it diagonals included (the reach
+    of state redistribution), is regular fluid (flags 0). With block, the
+    ghost layers at the domain's reflecting walls (bounds) are mirrored, as
+    set_embedded_boundary installs them"""
+    out = eb.flags.ne(0)
+    if block is not None:
+        co = block.options.coord()
+        for ax, lo, hi, (glo, ghi) in ((2, co.x1min(), co.x1max(), bounds[0]),
+                                       (1, co.x2min(), co.x2max(), bounds[1])):
+            n = out.size(ax)
+            if lo == glo:
+                out.narrow(ax, 0, NG).copy_(out.narrow(ax, NG, NG).flip(ax))
+            if hi == ghi:
+                out.narrow(ax, n - NG, NG).copy_(
+                    out.narrow(ax, n - 2 * NG, NG).flip(ax))
     for axis, reach in ((2, 1 + margin), (1, margin), (0, margin)):
-        if bad.size(axis) == 1:
+        if out.size(axis) == 1:
             continue
+        grown = out.clone()
         for k in range(-reach, reach + 1):
-            out |= bad.roll(k, axis)
+            grown |= out.roll(k, axis)
+        out = grown
     return ~out
 
 
@@ -336,7 +351,7 @@ def agnesi_run(cov, moving, steps=30, height=agnesi_height):
     covered[sl] = alpha == 0
     fields, _ = initialize(block, w)
     potential = torch.where(alpha > 0, -GRAV * zc[sl], 0.0)
-    booked = cpe_cells(eb)[sl]
+    booked = cpe_cells(eb, block)[sl]
     z1 = block.module("coord").buffer("x1v").cpu()
     dz = float(z1[NG + 1] - z1[NG])
 
@@ -429,7 +444,7 @@ def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
             x2 = float(b.buffer("coord.x2v").cpu()[NG])
             parts.setdefault(x2, []).append((x1, u[snapy.kIDN][sl], u[snapy.kIPR][sl],
                                              eb.volume_fraction[sl], eb.cell_centroid[0][sl],
-                                             cpe_cells(eb)[sl]))
+                                             cpe_cells(eb, b)[sl]))
         out = torch.zeros(2, dtype=torch.float64)
         for col in parts.values():
             col.sort(key=lambda c: c[0])
