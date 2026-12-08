@@ -1184,21 +1184,18 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
             pmb->pcoord->x1_face_difference(eg->total_mass(_flux1), area1) /
             volume1.slice(-1, is, ie);
         auto [below, above] = x1_neighbors();
-        torch::Tensor work;
-        if (below < 0 && above < 0) {
-          work = corrected_pe_work(drho, pmb->pcoord->x1f, pmb->pcoord->x1v, is,
-                                   ie, eg->g, X1Measure::plain, &_pe_work);
-        } else {
-          auto shape = drho.sizes().vec();
-          shape.back() = pmb->pcoord->x1v.size(0);
-          auto full = torch::zeros(shape, drho.options());
-          full.slice(-1, is, ie).copy_(drho);
-          Exchange(pmb).x1_rows({full}, 1, false, kTagGravityWork);
-          work = corrected_pe_work_seam(
-              full, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, eg->g,
-              X1Measure::plain, below >= 0, above >= 0, &_pe_work);
-        }
-        int seam_lo = below, seam_hi = above;  // for the lambdas below
+        bool seam_lo = below >= 0, seam_hi = above >= 0;
+        // corrected_pe_work, block-local or with the seam rows of tag
+        auto cpe = [&](std::vector<torch::Tensor> const& d, int tag) {
+          return corrected_pe_works(
+              d, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, eg->g,
+              X1Measure::plain, seam_lo, seam_hi,
+              [&](std::vector<torch::Tensor>& f) {
+                Exchange(pmb).x1_rows(f, 1, false, tag);
+              },
+              &_pe_work);
+        };
+        auto work = cpe({drho}, kTagGravityWork)[0];
         auto mask = eg->cpe_cells.to(work.device());
         auto keep = mask.slice(-1, is, ie);
         // the edge work (docs/derivations/405-embedded-corrected-pe-edge-
@@ -1224,27 +1221,13 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
           auto a = areas[k].to(work.options());
           auto q_lo = dt.value() * a.narrow(ax, 0, n) * g_lo / volume;
           auto q_hi = dt.value() * a.narrow(ax, 1, n) * g_hi / volume;
-          // across an x1 seam the slope of a seam cell is the centred one a
-          // single block takes, as for the x1 booking above: the
-          // neighbour's row of q one cell past the seam
-          if (seam_lo >= 0 || seam_hi >= 0) {
-            q_lo = q_lo.contiguous();
-            q_hi = q_hi.contiguous();
-            Exchange(pmb).x1_rows({q_lo, q_hi}, 1, false, kTagGravityEdge + k);
-          }
-          auto cpe = [&](torch::Tensor const& q) {
-            if (seam_lo < 0 && seam_hi < 0)
-              return corrected_pe_work(q.slice(-1, is, ie), pmb->pcoord->x1f,
-                                       pmb->pcoord->x1v, is, ie, eg->g,
-                                       X1Measure::plain, &_pe_work);
-            return corrected_pe_work_seam(
-                q, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, eg->g,
-                X1Measure::plain, seam_lo >= 0, seam_hi >= 0, &_pe_work);
-          };
+          // across an x1 seam the slope is the seam-centred one, as above
+          auto w = cpe({q_lo.slice(-1, is, ie), q_hi.slice(-1, is, ie)},
+                       kTagGravityEdge + k);
           auto off_lo = mask.roll(1, ax).logical_not().slice(-1, is, ie);
           auto off_hi = mask.roll(-1, ax).logical_not().slice(-1, is, ie);
-          work = work - torch::where(off_hi, cpe(q_hi), 0.) +
-                 torch::where(off_lo, cpe(q_lo), 0.);
+          work = work - torch::where(off_hi, w[1], 0.) +
+                 torch::where(off_lo, w[0], 0.);
         }
         balanced[IPR].slice(-1, is, ie) +=
             torch::where(keep, work.to(balanced.dtype()), 0.);
@@ -1357,23 +1340,16 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       // block edges keep the one-sided slope; a gravitating periodic x1
       // column has no single-valued potential (-g1 x1 jumps at the periodic
       // face), so the corrected PE is not defined there in any case
+      // x1 seam: the neighbour's drho one cell past it, so a seam cell
+      // takes the centred slope of one block (#303)
       auto [below, above] = x1_neighbors();
-      if (below < 0 && above < 0) {
-        face_gravity_work +=
-            corrected_pe_work(drho, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie,
-                              grav1, measure, &_pe_work);
-      } else {
-        // x1 seam: the neighbour's drho one cell past it, so a seam cell
-        // takes the centred slope of one block (#303)
-        auto shape = drho.sizes().vec();
-        shape.back() = pmb->pcoord->x1v.size(0);
-        auto full = torch::zeros(shape, drho.options());
-        full.slice(-1, is, ie).copy_(drho);
-        Exchange(pmb).x1_rows({full}, 1, false, kTagGravityWork);
-        face_gravity_work += corrected_pe_work_seam(
-            full, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, grav1, measure,
-            below >= 0, above >= 0, &_pe_work);
-      }
+      face_gravity_work += corrected_pe_works(
+          {drho}, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, grav1, measure,
+          below >= 0, above >= 0,
+          [&](std::vector<torch::Tensor>& f) {
+            Exchange(pmb).x1_rows(f, 1, false, kTagGravityWork);
+          },
+          &_pe_work)[0];
     }
 
     auto original_gravity_work = dt * w[IDN].slice(-1, is, ie) *
