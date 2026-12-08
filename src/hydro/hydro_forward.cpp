@@ -1179,25 +1179,24 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         int ie = pmb->pcoord->iu() + 1;
         auto area1 = pmb->pcoord->face_area1();
         auto volume1 = pmb->pcoord->cell_volume();
-        auto drho = -dt.value() *
-                    pmb->pcoord->x1_face_difference(eg->total_mass(_flux1),
-                                                    area1) /
-                    volume1.slice(-1, is, ie);
+        auto drho =
+            -dt.value() *
+            pmb->pcoord->x1_face_difference(eg->total_mass(_flux1), area1) /
+            volume1.slice(-1, is, ie);
         auto [below, above] = x1_neighbors();
         torch::Tensor work;
         if (below < 0 && above < 0) {
-          work = corrected_pe_work(drho, pmb->pcoord->x1f, pmb->pcoord->x1v,
-                                   is, ie, eg->g, X1Measure::plain, &_pe_work);
+          work = corrected_pe_work(drho, pmb->pcoord->x1f, pmb->pcoord->x1v, is,
+                                   ie, eg->g, X1Measure::plain, &_pe_work);
         } else {
           auto shape = drho.sizes().vec();
           shape.back() = pmb->pcoord->x1v.size(0);
           auto full = torch::zeros(shape, drho.options());
           full.slice(-1, is, ie).copy_(drho);
           Exchange(pmb).x1_rows({full}, 1, false, kTagGravityWork);
-          work = corrected_pe_work_seam(full, pmb->pcoord->x1f,
-                                        pmb->pcoord->x1v, is, ie, eg->g,
-                                        X1Measure::plain, below >= 0,
-                                        above >= 0, &_pe_work);
+          work = corrected_pe_work_seam(
+              full, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, eg->g,
+              X1Measure::plain, below >= 0, above >= 0, &_pe_work);
         }
         int seam_lo = below, seam_hi = above;  // for the lambdas below
         auto mask = eg->cpe_cells.to(work.device());
@@ -1208,8 +1207,8 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         // corrected_pe_work of q = dt A G / V through such a face books it
         // in the booked cell on its side; the mask is read one column into
         // the halo, so a seam books it once with the shared face flux.
-        auto volume = pmb->pcoord->cell_volume().reshape_as(mask).to(
-            work.options());
+        auto volume =
+            pmb->pcoord->cell_volume().reshape_as(mask).to(work.options());
         std::array<torch::Tensor, 2> lateral{_flux2, _flux3};
         std::array<torch::Tensor, 2> areas{pmb->pcoord->face_area2(),
                                            pmb->pcoord->face_area3()};
@@ -1238,10 +1237,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
               return corrected_pe_work(q.slice(-1, is, ie), pmb->pcoord->x1f,
                                        pmb->pcoord->x1v, is, ie, eg->g,
                                        X1Measure::plain, &_pe_work);
-            return corrected_pe_work_seam(q, pmb->pcoord->x1f, pmb->pcoord->x1v,
-                                          is, ie, eg->g, X1Measure::plain,
-                                          seam_lo >= 0, seam_hi >= 0,
-                                          &_pe_work);
+            return corrected_pe_work_seam(
+                q, pmb->pcoord->x1f, pmb->pcoord->x1v, is, ie, eg->g,
+                X1Measure::plain, seam_lo >= 0, seam_hi >= 0, &_pe_work);
           };
           auto off_lo = mask.roll(1, ax).logical_not().slice(-1, is, ie);
           auto off_hi = mask.roll(-1, ax).logical_not().slice(-1, is, ie);
