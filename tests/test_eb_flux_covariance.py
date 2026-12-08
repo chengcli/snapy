@@ -16,6 +16,8 @@ test per promise:
   agnesi        over an Agnesi ridge the isothermal rest state stays at rest,
                 and a moving state conserves mass and E + PE + P (P the
                 corrected PE of the booked cells), covered cells untouched.
+  diagonal_mask E + PE + P also closes over a ramp whose small cut cells lie
+                diagonal to booked cells, within reach of redistribution.
   multiblock    two blocks along x2 carry one flux on the shared face and
                 equal one block.
   seam_edge     the corrected-PE edge work at a booking-mask edge on an x2
@@ -307,9 +309,15 @@ def agnesi_height(xx):
     return 215.0 + 400.0 / (1.0 + (xx / 600.0) ** 2)
 
 
-def agnesi_run(cov, moving, steps=30):
+def ramp_height(xx):
+    """a 45-degree-in-cells ramp: small cut cells sit diagonal to booked cells,
+    so redistribution reaches cells next to a booked x1 slope"""
+    return (600.0 + xx).clamp(-1000.0, 2000.0)
+
+
+def agnesi_run(cov, moving, steps=30, height=agnesi_height):
     block = make_block(deck(cov=cov))
-    eb = height_geometry(block, agnesi_height)
+    eb = height_geometry(block, height)
     block.set_embedded_boundary(eb)
     sl = interior(block)[1:]
     alpha = eb.volume_fraction[sl]
@@ -563,6 +571,14 @@ class EmbeddedFluxCovariance(unittest.TestCase):
 
     def test_agnesi(self):
         check_agnesi()
+
+    def test_diagonal_mask(self):
+        # E + PE + P closes where a cut cell lies diagonal to a booked cell
+        err, _, untouched, _ = agnesi_run(True, True, height=ramp_height)
+        print(f"diagonal mask (ramp), term on: mass/E+PE+P drift "
+              f"{err[0]:.2e}/{err[1]:.2e}, covered untouched {untouched}")
+        self.assertLess(float(err[:2].max()), BUDGET)
+        self.assertTrue(untouched)
 
     def test_multiblock(self):
         check_multiblock()
