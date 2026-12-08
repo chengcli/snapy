@@ -59,11 +59,11 @@ to round-off, for any geometry-only mask. x3 faces are identical, with Δx₃ an
   | next to an x1 seam (centred, the neighbour's row) | i−1, i, i+1 | i−2 .. i+2, in the halo geometry |
 
   Redistribution then does not change any density that (1) reads, so transport is the only density change P sees.
-  - Two earlier versions missed part of this. An axial-only dilation missed cut cells on a diagonal: over a ramp, redistribution wrote to booked slope inputs and E + PE + P drifted 3.4e-9. A box dilation (x1 ±2) missed the fourth row from a physical x1 end, which the one-sided slope's reach needs: with a floor at 2075 m under the reflecting top, E + PE + P drifted 2.3e-8. `test_diagonal_mask` in `tests/test_eb_flux_covariance.py` covers both.
+  - Two earlier versions missed part of this. An axial-only dilation missed cut cells on a diagonal: over a ramp, redistribution wrote to booked slope inputs and E + PE + P drifted 3.4e-9. A box dilation (x1 ±2) missed the fourth row from a physical x1 end, which the one-sided slope's reach needs: with a floor at 2075 m under the reflecting top, E + PE + P drifted 2.3e-8. The ramp and wall cases of `test_conservation` in `tests/test_eb_flux_covariance.py` cover both.
 - **One-sided ends:** the x1 slope is one-sided at the physical x1 ends, exactly as in the regular path. (3) and (4) use the same S in every column, so the cancellation does not depend on it.
 - **x1 seams:** S in (1) is the slope of the whole column. At an internal x1 seam, a seam cell must therefore take the centred slope that one block takes, not a one-sided one. The x1 booking does this already (`corrected_pe_work_seam` on the density change, with the neighbour's row past the seam). The edge work (4) does the same with q±: their row past the seam is exchanged before the slope.
   - Before this was added, a mask edge crossing an x1 seam made two blocks differ from one by 1.0e-5, and E + PE + P drifted 1.1e-9.
-  - With it, both are exact (`seam_edge` in `tests/test_eb_flux_covariance.py`).
+  - With it, both are exact (`test_seams` in `tests/test_eb_flux_covariance.py`).
 
 ## What the onset checks verify, and what they do not
 The onset gate (CANOE-51) is the growth rate of a seeded convective roll with embedded gravity on a geometry with **no cut cells**, compared with the flat, geometry-free run with `flux-covariance: true`. The run is inviscid, with eps = 4e-3 over 150 time units, and the rate is a least-squares fit of log |amplitude| (seeded minus unseeded run) over the last half of the run, t = 75–150. Against the flat rate 0.03918 (nz 64), the pair gives +4.03% / +0.48% / +0.07% at nz 16 / 32 / 64. This shows that, without terrain, the embedded pair reproduces the regular scheme.

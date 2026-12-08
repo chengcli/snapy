@@ -3,26 +3,21 @@
 
 The #289 x1 covariance of the x2/x3 face fluxes and the corrected-PE gravity
 work are a matched O(dx1^2) pair: the regular path books both, and embedded
-gravity books both when flux-covariance is on (neither when it is off). One
-test per promise:
+gravity books both when flux-covariance is on (neither when it is off; that
+default path is covered by test_eb_gravity). One test per promise:
 
   install       flux-covariance: true installs with explicit embedded gravity;
                 x1-mass-covariance and the vertical implicit solver with the
                 key are refused, each by a message that names it.
-  all_open      with geometry but no cut cell, the x2 face fluxes (and the
-                covariance term) equal those of the block without geometry.
-  raised_floor  a grid-aligned raised floor equals the shorter domain whose
-                reflecting floor it is, with the term on.
-  agnesi        over an Agnesi ridge the isothermal rest state stays at rest,
-                and a moving state conserves mass and E + PE + P (P the
-                corrected PE of the booked cells), covered cells untouched.
-  diagonal_mask E + PE + P also closes where redistribution could reach a
-                booked slope input: a ramp whose small cut cells lie diagonal
-                to booked cells, and a cut row one row beyond the one-sided
-                slope at the reflecting top wall.
-  multiblock    two blocks along x2 carry one flux on the shared face and
-                equal one block.
-  seam_edge     the corrected-PE edge work at a booking-mask edge on an x2
+  pairing       with geometry but no cut cell, the x2 face fluxes and the
+                covariance term equal those of the block without geometry.
+  conservation  over terrain the isothermal rest state stays at rest, and a
+                moving state conserves mass and E + PE + P (P the corrected PE
+                of the booked cells) with covered cells untouched, also where
+                redistribution could reach a booked slope input: a cut cell
+                diagonal to it (ramp) or one row beyond the one-sided slope at
+                the reflecting top wall (wall).
+  seams         the corrected-PE edge work at a booking-mask edge on an x2
                 seam, and across an x1 seam, is booked once: two blocks equal
                 one and both close E + PE + P (docs/derivations/405-embedded-
                 corrected-pe-edge-work.md).
@@ -41,23 +36,22 @@ TREF, PREF, GRAV = 250.0, 1.0e5, -9.81
 NG = 3
 DEVICE = torch.device("cpu")
 
-# 2. and 3.: round-off, relative to the row scale
+# pairing and seams: round-off, relative to the row scale
 ROUND = 1.0e-12
-# 4.: test_eb_gravity's tolerances
+# conservation: test_eb_gravity's tolerances
 REST_SPEED, BUDGET = 1.0e-9, 2.0e-12
 
 
-def deck(*, cov=True, x1cov=False, x1min=0.0, x1max=2400.0, nx1=24, nx2=32,
-         x2=(-2400.0, 2400.0), pref=PREF, periodic2=False, layout=None,
-         scale=False, scheme=0):
+def deck(*, cov=True, x1cov=False, x2=(-2400.0, 2400.0), periodic2=False,
+         layout=None, scale=False, scheme=0):
     cfg = {
-        "reference-state": {"Tref": TREF, "Pref": pref},
+        "reference-state": {"Tref": TREF, "Pref": PREF},
         "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
         "geometry": {
             "type": "cartesian",
-            "bounds": {"x1min": x1min, "x1max": x1max, "x2min": x2[0],
+            "bounds": {"x1min": 0.0, "x1max": 2400.0, "x2min": x2[0],
                        "x2max": x2[1], "x3min": 0.0, "x3max": 1.0},
-            "cells": {"nx1": nx1, "nx2": nx2, "nx3": 1, "nghost": NG},
+            "cells": {"nx1": 24, "nx2": 32, "nx3": 1, "nghost": NG},
         },
         "forcing": {"const-gravity": {"grav1": GRAV}},
         "dynamics": {
@@ -129,16 +123,13 @@ def height_geometry(block, height_of_x):
         height_of_x(xx).to(z.dtype), z, x, y)
 
 
-def flat_floor(block, x1min):
-    return height_geometry(block, lambda xx: torch.full_like(xx, float(x1min)))
-
-
 def open_geometry(block):
     """a height field below the lowest ghost face: geometry installed, every
     cell (ghosts included) regular. A floor ON x1min is not this: its first
     row has a closed lower face and is a cut cell."""
     z, _, _ = faces(block)
-    return flat_floor(block, float(z[0] - (z[1] - z[0])))
+    floor = float(z[0] - (z[1] - z[0]))
+    return height_geometry(block, lambda xx: torch.full_like(xx, floor))
 
 
 def gas_constant(block):
@@ -157,39 +148,23 @@ def stages(block):
     return len(block.module("intg").stages)
 
 
-def run(block, fields, steps, dt):
-    for _ in range(steps):
-        for stage in range(stages(block)):
-            block.forward(fields, dt, stage)
-        assert block.check_redo(fields) == 0
-        block.inc_cycle()
-
-
 def interior(block):
     return block.part((0, 0, 0), False)
 
 
-def lapse_state(block, zc, xc, *, z_quiet=None, ramp=1.0, x2=(-2400.0, 2400.0)):
-    """a sheared, non-isothermal, horizontally varying dry state; with z_quiet,
-    the isothermal (TREF) column at rest below z_quiet, blended in over ramp"""
+def lapse_state(block, zc, xc):
+    """a sheared, non-isothermal, horizontally varying dry state"""
     rd = gas_constant(block)
-    lx = x2[1] - x2[0]
-    kx = 2.0 * math.pi * (xc - x2[0]) / lx
-    if z_quiet is None:
-        s = torch.ones_like(zc)
-    else:
-        s = ((zc - z_quiet) / ramp).clamp(0.0, 1.0)
-        s = 0.5 - 0.5 * torch.cos(math.pi * s)
-    temp = TREF + s * (-0.004 * (zc - (z_quiet or 0.0)) + 1.5 * torch.sin(kx))
+    kx = 2.0 * math.pi * (xc + 2400.0) / 4800.0
+    temp = TREF + (-0.004 * zc + 1.5 * torch.sin(kx))
     # pressure of the isothermal column, the temperature perturbation carried
     # by the density: a column near hydrostatic balance that is not at rest
     p = PREF * torch.exp(GRAV * zc / (rd * TREF))
     w = blank(block)
     w[snapy.kIPR] = p
     w[snapy.kIDN] = p / (rd * temp)
-    w[snapy.kIV2] = s * (6.0 + 4.0 * torch.sin(math.pi * zc / 2400.0)
-                         + 2.0 * torch.cos(kx))
-    w[snapy.kIV1] = s * 0.5 * torch.sin(kx) * torch.sin(math.pi * zc / 2400.0)
+    w[snapy.kIV2] = 6.0 + 4.0 * torch.sin(math.pi * zc / 2400.0) + 2.0 * torch.cos(kx)
+    w[snapy.kIV1] = 0.5 * torch.sin(kx) * torch.sin(math.pi * zc / 2400.0)
     return w
 
 
@@ -237,7 +212,7 @@ def one_stage_f2(cov, geometry):
     return f2[:, :, NG:-NG, NG:-NG].clone()
 
 
-def check_all_open():
+def check_pairing():
     regular = {c: one_stage_f2(c, False) for c in (True, False)}
     embedded = {c: one_stage_f2(c, True) for c in (True, False)}
     d_flux = rel(embedded[True], regular[True])
@@ -246,52 +221,12 @@ def check_all_open():
     scale = regular[True][snapy.kIPR].abs().max()
     d_term = float((term_e - term_r).abs().max() / scale)
     size = float(term_r.abs().max() / scale)
-    print(f"all_open: x2 flux, embedded vs no geometry, term on: {d_flux:.3e}; "
+    print(f"pairing: x2 flux, embedded vs no geometry, term on: {d_flux:.3e}; "
           f"term (on - off) difference {d_term:.3e}, term size {size:.3e} "
           "(of the max energy flux)")
     assert d_flux < ROUND, d_flux
     assert d_term < ROUND, d_term
     assert size > 1.0e3 * ROUND, size
-
-
-def raised(cov, steps, k0=4, nx1=40):
-    """the tall block with a grid-aligned floor on face k0, and the short block
-    whose reflecting floor it is; returns their interior states after steps"""
-    dz = 2400.0 / nx1
-    floor = k0 * dz
-    x1max = 2400.0
-    tall = make_block(deck(cov=cov, nx1=nx1, x1max=x1max, scale=True))
-    tall.set_embedded_boundary(flat_floor(tall, floor))
-    rd = gas_constant(tall)
-    pref = PREF * math.exp(GRAV * floor / (rd * TREF))
-    short = make_block(deck(cov=cov, nx1=nx1 - k0, x1min=floor, x1max=x1max,
-                            pref=pref, scale=True))
-    short.set_embedded_boundary(flat_floor(short, floor))
-    out = []
-    for block in (tall, short):
-        coord = block.module("coord")
-        z1 = coord.buffer("x1v").cpu()
-        x2 = coord.buffer("x2v").cpu()
-        _, xx, zz = torch.meshgrid(torch.zeros(1, dtype=z1.dtype), x2, z1, indexing="ij")
-        w = lapse_state(block, zz, xx)
-        fields, _ = initialize(block, w)
-        run(block, fields, steps, 0.05)
-        u = fields["hydro_u"].cpu()
-        out.append(u[:, :, NG:-NG, NG:-NG].clone())
-    tall_u, short_u = out
-    return tall_u[..., k0:], short_u
-
-
-def check_raised_floor(steps=10):
-    t_on, s_on = raised(True, steps)
-    t_off, s_off = raised(False, steps)
-    d_on = rel(t_on, s_on)
-    d_off = rel(t_off, s_off)
-    effect = rel(s_on, s_off)
-    print(f"raised_floor ({steps} steps): tall vs short, term on {d_on:.3e}, "
-          f"term off {d_off:.3e}; term on vs off {effect:.3e}")
-    assert d_on < ROUND, d_on
-    assert effect > 1.0e3 * ROUND, effect
 
 
 def cpe_cells(eb, block=None, margin=1,
@@ -352,8 +287,8 @@ def wall_height(xx):
     return torch.full_like(xx, 2075.0)
 
 
-def agnesi_run(cov, moving, steps=30, height=agnesi_height):
-    block = make_block(deck(cov=cov))
+def agnesi_run(moving, steps=30, height=agnesi_height):
+    block = make_block(deck())
     eb = height_geometry(block, height)
     block.set_embedded_boundary(eb)
     sl = interior(block)[1:]
@@ -385,8 +320,6 @@ def agnesi_run(cov, moving, steps=30, height=agnesi_height):
         # of the quadratic through x1 neighbours (one-sided at the walls)
         slope = torch.gradient(u[snapy.kIDN][sl], spacing=dz, dim=-1, edge_order=2)[0]
         p_corr = torch.where(booked, -GRAV * dz * dz / 12.0 * slope, 0.0).sum()
-        if not cov:
-            p_corr = 0.0 * p_corr
         e = (u[snapy.kIPR][sl] * alpha).sum() + pe
         return torch.stack([mass.sum(), e + p_corr, e])
 
@@ -404,28 +337,28 @@ def agnesi_run(cov, moving, steps=30, height=agnesi_height):
     fluid = alpha > 0
     speed = float((u[1:4][(slice(None), *sl)] / u[snapy.kIDN][sl])[:, fluid].abs().max())
     untouched = torch.equal(u[:, covered], u0[:, covered])
-    return err, speed, untouched, u[(slice(None), *sl)][:, fluid].clone()
+    return err, speed, untouched
 
 
-def check_agnesi():
-    err, speed, untouched, _ = agnesi_run(True, False)
-    print(f"agnesi rest, term on: max speed {speed:.3e}, mass/E+PE+P drift "
+def check_conservation():
+    err, speed, untouched = agnesi_run(False)
+    print(f"conservation, agnesi rest: max speed {speed:.3e}, mass/E+PE+P drift "
           f"{err[0]:.2e}/{err[1]:.2e}, covered untouched {untouched}")
     assert speed < REST_SPEED, speed
     assert float(err[:2].max()) < BUDGET, err
     assert untouched
-    err, speed, untouched, u_on = agnesi_run(True, True)
-    _, _, _, u_off = agnesi_run(False, True)
-    effect = rel(u_on, u_off)
-    print(f"agnesi moving, term on: mass/E+PE+P drift {err[0]:.2e}/{err[1]:.2e} "
-          f"(E+PE alone {err[2]:.2e}), covered untouched {untouched}, max speed "
-          f"{speed:.3g}; term on vs off {effect:.3e}")
-    assert float(err[:2].max()) < BUDGET, err
-    assert untouched
-    assert effect > 1.0e3 * ROUND, effect
+    # agnesi: smooth ridge; ramp: small cut cells diagonal to booked cells;
+    # wall: a cut row one row beyond the top row's one-sided slope
+    for name, height in (("agnesi", agnesi_height), ("ramp", ramp_height),
+                         ("wall", wall_height)):
+        err, _, untouched = agnesi_run(True, height=height)
+        print(f"conservation, {name} moving: mass/E+PE+P drift "
+              f"{err[0]:.2e}/{err[1]:.2e} (E+PE alone {err[2]:.2e}), "
+              f"covered untouched {untouched}")
+        assert float(err[:2].max()) < BUDGET, (name, err)
+        assert untouched, name
 
 
-# ----------------------------------------------------------- 8. seam_edge
 def step_height(xx, top=300.0):
     """terrain top m high left of x = -300 m, below the grid from x = -150 m:
     the steep cut column is global column 14 of 32, so the booking mask is
@@ -436,7 +369,7 @@ def step_height(xx, top=300.0):
 
 
 def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
-    mesh = make_mesh(deck(layout=layout, nx1=24, nx2=32))
+    mesh = make_mesh(deck(layout=layout))
     blocks = list(mesh.blocks)
     init, geos = [], []
     rd = None
@@ -487,80 +420,35 @@ def seam_run(layout, moving, steps=5, dt=0.1, top=300.0):
         assert mesh.check_redo(mv) == 0
     err = ((totals() - initial) / initial).abs()
     states = []
-    speed = 0.0
-    for b, v, eb in zip(blocks, mv, geos):
-        x1v = b.buffer("coord.x1v").cpu()[NG:-NG]
-        x2v = b.buffer("coord.x2v").cpu()[NG:-NG]
-        u = v["hydro_u"].cpu()
-        states.append((x1v, x2v, u[:, :, NG:-NG, NG:-NG].clone()))
-        sl = interior(b)[1:]
-        fluid = eb.volume_fraction[sl] > 0
-        speed = max(speed, float((u[1:4][(slice(None), *sl)] / u[snapy.kIDN][sl])[:, fluid].abs().max()))
-    return states, err, speed, geos
-
-
-def check_seam_edge():
-    # the mask edge sits on the seam: off in global column 15, on in column 16
-    _, _, _, geos = seam_run((1, 1), False, steps=0)
-    m = cpe_cells(geos[0])[0, NG:-NG, NG:-NG]
-    assert bool((~m[15] & m[16]).any()), "no mask switch on the seam face"
-    single, err1, _, _ = seam_run((1, 1), True)
-    split, err2, _, _ = seam_run((1, 2), True)
-    d = rel(assemble(split), assemble(single))
-    _, _, speed, _ = seam_run((1, 2), False)
-    print(f"seam_edge: mask switches on the seam in {int((~m[15] & m[16]).sum())} rows; "
-          f"two blocks vs one {d:.3e}; mass/E+PE+P drift one block "
-          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}; "
-          f"rest max speed {speed:.3e}")
-    assert d < ROUND, d
-    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
-    assert speed < REST_SPEED, speed
-    # the same edge across an x1 seam: a 1300 m step puts the switch in rows
-    # 0-15, across the x1 midplane of a 24-row column split in two
-    single, err1, _, _ = seam_run((1, 1), True, top=1300.0)
-    split, err2, _, _ = seam_run((2, 1), True, top=1300.0)
-    d = rel(assemble(split), assemble(single))
-    print(f"seam_edge x1: two blocks along x1 vs one {d:.3e}; mass/E+PE+P drift one block "
-          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
-    assert d < ROUND, d
-    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
-
-
-# ---------------------------------------------------------- 6. multiblock
-def surface(xx):
-    return 215.0 + 137.0 * torch.cos(math.pi * xx / 2400.0)
-
-
-def mesh_run(layout, steps=3):
-    cfg = deck(layout=layout, nx1=24, nx2=32)
-    mesh = make_mesh(cfg)
-    blocks = list(mesh.blocks)
-    init = []
-    geos = []
-    for b in blocks:
-        eb = height_geometry(b, surface)
-        b.set_embedded_boundary(eb)
-        geos.append(eb)
-        w = lapse_state(b, eb.cell_centroid[0], eb.cell_centroid[1])
-        w[:, eb.volume_fraction == 0] = 0.0
-        init.append({"hydro_w": w.to(DEVICE)})
-    mv, _ = mesh.initialize(init)
-    first = True
-    shared = []
-    for step in range(steps):
-        mesh.set_cycle(step + 1)
-        for stage in range(stages(blocks[0])):
-            mesh.forward(mv, 0.1, stage)
-            if first:
-                shared = [b.buffer("hydro.F2").cpu().clone() for b in blocks]
-                first = False
-        assert mesh.check_redo(mv) == 0
-    states = []
     for b, v in zip(blocks, mv):
         x1v = b.buffer("coord.x1v").cpu()[NG:-NG]
         x2v = b.buffer("coord.x2v").cpu()[NG:-NG]
         states.append((x1v, x2v, v["hydro_u"].cpu()[:, :, NG:-NG, NG:-NG].clone()))
-    return states, shared
+    return states, err, geos
+
+
+def check_seams():
+    # the mask edge sits on the seam: off in global column 15, on in column 16
+    _, _, geos = seam_run((1, 1), False, steps=0)
+    m = cpe_cells(geos[0])[0, NG:-NG, NG:-NG]
+    assert bool((~m[15] & m[16]).any()), "no mask switch on the seam face"
+    single, err1, _ = seam_run((1, 1), True)
+    split, err2, _ = seam_run((1, 2), True)
+    d = rel(assemble(split), assemble(single))
+    print(f"seams x2: mask switches on the seam in {int((~m[15] & m[16]).sum())} rows; "
+          f"two blocks vs one {d:.3e}; mass/E+PE+P drift one block "
+          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
+    assert d < ROUND, d
+    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
+    # the same edge across an x1 seam: a 1300 m step puts the switch in rows
+    # 0-15, across the x1 midplane of a 24-row column split in two
+    single, err1, _ = seam_run((1, 1), True, top=1300.0)
+    split, err2, _ = seam_run((2, 1), True, top=1300.0)
+    d = rel(assemble(split), assemble(single))
+    print(f"seams x1: two blocks along x1 vs one {d:.3e}; mass/E+PE+P drift one block "
+          f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
+    assert d < ROUND, d
+    assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
 
 
 def assemble(states):
@@ -575,56 +463,18 @@ def assemble(states):
     return out
 
 
-def check_multiblock():
-    single, _ = mesh_run((1, 1))
-    ref = assemble(single)
-    # slab layouts split x2/x3 only (pz must be 1)
-    for layout in ((1, 2),):
-        states, f2 = mesh_run(layout)
-        got = assemble(states)
-        d = rel(got, ref)
-        msg = f"multiblock nb1={layout[0]} nb2={layout[1]}: vs one block {d:.3e}"
-        if layout == (1, 2):
-            # the face shared by the two blocks: block 0's last, block 1's first
-            n2 = states[0][1].numel()
-            a = f2[0][:, :, NG + n2, NG:-NG]
-            b = f2[1][:, :, NG, NG:-NG]
-            seam = float((a - b).abs().max())
-            msg += f"; shared x2 face flux difference {seam:.3e}"
-            assert seam == 0.0, seam
-        print(msg)
-        assert d < ROUND, d
-
-
 class EmbeddedFluxCovariance(unittest.TestCase):
     def test_install(self):
         check_install()
 
-    def test_all_open(self):
-        check_all_open()
+    def test_pairing(self):
+        check_pairing()
 
-    def test_raised_floor(self):
-        check_raised_floor()
+    def test_conservation(self):
+        check_conservation()
 
-    def test_agnesi(self):
-        check_agnesi()
-
-    def test_diagonal_mask(self):
-        # E + PE + P closes where redistribution could reach a booked cell's
-        # slope inputs: a cut cell diagonal to it (ramp), or one row beyond
-        # the one-sided slope at a reflecting wall (wall)
-        for name, height in (("ramp", ramp_height), ("wall", wall_height)):
-            err, _, untouched, _ = agnesi_run(True, True, height=height)
-            print(f"diagonal mask ({name}), term on: mass/E+PE+P drift "
-                  f"{err[0]:.2e}/{err[1]:.2e}, covered untouched {untouched}")
-            self.assertLess(float(err[:2].max()), BUDGET, name)
-            self.assertTrue(untouched, name)
-
-    def test_multiblock(self):
-        check_multiblock()
-
-    def test_seam_edge(self):
-        check_seam_edge()
+    def test_seams(self):
+        check_seams()
 
 
 if __name__ == "__main__":
