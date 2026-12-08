@@ -704,7 +704,7 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   // the stage weight it reads by index, and the last-stage work keys off
   // stages.size(). rk1 (euler) is refused, named, until a test covers it
   static std::set<std::string> const capture_integrators = {"rk2", "rk3",
-                                                             "rk3s4"};
+                                                            "rk3s4"};
   auto const& integrator = op->intg()->type();
   if (!capture_integrators.count(integrator))
     why.push_back("integration type is " + integrator +
