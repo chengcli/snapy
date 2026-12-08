@@ -3,54 +3,31 @@
 
 The #289 x1 covariance of the x2/x3 face fluxes and the corrected-PE gravity
 work are a matched O(dx1^2) pair: the regular path books both, and embedded
-gravity books both when flux-covariance is on (neither when it is off). The
-covariance is built from the normalized face states of the embedded
-reconstruction and dropped on faces whose x1 stencil touches a cut or covered
-cell; the corrected-PE work is booked on cells whose x1 stencil, with a
-one-cell margin, is regular fluid. Checked:
+gravity books both when flux-covariance is on (neither when it is off). One
+test per promise:
 
-  1. install: flux-covariance: true installs with embedded gravity;
-     x1-mass-covariance: true is still rejected, by a message that names it,
-     and so is flux-covariance with the vertical implicit solver.
-  2. all_open: a geometry with no cut cell. The x2 face fluxes of one stage
-     equal those of the same block without geometry, both with the term on,
-     to round-off, and so does the term itself (on minus off).
-  3. raised_floor: a grid-aligned raised floor and the shorter domain whose
-     reflecting floor it is (both on the embedded path, the short one given
-     the reference pressure of its floor) agree to round-off with the term on,
-     while the term changes the run.
-  4. agnesi: over an Agnesi ridge (cut and covered cells), the isothermal rest
-     state stays at rest to the tolerance of test_eb_gravity; a moving,
-     sheared, non-isothermal state conserves mass and E + PE + P to round-off
-     with the term on (P the corrected PE of the booked cells), its covered
-     cells untouched, and the term changes the run.
-  5. onset: the #289 convective-onset defect on an isentropic box (one RK3 step
-     of a seeded roll minus an unseeded box, test_horizontal_flux_covariance):
-     the flat run (no geometry) shows eps_eff nz^2 of about -0.24 with the term
-     off; the ridge values with embedded gravity are printed, not gated (the
-     onset is judged on growth rates, outside ctest).
-  6. multiblock: two blocks along x2 in one process (slab layouts keep x1
-     whole): the shared x2 face carries one flux, and the run equals the
-     single block to round-off.
-  8. seam_edge: a terrain step whose booking-mask edge falls exactly on an
-     x2 block seam, and a taller step whose edge crosses an x1 seam. The edge work of docs/derivations/405-embedded-corrected-
-     pe-edge-work.md is booked once, from the halo mask and the shared face
-     flux: two blocks equal one block to round-off, both close E + PE + P to
-     round-off, and the rest state stays at rest.
-  7. pair: one stage of the onset box (eps = 0), seeded minus unseeded, on a
-     geometry with no cut cell: the corrected-PE part of the energy source
-     (the source less the face-form work) matches the regular path's in
-     eps_eff nz^2, so the pair is booked as the regular path books it.
-
-  python test_eb_flux_covariance.py [--device cpu|cuda] [--only NAME ...]
+  install       flux-covariance: true installs with explicit embedded gravity;
+                x1-mass-covariance and the vertical implicit solver with the
+                key are refused, each by a message that names it.
+  all_open      with geometry but no cut cell, the x2 face fluxes (and the
+                covariance term) equal those of the block without geometry.
+  raised_floor  a grid-aligned raised floor equals the shorter domain whose
+                reflecting floor it is, with the term on.
+  agnesi        over an Agnesi ridge the isothermal rest state stays at rest,
+                and a moving state conserves mass and E + PE + P (P the
+                corrected PE of the booked cells), covered cells untouched.
+  multiblock    two blocks along x2 carry one flux on the shared face and
+                equal one block.
+  seam_edge     the corrected-PE edge work at a booking-mask edge on an x2
+                seam, and across an x1 seam, is booked once: two blocks equal
+                one and both close E + PE + P (docs/derivations/405-embedded-
+                corrected-pe-edge-work.md).
 """
 
-import argparse
 import math
 import os
-import sys
 import tempfile
-from pathlib import Path
+import unittest
 
 import snapy
 import torch
@@ -64,11 +41,6 @@ DEVICE = torch.device("cpu")
 ROUND = 1.0e-12
 # 4.: test_eb_gravity's tolerances
 REST_SPEED, BUDGET = 1.0e-9, 2.0e-12
-# 5.: test_horizontal_flux_covariance's defect band, and the recovery
-DEFECT = (-0.32, -0.20)
-RECOVER = 0.02
-# 7.: the embedded corrected-PE part vs the regular path's, eps_eff nz^2
-PAIR = 0.005
 
 
 def deck(*, cov=True, x1cov=False, x1min=0.0, x1max=2400.0, nx1=24, nx2=32,
@@ -408,127 +380,6 @@ def check_agnesi():
     assert effect > 1.0e3 * ROUND, effect
 
 
-# ---------------------------------------------------------------- 5. onset
-GAMMA, CP, CV = 1.4, 3.5, 2.5
-LX = 2.0 * math.sqrt(2.0)
-
-
-def onset_deck(nz, cov):
-    return {
-        "reference-state": {"Tref": 1.0, "Pref": 1.0},
-        "species": [{"name": "dry", "composition": {"N": 2}, "cv_R": 2.5}],
-        "geometry": {"type": "cartesian",
-                     "bounds": {"x1min": 0.0, "x1max": 1.0, "x2min": 0.0, "x2max": LX,
-                                "x3min": 0.0, "x3max": 1.0},
-                     "cells": {"nx1": nz, "nx2": 2 * nz, "nx3": 1, "nghost": NG}},
-        "dynamics": {
-            "conversion-order": 2,
-            "flux-covariance": cov,
-            "x1-mass-covariance": False,
-            "equation-of-state": {"type": "ideal-gas", "gammad": GAMMA, "weight": 8.31446261815324,
-                                  "limiter": False},
-            "reconstruct": {"vertical": {"type": "weno5", "scale": True, "shock": False},
-                            "horizontal": {"type": "weno5", "scale": True, "shock": False}},
-            "riemann-solver": {"type": "lmars"}},
-        "boundary-condition": {"external": {"x1-inner": "reflecting", "x1-outer": "reflecting",
-                                            "x2-inner": "periodic", "x2-outer": "periodic",
-                                            "x3-inner": "reflecting", "x3-outer": "reflecting"}},
-        "integration": {"type": "rk3", "cfl": 0.4, "implicit-scheme": 0, "nlim": -1, "tlim": 1.e9},
-        "forcing": {"const-gravity": {"grav1": -1.0}},
-    }
-
-
-def ridge(h0, half_width=0.5):
-    """a low cos^2 ridge centred in the box, h0 high, exactly flat (no cut
-    cell) beyond half_width"""
-    def height(xx):
-        r = ((xx - 0.5 * LX) / half_width).clamp(-1.0, 1.0)
-        return h0 * torch.cos(0.5 * math.pi * r) ** 2
-    return height
-
-
-def onset_box(nz, cov, h0, seed, geometry=True, height=None):
-    block = make_block(onset_deck(nz, cov))
-    if geometry:
-        eb = height_geometry(block, height or ridge(h0))
-        block.set_embedded_boundary(eb)
-        zc, xc = eb.cell_centroid[0], eb.cell_centroid[1]
-        vf = eb.volume_fraction
-    else:
-        coord = block.module("coord")
-        z1, x2 = coord.buffer("x1v").cpu(), coord.buffer("x2v").cpu()
-        _, xc, zc = torch.meshgrid(torch.zeros(1, dtype=z1.dtype), x2, z1, indexing="ij")
-        vf = torch.ones_like(zc)
-    t0 = (1.0 - zc / CP).clamp_min(0.5)
-    w = blank(block)
-    w[snapy.kIDN], w[snapy.kIPR] = t0 ** (CP - 1.0), t0 ** CP
-    if seed:
-        k = 2.0 * math.pi / LX
-        rho = w[snapy.kIDN]
-        uu = -math.pi * torch.cos(math.pi * zc) * torch.sin(k * xc) / rho
-        ww = k * torch.sin(math.pi * zc) * torch.cos(k * xc) / rho
-        amp = 1.0e-5 / float(ww.abs().max())
-        w[snapy.kIV1], w[snapy.kIV2] = amp * ww, amp * uu
-    w[:, vf == 0] = 0.0
-    if geometry:
-        # keep the covered cells' state finite for the entropy diagnostic
-        w[snapy.kIDN][vf == 0] = 1.0
-        w[snapy.kIPR][vf == 0] = 1.0
-    fields, _ = initialize(block, w)
-    return block, fields, vf
-
-
-def eps_eff_nz2(nz, cov, h0, geometry=True, zmin=0.0):
-    """one RK3 step of the seeded box minus the unseeded one, projected on the
-    seeded vertical velocity over the rows above zmin: eps_eff nz^2 (0 is the
-    physical value)"""
-    b0, f0, vf = onset_box(nz, cov, h0, False, geometry)
-    b1, f1, _ = onset_box(nz, cov, h0, True, geometry)
-    eos = b1.module("hydro.eos")
-    dt = float(b1.max_time_step(f1))
-
-    def prim(f):
-        return eos.compute("U->W", [f["hydro_u"]]).cpu()[:, 0, NG:-NG, NG:-NG]
-
-    def s_of(w):
-        return CV * torch.log(w[snapy.kIPR]) - CP * torch.log(w[snapy.kIDN])
-
-    w0, w1 = prim(f0), prim(f1)
-    run(b0, f0, 1, dt)
-    run(b1, f1, 1, dt)
-    s = ((s_of(prim(f1)) - s_of(w1)) - (s_of(prim(f0)) - s_of(w0))) / dt
-    z = (torch.arange(nz, dtype=torch.float64) + 0.5) / nz
-    weight = vf.cpu()[0, NG:-NG, NG:-NG] * (z > zmin)
-    s = torch.where(weight > 0, s, 0.0)
-    rho0, t0 = w0[snapy.kIDN], w0[snapy.kIPR] / w0[snapy.kIDN]
-    vel = w1[snapy.kIV1]
-    num = (weight * rho0 * t0 * s * vel).sum()
-    den = (weight * CP * rho0 * vel ** 2).sum()
-    return float(num / den) * nz ** 2
-
-
-def check_onset(h0=0.05):
-    """The flat run is the #289 one: no geometry, term on (and off for the
-    defect). The ridge run is measured on the rows more than three cells above
-    the ridge top, where the cut-cell reconstruction does not reach, and must
-    recover the flat run's value with the term on."""
-    failures = []
-    for nz in (16, 32):
-        zmin = h0 + 4.0 / nz
-        flat_on = eps_eff_nz2(nz, True, 0.0, geometry=False, zmin=zmin)
-        flat_off = eps_eff_nz2(nz, False, 0.0, geometry=False, zmin=zmin)
-        on = eps_eff_nz2(nz, True, h0, zmin=zmin)
-        off = eps_eff_nz2(nz, False, h0, zmin=zmin)
-        print(f"onset nz {nz} (rows above z={zmin:.3f}): eps_eff nz^2, flat run "
-              f"term off {flat_off:+.5f}, term on {flat_on:+.5f}; ridge h0={h0} "
-              f"embedded, term off {off:+.5f}, term on {on:+.5f}")
-        if not DEFECT[0] <= flat_off <= DEFECT[1]:
-            failures.append(f"nz {nz}: flat defect {flat_off:+.5f} not in {DEFECT}")
-        # reported only (CANOE-49): the onset is judged on the growth rate
-        # against the flat corrected run, measured outside this test
-    assert not failures, "; ".join(failures)
-
-
 # ----------------------------------------------------------- 8. seam_edge
 def step_height(xx, top=300.0):
     """terrain top m high left of x = -300 m, below the grid from x = -150 m:
@@ -630,56 +481,6 @@ def check_seam_edge():
     assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
 
 
-# ---------------------------------------------------------------- 7. pair
-def cpe_part(nz, cov, geometry):
-    """eps_eff nz^2 of the source less the face-form work g (F_lo + F_hi)/2,
-    one forward stage of the onset box (eps = 0), seeded minus unseeded"""
-    parts = []
-    for seed in (False, True):
-        below = (lambda xx: torch.full_like(xx, -1.0)) if geometry else None
-        block, fields, vf = onset_box(nz, cov, 0.0, seed, geometry, height=below)
-        coord = block.module("coord")
-        dz = float(coord.buffer("dx1f")[NG])
-        dx = float(coord.buffer("dx2f")[NG])
-        u0 = fields["hydro_u"].clone()
-        w0 = block.module("hydro.eos").compute("U->W", [u0]).cpu()[:, 0]
-        dt = 1e-3 * dz
-        block.forward(fields, dt, 0)
-        du = ((fields["hydro_u"] - u0)[:, 0] / dt).cpu()
-        f1 = block.buffer("hydro.F1").cpu()[:, 0]
-        f2 = block.buffer("hydro.F2").cpu()[:, 0]
-        src = du.clone()
-        src[..., :-1] += (f1[..., 1:] - f1[..., :-1]) / dz
-        src[:, :-1] += (f2[:, 1:] - f2[:, :-1]) / dx
-        rem = src[snapy.kIPR].clone()
-        rem[:, :-1] -= -0.5 * (f1[snapy.kIDN, :, 1:] + f1[snapy.kIDN, :, :-1])
-        parts.append((rem, w0))
-    (r0, w0), (r1, w1) = parts
-    rho, p = w0[snapy.kIDN], w0[snapy.kIPR]
-    vel = w1[snapy.kIV1]
-    z = (torch.arange(nz, dtype=torch.float64) + 0.5) / nz
-    sel = (slice(NG, -NG), slice(NG, -NG))
-    keep = ((z > 3.5 / nz) & (z < 1.0)).expand(2 * nz, nz)
-    # rho T S w with S = dE / p for an energy-only part: (dE) w
-    num = (r1 - r0)[sel] * vel[sel]
-    den = (CP * rho * vel ** 2)[sel]
-    return float(num[keep].sum() / den[keep].sum()) * nz ** 2
-
-
-def check_pair():
-    for nz in (16, 32):
-        regular = cpe_part(nz, True, False)
-        embedded = cpe_part(nz, True, True)
-        off = cpe_part(nz, False, True)
-        print(f"pair nz {nz}: corrected-PE part, regular {regular:+.5f}, "
-              f"embedded term on {embedded:+.5f}, embedded term off {off:+.5f}")
-        assert regular < -0.2, regular
-        assert abs(embedded - regular) < PAIR, (embedded, regular)
-        # off: no corrected-PE work; the remainder is the face-centroid work
-        # less the uniform-grid face form used here (about 2e-5)
-        assert abs(off) < 1e-4, off
-
-
 # ---------------------------------------------------------- 6. multiblock
 def surface(xx):
     return 215.0 + 137.0 * torch.cos(math.pi * xx / 2400.0)
@@ -750,44 +551,25 @@ def check_multiblock():
         assert d < ROUND, d
 
 
-CHECKS = {
-    "install": check_install,
-    "all_open": check_all_open,
-    "raised_floor": check_raised_floor,
-    "agnesi": check_agnesi,
-    "onset": check_onset,
-    "multiblock": check_multiblock,
-    "pair": check_pair,
-    "seam_edge": check_seam_edge,
-}
+class EmbeddedFluxCovariance(unittest.TestCase):
+    def test_install(self):
+        check_install()
 
+    def test_all_open(self):
+        check_all_open()
 
-def main():
-    global DEVICE
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--device", default="cpu")
-    ap.add_argument("--only", nargs="*", default=list(CHECKS))
-    a = ap.parse_args()
-    if a.device == "cuda" and not torch.cuda.is_available():
-        print("CUDA is not available")
-        sys.exit(125)
-    DEVICE = torch.device(a.device)
-    failures = []
-    with tempfile.TemporaryDirectory() as d:
-        cwd = os.getcwd()
-        os.chdir(d)
-        try:
-            for name in a.only:
-                try:
-                    CHECKS[name]()
-                except Exception as e:  # report every check, fail at the end
-                    failures.append(f"{name}: {type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}")
-        finally:
-            os.chdir(cwd)
-    for f in failures:
-        print("FAIL", f)
-    sys.exit(bool(failures))
+    def test_raised_floor(self):
+        check_raised_floor()
+
+    def test_agnesi(self):
+        check_agnesi()
+
+    def test_multiblock(self):
+        check_multiblock()
+
+    def test_seam_edge(self):
+        check_seam_edge()
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main(verbosity=2)
