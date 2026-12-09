@@ -153,6 +153,7 @@ double MeshBlockImpl::_init_from_restart(Variables &vars, std::string fname) {
     // moving state
     for (auto key : kHydroReferenceColumn)
       TORCH_CHECK(data.count(key) && data.count("hydro_ref") &&
+                      data.count("hydro_ref_species") &&
                       data.count(kHydroRestartMetadata),
                   "restart: dynamics.perturbation is refused: the file has "
                   "no reference column ('",

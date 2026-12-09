@@ -101,7 +101,10 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
   if (ny > 0) {
     auto s0 = species0.expand({ny, u.size(1), u.size(2), u.size(3)});
     rho0 = torch::cat({rho0, s0}, 0);
-    drho = torch::cat({drho, u.narrow(0, ICY, ny) - s0}, 0);
+    // lane 3: under dynamics.perturbation the rows are the departures
+    auto ds = phydro->species_departures(stored) ? u.narrow(0, ICY, ny)
+                                                 : u.narrow(0, ICY, ny) - s0;
+    drho = torch::cat({drho, ds}, 0);
   }
 
   // Compare host options, preserving double-valued constants even after

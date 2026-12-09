@@ -197,7 +197,7 @@ void OutputType::loadDiagOutputData(MeshBlockImpl* pmb, Variables const& vars) {
   // vapor and cloud paths
   auto vol = pcoord->cell_volume();
   if (ContainVariable("path")) {
-    auto const& u = vars.at("hydro_u");
+    auto u = pmb->phydro->total_u(vars.at("hydro_u"));
     auto area = pcoord->face_area1();
     auto ny = peos->nvar() - ICY;
     int il = pcoord->il();
