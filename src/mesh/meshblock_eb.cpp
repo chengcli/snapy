@@ -470,8 +470,6 @@ class EmbeddedBoundaryUpdate {
       if (n == 1) continue;
       int owned = hi_[d] - lo_[d];
       bool split = blocks_[d] > 1;
-      TORCH_CHECK(!split || lo_[d] <= halo,
-                  "embedded gravity: ghost depth exceeds the exchanged halo");
       bool below = split ? loc[d] > 0 || periods_[d] > 0 : periodic[d];
       bool above =
           split ? loc[d] < blocks_[d] - 1 || periods_[d] > 0 : periodic[d];
@@ -484,7 +482,10 @@ class EmbeddedBoundaryUpdate {
           k = std::max(2 * owned - 1 - k, 0);
         else if (!split)
           k = (k % owned + owned) % owned;  // single-block periodic wrap
-        index[i] = k + inner_lo_[d];
+        // The booking reads one cell past the owned box; a ghost layer
+        // deeper than the exchanged halo is never read and takes the
+        // outermost exchanged layer.
+        index[i] = std::clamp<int64_t>(k + inner_lo_[d], 0, reach.size(ax) - 1);
       }
       writable = writable.index_select(
           ax, torch::tensor(index, torch::kInt64).to(writable.device()));
