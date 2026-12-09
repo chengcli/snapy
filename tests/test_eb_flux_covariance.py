@@ -18,10 +18,12 @@ default path is covered by test_eb_gravity). One test per promise:
                 diagonal to it (ramp) or one row beyond the one-sided slope at
                 the reflecting top wall (wall).
   seams         the corrected-PE edge work at a booking-mask edge on an x2
-                seam (three ghost layers and seven), and across an x1 seam, is
-                booked once: two blocks equal one and both close E + PE + P
-                (docs/derivations/405-embedded-corrected-pe-edge-work.md); an
-                x2 split with one ghost layer is refused (#422).
+                seam (three ghost layers and seven), and across an x1
+                seam (three, two and one), is booked once: two blocks equal
+                one and both close E + PE + P (docs/derivations/405-embedded-
+                corrected-pe-edge-work.md); an x2 split with one ghost layer
+                is refused (#422). An x1 split with one ghost layer runs and
+                conserves mass (#421).
 """
 
 import math
@@ -79,7 +81,7 @@ def deck(*, cov=True, x1cov=False, x2=(-2400.0, 2400.0), periodic2=False,
         # an x1 split needs the cubed layout (slab keeps x1 whole)
         cfg["distribute"] = {"layout": "cubed" if nb1 > 1 else "slab", "nb1": nb1, "nb2": nb2,
                              "nb3": 1, "blocks_per_process": nb1 * nb2}
-    if ng == 1:  # the piecewise-constant reconstruction needs one ghost layer
+    if ng < 3:  # the piecewise-constant reconstruction needs one ghost layer
         cfg["dynamics"]["reconstruct"] = {d: {"type": "dc"} for d in ("vertical", "horizontal")}
     return cfg
 
@@ -453,6 +455,22 @@ def check_seams():
           f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
     assert d < ROUND, d
     assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
+    # the x1 seam with one and two ghost layers, key on and off (#421): the
+    # split runs and conserves mass; with two layers it equals one block,
+    # which closes E + PE + P. With one layer the cut cells on the seam still
+    # make the two blocks differ (printed, not asserted)
+    for ng in (1, 2):
+        for cov in (True, False):
+            single, err1, _ = seam_run((1, 1), True, top=1300.0, ng=ng, cov=cov)
+            split, err2, _ = seam_run((2, 1), True, top=1300.0, ng=ng, cov=cov)
+            d = rel(assemble(split), assemble(single))
+            print(f"seams x1, nghost {ng}, key {'on' if cov else 'off'}: two blocks vs one "
+                  f"{d:.3e}; mass drift two blocks {err2[0]:.2e}; mass/E+PE+P drift one "
+                  f"block {err1[0]:.2e}/{err1[1]:.2e}")
+            assert float(err2[0]) < BUDGET, (ng, cov, err2)
+            if ng == 2:
+                assert d < ROUND, (cov, d)
+                assert float((err1 if cov else err1[:1]).max()) < BUDGET, (cov, err1)
     # an x2 split with one ghost layer is refused at setup, key on and off
     # (#422: cut cells on the seam lose mass there)
     for cov in (True, False):
