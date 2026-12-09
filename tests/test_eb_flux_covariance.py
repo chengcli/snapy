@@ -18,9 +18,10 @@ default path is covered by test_eb_gravity). One test per promise:
                 diagonal to it (ramp) or one row beyond the one-sided slope at
                 the reflecting top wall (wall).
   seams         the corrected-PE edge work at a booking-mask edge on an x2
-                seam (three ghost layers and one), and across an x1 seam, is
-                booked once: two blocks equal one and both close E + PE + P
-                (docs/derivations/405-embedded-corrected-pe-edge-work.md).
+                seam (three ghost layers, one and seven), and across an x1
+                seam, is booked once: two blocks equal one and both close
+                E + PE + P (docs/derivations/405-embedded-corrected-pe-edge-
+                work.md).
 """
 
 import math
@@ -371,8 +372,8 @@ def step_height(xx, top=300.0):
     return torch.where(xx <= -299.0, torch.full_like(xx, top), torch.full_like(xx, -1000.0))
 
 
-def seam_run(layout, moving, steps=5, dt=0.1, top=300.0, ng=NG):
-    mesh = make_mesh(deck(layout=layout, ng=ng))
+def seam_run(layout, moving, steps=5, dt=0.1, top=300.0, ng=NG, cov=True):
+    mesh = make_mesh(deck(layout=layout, ng=ng, cov=cov))
     blocks = list(mesh.blocks)
     init, geos = [], []
     rd = None
@@ -461,6 +462,17 @@ def check_seams():
           f"{err1[0]:.2e}/{err1[1]:.2e}, two blocks {err2[0]:.2e}/{err2[1]:.2e}")
     assert d < ROUND, d
     assert float(err1.max()) < BUDGET and float(err2.max()) < BUDGET, (err1, err2)
+    # and with more ghost layers than redistribution's halo (seven), with the
+    # key on and off (off, P is not booked: only mass is conserved)
+    for cov in (True, False):
+        single, err1, _ = seam_run((1, 1), True, ng=7, cov=cov)
+        split, err2, _ = seam_run((1, 2), True, ng=7, cov=cov)
+        d = rel(assemble(split), assemble(single))
+        print(f"seams x2, seven ghost layers, key {'on' if cov else 'off'}: two blocks vs one "
+              f"{d:.3e}; mass/E+PE+P drift two blocks {err2[0]:.2e}/{err2[1]:.2e}")
+        assert d < ROUND, d
+        drift = err2 if cov else err2[:1]
+        assert float(drift.max()) < BUDGET, (cov, err2)
 
 
 def assemble(states):
