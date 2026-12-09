@@ -486,8 +486,9 @@ GriddedWriter::GriddedWriter(OutputOptions const& options_,
     : OutputType(options_), sink_(std::move(sink)) {
   if (!options->file_type().empty()) check_output_keys(*options);
   if (!sink_)
-    sink_ = options->file_type() == "pnetcdf" ? make_pnetcdf_sink(*options)
-                                              : make_netcdf_sink();
+    sink_ = options->file_type() == "pnetcdf"  ? make_pnetcdf_sink(*options)
+            : options->file_type() == "adios2" ? make_adios2_sink(*options)
+                                               : make_netcdf_sink();
 }
 
 void GriddedWriter::write_output_file(MeshBlockImpl* pmb, Variables const& vars,
