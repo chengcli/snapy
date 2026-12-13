@@ -244,10 +244,10 @@ torch::Tensor HydroImpl::_flux_covariance(
   dflx[IPR].narrow(-1, 1, n1 - 2) = s2rho * d1(h) * dun + ctr(enth * un);
   // tracer rows, all species at once; the dry row carries minus their sum
   auto mflx = rho * un;
-  // dry mass fraction: LMARS carries FLX(IDN) = ubar * rho * rd
-  auto rd = torch::ones_like(rho);
+  // dry mass fraction: LMARS carries FLX(IDN) = ubar * rho * rd (dry: 1)
+  auto rd = ny > 0 ? torch::ones_like(rho) : torch::Tensor();
   for (int n = 0; n < ny; ++n) rd = rd - wbar[ICY + n];
-  auto dry = ctr(mflx * rd);
+  auto dry = ctr(ny > 0 ? mflx * rd : mflx);
   if (ny > 0) {
     auto cy = s2rho * dun * d1(ys);
     dflx.narrow(0, ICY, ny).narrow(-1, 1, n1 - 2) = cy + ctr(mflx * ys);
