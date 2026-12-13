@@ -213,6 +213,8 @@ class CoordinateImpl {
   std::array<torch::Tensor, 3> zero_cosines_() const;
 
   //! module methods
+  //! rebuild the grid-fixed buffers (reset(), and MeshBlock::to after a move)
+  virtual void build_grid_constants() {}
   virtual torch::Tensor center_width1() const;
   virtual torch::Tensor center_width1(int is, int ie) const {
     return center_width1().slice(2, is, ie);
