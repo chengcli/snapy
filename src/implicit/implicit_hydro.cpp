@@ -629,7 +629,8 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   auto bad = [&](torch::Tensor const& t) {
     return torch::isfinite(t.index(interior)).logical_not().any(0).any(-1);
   };
-  auto result_bad = bad(du) | bad(_mass_corr) | bad(_corr);
+  // _corr = du - _du0 in one dtype: a nonfinite du makes _corr nonfinite
+  auto result_bad = bad(_mass_corr) | bad(_corr);
   status_in.copy_(torch::where(
       result_bad,
       (status_in.to(torch::kInt32) | kVicResultNonfinite).to(w.options()),
