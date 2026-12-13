@@ -70,6 +70,10 @@ void GnomonicEquiangleImpl::reset() {
 
   // register buffers defined in the base class
   register_buffer("x1f", x1f);
+  x1_moment2_ =
+      register_buffer("x1_moment2", radial_face_moment2_(x1f, options->nc1()));
+  x1_shift_ = register_buffer("x1_shift",
+                              radial_face_centroid_shift_(x1f, options->nc1()));
   register_buffer("x2f", x2f);
   register_buffer("x3f", x3f);
 
@@ -355,7 +359,7 @@ torch::Tensor GnomonicEquiangleImpl::face_moment2_x1() const {
   // face_area3 likewise: both are the r-weighted radial measure times an
   // angular factor that does not vary along x1 on one face. The angular factor
   // carries the non-orthogonal metric and sqrt(g) and cancels in the average.
-  return radial_face_moment2_(x1f, options->nc1());
+  return x1_moment2_;
 }
 
 torch::Tensor GnomonicEquiangleImpl::face_centroid_shift_x1() const {
@@ -363,7 +367,7 @@ torch::Tensor GnomonicEquiangleImpl::face_centroid_shift_x1() const {
   // an angular factor and an x2/x3 face is r dr times one, so the shift is
   // the same. cell_volume() above is the exact radial integral (rp^3-rm^3)/3
   // times the same solid angle as face_area1().
-  return radial_face_centroid_shift_(x1f, options->nc1());
+  return x1_shift_;
 }
 
 void GnomonicEquiangleImpl::interp_ghost(

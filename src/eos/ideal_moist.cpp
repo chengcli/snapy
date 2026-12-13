@@ -59,6 +59,10 @@ void IdealMoistImpl::reset() {
 torch::Tensor IdealMoistImpl::specific_heat_cv(torch::Tensor prim,
                                                torch::Tensor temp) {
   int ny = nspecies();
+  // a dry gas (f_sig = 1): one fill of the product's value (relax-bot-temp)
+  if (ny == 0 && (prim.scalar_type() == torch::kFloat64 ||
+                  prim.scalar_type() == torch::kFloat32))
+    return torch::full(prim.sizes().slice(1), species_cv_ref(), prim.options());
   return species_cv_ref() * f_sig(prim.narrow(0, ICY, ny));
 }
 

@@ -403,6 +403,7 @@ class CoordinateImpl {
 
  protected:
   mutable TensorCastCache area1_cast_, area2_cast_, area3_cast_, volume_cast_;
+  torch::Tensor x1_moment2_, x1_shift_;  // radial grids: fixed x1 constants
 
   //! one cached face_area1/2/3() or cell_volume() and its grid inputs
   struct GeomCache {
