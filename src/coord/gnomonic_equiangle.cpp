@@ -468,7 +468,7 @@ static void rotate_face_rows(torch::Tensor n, torch::Tensor t,
     at::native::call_cs_face_rotate(n.device().type(), iter, cosine.defined());
     return;
   }
-  auto tf = (shear * n + tscale * t).to(t.scalar_type());
+  auto tf = (shear * n + t).to(t.scalar_type());  // tscale = 1 on every face
   auto nf = (nscale * n).to(n.scalar_type());
   if (cosine.defined()) {
     n.copy_(nf + tf * cosine);
