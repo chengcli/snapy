@@ -1253,7 +1253,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         auto volume1 = pmb->pcoord->cell_volume();
         auto drho =
             -dt.value() *
-            pmb->pcoord->x1_face_difference(eg->total_mass(_flux1), area1) /
+            pmb->pcoord->x1_face_difference(mass(_flux1, eg->nvar), area1) /
             volume1.slice(-1, is, ie);
         auto [below, above] = x1_neighbors();
         bool seam_lo = below >= 0, seam_hi = above >= 0;
@@ -1288,7 +1288,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
               (k == 0 ? options->disable_flux_x2()
                       : options->disable_flux_x3()))
             continue;
-          auto g_lo = eg->total_mass(lateral[k]).to(work.options());
+          auto g_lo = mass(lateral[k], eg->nvar).to(work.options());
           auto g_hi = g_lo.roll(-1, ax);
           auto a = areas[k].to(work.options());
           auto q_lo = dt.value() * a.narrow(ax, 0, n) * g_lo / volume;
