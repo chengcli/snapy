@@ -127,10 +127,10 @@ torch::Tensor HydroImpl::_flux_covariance(
 
   auto const& x1v = pcoord->x1v;
   // face_moment2_x1() is grid-only; cache it per block, keyed on the x1f
-  // tensor it is built from, its version, the device and the dtype
+  // tensor it is built from, the device and the dtype (grid lifetime contract,
+  // CoordinateImpl::build_grid_constants: x1f is not written in place)
   auto const& x1f_ = pcoord->x1f;
-  if (!(_s2.x1f.defined() && _s2.x1f.is_same(x1f_) &&
-        _s2.ver == X1GridKey::version(x1f_) && _s2.val.defined() &&
+  if (!(_s2.x1f.defined() && _s2.x1f.is_same(x1f_) && _s2.val.defined() &&
         _s2.val.device() == p.device() &&
         _s2.val.scalar_type() == p.scalar_type())) {
     _s2.val = pcoord->face_moment2_x1()
@@ -138,7 +138,6 @@ torch::Tensor HydroImpl::_flux_covariance(
                   .unsqueeze(0)
                   .unsqueeze(1);
     _s2.x1f = x1f_;
-    _s2.ver = X1GridKey::version(x1f_);
   }
   auto s2 = _s2.val;
   // Second O(dx1^2) term, nonzero on curved grids only: a cell stores the

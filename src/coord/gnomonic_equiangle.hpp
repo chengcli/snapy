@@ -102,7 +102,8 @@ class GnomonicEquiangleImpl
                                                       int shift,
                                                       int64_t len) const;
 
-  // fixed for the grid, built once in reset() (FP64 buffers, per block):
+  // fixed for the grid, per block: build_grid_constants() (reset(), and again
+  // after MeshBlock::to, on the new device and dtype):
   torch::Tensor area1_, area2_, area3_, volume_;  // face areas, cell volume
   torch::Tensor ones2_, ones3_, gi2_, gi3_;       // x2/x3 face metric (g, gi)
   torch::Tensor sq2_, rsq2_, t32_, sq3_, rsq3_, t23_;  // face rotation scales
