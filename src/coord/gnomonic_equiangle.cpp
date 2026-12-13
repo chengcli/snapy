@@ -468,6 +468,12 @@ static void rotate_face_rows(torch::Tensor n, torch::Tensor t,
     at::native::call_cs_face_rotate(n.device().type(), iter, cosine.defined());
     return;
   }
+  if (!cosine.defined() && !gradients && n.dtype() == t.dtype() &&
+      n.dtype() == shear.dtype() && n.dtype() == nscale.dtype()) {
+    t.add_(shear * n);  // in place, t first (it reads the old n)
+    n.mul_(nscale);
+    return;
+  }
   auto tf = (shear * n + t).to(t.scalar_type());  // tscale = 1 on every face
   auto nf = (nscale * n).to(n.scalar_type());
   if (cosine.defined()) {

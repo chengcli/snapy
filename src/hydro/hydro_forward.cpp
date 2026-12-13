@@ -1128,13 +1128,14 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   //// ------------ (6) Calculate external forcing ------------ ////
   auto interior = pmb->part({0, 0, 0}, PartOptions().exterior(false));
   torch::Tensor du;
-  if (_div.is_cuda() && buffer_matches(out, _div) &&
-      !torch::autograd::compute_requires_grad(_div, out, dt.tensor()) &&
-      !_div._fw_grad(0).defined() && !out._fw_grad(0).defined() &&
+  if (!torch::autograd::compute_requires_grad(_div, out, dt.tensor()) &&
+      !_div._fw_grad(0).defined() &&
+      (!out.defined() || !out._fw_grad(0).defined()) &&
       (!dt.on_device() || !dt.tensor()._fw_grad(0).defined())) {
     // Sources and split graph segments consume this same storage. Reset the
     // ghosts too, since the preceding stage may have written them.
-    du = out.zero_();
+    du = _div.is_cuda() && buffer_matches(out, _div) ? out.zero_()
+                                                     : torch::zeros_like(_div);
     auto cells = du.index(interior);
     auto div = _div.index(interior);
     if (dt.on_device())
