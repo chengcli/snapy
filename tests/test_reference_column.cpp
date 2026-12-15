@@ -321,10 +321,25 @@ TEST(ReferenceColumn, restart_round_trip_is_bitwise) {
   EXPECT_TRUE(torch::equal(b->phydro->u_ref(), a->phydro->u_ref()));
   EXPECT_TRUE(torch::equal(vb.at("hydro_u"), va.at("hydro_u")));
   // kintera's reference cache is filled at setup, fresh and on restart
-  // (CANOE-79 F4): the stage's zero-departure call returns exactly 0
+  // (CANOE-79 F4): the rows the setup call passed are the stored ones (a
+  // later call returns the same storage; kintera#170 matches by storage in
+  // capture), the setup call's views are the ones a stage forms from the
+  // stored tensors, and the stage's zero-departure call returns exactly 0
   for (auto block : {a, b}) {
+    auto rho = block->phydro->reference_rows();
+    auto again = block->phydro->reference_rows();
+    EXPECT_EQ(again.data_ptr(), rho.data_ptr());
+    EXPECT_EQ(again.strides(), rho.strides());
     auto const& u = block->phydro->u_ref_like(va["hydro_u"]);
     auto [rb, e] = block->phydro->reference_for(u.sizes().slice(1));
+    std::vector<int64_t> rs = {rho.size(0), u.size(1), u.size(2), u.size(3)};
+    auto rstage = rho.expand(rs);
+    auto estage = block->phydro->u_ref()[1].expand(u.sizes().slice(1));
+    for (auto [x, y] : {std::pair{rb, rstage}, std::pair{e, estage}}) {
+      EXPECT_EQ(x.data_ptr(), y.data_ptr());
+      EXPECT_EQ(x.strides(), y.strides());
+      EXPECT_EQ(x.sizes(), y.sizes());
+    }
     auto out = block->thermo()->forward_increments(rb, e, torch::zeros_like(rb),
                                                    torch::zeros_like(e), false);
     EXPECT_EQ(out.abs().max().item<double>(), 0.);
