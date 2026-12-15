@@ -254,9 +254,7 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
     return s.defined() ? species_cast_.get(s, like) : s;
   }
   //! the stored perturbation and its totals share one FP32 dtype
-  bool fp32_perturbation() const {
-    return fp32() && options->perturbation();
-  }
+  bool fp32_perturbation() const { return fp32() && options->perturbation(); }
   //! the reference has been built (anomaly on and initialization done)
   bool has_reference() const { return pref && pref->has("u0"); }
   //! rows {IDN, IPR} of the conserved reference (undefined if none)

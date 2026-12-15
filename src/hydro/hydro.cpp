@@ -263,9 +263,9 @@ void HydroImpl::reset() {
     register_buffer(name, part);
   }
   _face_pressure1 = register_buffer(
-      "P1", nc1 > 1 ? torch::zeros({nc3, nc2, nc1},
-                                   fp32_perturbation() ? torch::kFloat32
-                                                       : torch::kFloat64)
+      "P1", nc1 > 1 ? torch::zeros({nc3, nc2, nc1}, fp32_perturbation()
+                                                        ? torch::kFloat32
+                                                        : torch::kFloat64)
                     : torch::Tensor());
 
   _div = register_buffer("D",

@@ -277,8 +277,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! add-with-alpha rounding (CANOE-136); exact at rest. stage_combine takes
   //! it for an FP32 state under dynamics.perturbation when w0 + w1 = 1
   //! (every Shu-Osher stage); tests/test_rk_stage_eager.cpp calls it.
-  static void rk_stage_delta(torch::Tensor const& initial,
-                             torch::Tensor& state,
+  static void rk_stage_delta(torch::Tensor const& initial, torch::Tensor& state,
                              torch::Tensor const& tendency, double w1,
                              double w2);
   void stage_saturation(Variables& vars, StepDt dt, int stage);

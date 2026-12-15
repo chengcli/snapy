@@ -108,10 +108,9 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
   // Module::to(float32). Warmup populates device tensors before graph capture.
   int ngas = thermo->vapor_ids().size(), ncloud = thermo->cloud_ids().size();
   if (!split_cv_.defined() || split_cv_.device() != u.device() ||
-      split_cv_.scalar_type() != u.scalar_type() ||
-      split_mu_ != thermo->mu() || split_cref_ != thermo->cref_R() ||
-      split_uref_ != thermo->uref_R() || split_ngas_ != ngas ||
-      split_ncloud_ != ncloud) {
+      split_cv_.scalar_type() != u.scalar_type() || split_mu_ != thermo->mu() ||
+      split_cref_ != thermo->cref_R() || split_uref_ != thermo->uref_R() ||
+      split_ngas_ != ngas || split_ncloud_ != ncloud) {
     auto inv_mu = 1. / torch::tensor(thermo->mu(), u.options());
     split_cv_ = torch::tensor(thermo->cref_R(), u.options()) *
                 kintera::constants::Rgas * inv_mu;
@@ -198,13 +197,12 @@ torch::Tensor IdealMoistImpl::compute(std::string ab,
     // limit the stored anomalies in place (anomaly-space floors), then
     // convert the totals they stand for; `u` itself keeps anomalies
     auto u = args[0];
-    auto w =
-        args.size() > 1
-            ? args[1]
-            : torch::empty(u.sizes(),
-                           phydro->fp32() && !phydro->fp32_perturbation()
-                               ? u.options().dtype(torch::kFloat64)
-                               : u.options());
+    auto w = args.size() > 1
+                 ? args[1]
+                 : torch::empty(u.sizes(),
+                                phydro->fp32() && !phydro->fp32_perturbation()
+                                    ? u.options().dtype(torch::kFloat64)
+                                    : u.options());
     if (!phydro->has_reference()) {
       _cons2prim(u, w);
       return w;

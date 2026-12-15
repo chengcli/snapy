@@ -822,9 +822,8 @@ void FluxRegister::begin_stage(int stage, harp::IntegratorWeight const& w) {
 void FluxRegister::post_wall_pressure(int dim, torch::Tensor const& rate) {
   TORCH_CHECK(_in_stage && dim >= 1 && dim <= 3);
   if (!_wall_rate.defined() || _wall_rate.device() != rate.device()) {
-    _wall_rate = torch::zeros(
-        {_total[dim - 1].size(0)},
-        rate.options().dtype(book_dtype(rate)));
+    _wall_rate = torch::zeros({_total[dim - 1].size(0)},
+                              rate.options().dtype(book_dtype(rate)));
     _wall_impulse = torch::zeros_like(_wall_rate);
   }
   if (rate.dim() == 1)

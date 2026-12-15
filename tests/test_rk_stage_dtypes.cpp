@@ -77,8 +77,8 @@ TEST(RkStageDtypes, fp32_fused_is_delta_form_bitwise_and_exact_at_rest) {
     EXPECT_TRUE(torch::equal(rest, u0)) << "stage " << s;
     // the control: the weighted form drifts a state at rest on the stage
     // whose FP32 weights do not sum to one (rk3's third)
-    auto weighted = u0 * static_cast<float>(w.wght0()) +
-                    u0 * static_cast<float>(w.wght1());
+    auto weighted =
+        u0 * static_cast<float>(w.wght0()) + u0 * static_cast<float>(w.wght1());
     if (static_cast<float>(w.wght0()) + static_cast<float>(w.wght1()) != 1.f)
       EXPECT_FALSE(torch::equal(weighted, u0)) << "stage " << s;
   }

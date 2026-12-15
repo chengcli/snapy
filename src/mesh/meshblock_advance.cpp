@@ -395,8 +395,7 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
       // rest exactly unchanged. Without the key an FP32 state (MPS, which
       // has no FP64) keeps the integrator's weighted form as before.
       auto const& weight = pintg->stages.at(stage);
-      rk_stage_delta(initial, state, tendency, weight.wght1(),
-                     weight.wght2());
+      rk_stage_delta(initial, state, tendency, weight.wght1(), weight.wght2());
     } else {
       pintg->forward(stage, initial, state, tendency, state);
     }

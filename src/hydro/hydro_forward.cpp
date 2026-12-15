@@ -326,8 +326,7 @@ torch::Tensor HydroImpl::scalar_flux_covariance(torch::Tensor const& rl,
     pcoord->prim2local3_(wbar);
   }
   auto un = wbar[dim == 2 ? IVY : IVZ];
-  auto x1v =
-      pmb->policy.fp32_perturbation() ? pcoord->x1v_as(un) : pcoord->x1v;
+  auto x1v = pmb->policy.fp32_perturbation() ? pcoord->x1v_as(un) : pcoord->x1v;
   auto s2 = pcoord->face_moment2_x1_as(un).unsqueeze(0).unsqueeze(1);
   auto ds = centroid_shift_x1(*pcoord, un);
   bool centroid = ds.defined();
@@ -614,8 +613,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
         double gs = g1 * 0.5 * s;  // z[i] - z[h] = s dz[max(i, h)]
         for (int j = 1; j < 2 * ng; ++j) {
           int i = i0 + s * j, h = i - s;
-          q[j] = q[j - 1] +
-                 gs * (at(IDN, i) + at(IDN, h)) * dz[std::max(i, h)];
+          q[j] = q[j - 1] + gs * (at(IDN, i) + at(IDN, h)) * dz[std::max(i, h)];
         }
         for (int k = 1; k <= ng; ++k) {
           int gi = ng - 1 + k, mi = ng - k;  // indices into q

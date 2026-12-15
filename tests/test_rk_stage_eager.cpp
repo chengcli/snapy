@@ -42,7 +42,8 @@ TEST(RkStageEager, fp32_delta_on_cpu_is_exact_at_rest) {
     ASSERT_NEAR(w.wght0() + w.wght1(), 1., 1.e-14) << "stage " << s;
     // a state at rest (u1 = u0, du = 0) is unchanged exactly
     auto rest = u0.clone();
-    MeshBlockImpl::rk_stage_delta(u0, rest, torch::zeros_like(du), w.wght1(), w.wght2());
+    MeshBlockImpl::rk_stage_delta(u0, rest, torch::zeros_like(du), w.wght1(),
+                                  w.wght2());
     EXPECT_TRUE(torch::equal(rest, u0)) << "stage " << s;
     EXPECT_EQ(rest.scalar_type(), torch::kFloat32) << "stage " << s;
     // a stepped state keeps the dtype and stays in place

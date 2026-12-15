@@ -325,8 +325,8 @@ TEST(ReferenceColumn, restart_round_trip_is_bitwise) {
   for (auto block : {a, b}) {
     auto const& u = block->phydro->u_ref_like(va["hydro_u"]);
     auto [rb, e] = block->phydro->reference_for(u.sizes().slice(1));
-    auto out = block->thermo()->forward_increments(
-        rb, e, torch::zeros_like(rb), torch::zeros_like(e), false);
+    auto out = block->thermo()->forward_increments(rb, e, torch::zeros_like(rb),
+                                                   torch::zeros_like(e), false);
     EXPECT_EQ(out.abs().max().item<double>(), 0.);
   }
   // the equilibrated column stays under kintera's bound across the restart
