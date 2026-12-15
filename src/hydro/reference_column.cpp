@@ -108,6 +108,13 @@ ReferenceColumn build_reference_column(ReferenceColumnOptions const& op,
     TORCH_CHECK(other > 0. && std::isfinite(other), path,
                 ": the column reaches p <= 0 at x1 = ", zc,
                 "; lower the domain top or raise 'pressure'");
+    // p_c is the mean of the cell's faces by construction: on the two-value
+    // cycle exit the returned face is `next`, not the `other` that p was
+    // formed from (which exit a cell takes depends on the platform's
+    // rounding, e.g. FMA contraction of the update), so form p from the face
+    // actually returned; a repeat exit leaves p unchanged. rho and temp stay
+    // the last iterate's, from which that face was formed.
+    p = 0.5 * (p_known + other);
     rho[i] = r, pc[i] = p, tc[i] = temp;
     return other;
   };
