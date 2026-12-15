@@ -154,24 +154,31 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
     // The latched failure rejects the step even if later stages repair them.
     cv0 = torch::where(valid, cv0, 1.);
     dcv = torch::where(valid, dcv, 0.);
-    // kintera forms dcv from drho itself: zero the departures there too
-    drho = torch::where(valid, drho, 0.);
+    // the per-species call below forms dcv from drho itself: zero the
+    // departures there too (under the key only: main's path stays bitwise)
+    if (phydro->options->perturbation()) drho = torch::where(valid, drho, 0.);
   } else {
     TORCH_CHECK(valid.all().item<bool>(),
                 "ideal-moist perturbations require finite positive background "
                 "and total volumetric heat capacities");
   }
   auto pressure0 = thermal0 * gas0 / cv0;
-  // The pressure increment of the constant-cv mixture from the species
-  // departures (kintera >= 2.7.4, CANOE-137): the composition share is formed
-  // as thermal0 / cv0 * sum_s drho_s sum_t rho0_t (g_s c_t - g_t c_s), whose
+  // Under dynamics.perturbation, the pressure increment of the constant-cv
+  // mixture from the species departures (kintera >= 2.7.4, CANOE-137): the
+  // composition share is formed as
+  // thermal0 / cv0 * sum_s drho_s sum_t rho0_t (g_s c_t - g_t c_s), whose
   // coefficient matrix is antisymmetric with a zero diagonal, instead of the
   // difference thermal0 * dgas - p0 * dcv of two totals-scale products, which
   // in the stored FP32 leaves ~5e-4 Pa of per-cell noise in p' wherever
   // drho != 0 (CANOE-68). The species contraction is elementwise, with no
-  // matmul (no TF32 path on CUDA).
-  auto pressure_delta = kintera::eval_const_cv_pressure_delta(
-      thermal0, cv0, dthermal, drho, rho0, gas, cv);
+  // matmul (no TF32 path on CUDA). Without the key (perturbation-flux in
+  // FP64) the totals-scale call runs as before, bitwise with main.
+  auto pressure_delta =
+      phydro->options->perturbation()
+          ? kintera::eval_const_cv_pressure_delta(thermal0, cv0, dthermal, drho,
+                                                  rho0, gas, cv)
+          : kintera::eval_const_cv_pressure_delta(thermal0, gas0, cv0, dthermal,
+                                                  dot(drho, gas), dcv);
   return {density0, pressure0, density_delta.to(stored.scalar_type()),
           pressure_delta.to(stored.scalar_type())};
 }
