@@ -91,9 +91,10 @@ jobs:
       # chemistry concurrently; pinned exactly so every leg compares
       # like for like. 2.7.0 adds equilibrate_reference() and
       # forward_increments(), which dynamics.perturbation's static reference
-      # column needs.
-      - name: Install kintera 2.7.0
-        run: pip install 'kintera==2.7.0'
+      # column needs; 2.7.4 the per-species eval_const_cv_pressure_delta
+      # (kintera #174) that IdealMoistImpl::perturbations calls for p'.
+      - name: Install kintera 2.7.4
+        run: pip install 'kintera==2.7.4'
 
       - name: Install commux UCX backend
         if: runner.os == 'Linux'
