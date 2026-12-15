@@ -271,6 +271,16 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   void stage_advance(Variables& vars, StepDt dt, int stage);
   void stage_forcing(Variables& vars, StepDt dt, int stage);
   void stage_combine(Variables& vars, StepDt dt, int stage);
+  //! the FP32 RK combine of the perturbation form without the fused kernel
+  //! (CPU, or the kernel's guards failing): the delta form
+  //! u0 + w1 (u1 - u0) + w2 du as u0.add(d, w1).add(du, w2), torch's
+  //! add-with-alpha rounding (CANOE-136); exact at rest. stage_combine takes
+  //! it for an FP32 state under dynamics.perturbation when w0 + w1 = 1
+  //! (every Shu-Osher stage); tests/test_rk_stage_eager.cpp calls it.
+  static void rk_stage_delta(torch::Tensor const& initial,
+                             torch::Tensor& state,
+                             torch::Tensor const& tendency, double w1,
+                             double w2);
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
   void stage_boundaries(Variables& vars, StepDt dt, int stage);

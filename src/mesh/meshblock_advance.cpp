@@ -340,6 +340,14 @@ void MeshBlockImpl::stage_forcing(Variables& vars, StepDt dt, int stage) {
   }
 }
 
+void MeshBlockImpl::rk_stage_delta(torch::Tensor const& initial,
+                                   torch::Tensor& state,
+                                   torch::Tensor const& tendency, double w1,
+                                   double w2) {
+  auto d = state - initial;
+  state.copy_(initial.add(d, w1).add(tendency, w2));
+}
+
 void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   auto& freg = phydro->flux_register();
@@ -377,17 +385,18 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
                                 weight.wght0(), weight.wght1(), weight.wght2());
       torch::autograd::increment_version(state);
     } else if (state.scalar_type() == torch::kFloat32 &&
+               phydro->options->perturbation() &&
                std::abs(pintg->stages.at(stage).wght0() +
                         pintg->stages.at(stage).wght1() - 1.) < 1.e-14) {
-      // FP32 without the fused kernel (CPU, or the kernel's guards failing):
-      // the delta form u0 + w1 (u1 - u0) + w2 du with torch's add-with-alpha
-      // rounding, u0.add(d, w1).add(du, w2): the same form as rk_stage.cu but
-      // not its operation order, so this path and the fused CUDA path are not
-      // bitwise; both leave a state at rest exactly unchanged
-      // (tests/test_rk_stage_eager.cpp repeats this expression)
+      // the perturbation form's FP32 state without the fused kernel (CPU,
+      // or the kernel's guards failing): the delta form (rk_stage_delta),
+      // the same form as rk_stage.cu but not its operation order, so this
+      // path and the fused CUDA path are not bitwise; both leave a state at
+      // rest exactly unchanged. Without the key an FP32 state (MPS, which
+      // has no FP64) keeps the integrator's weighted form as before.
       auto const& weight = pintg->stages.at(stage);
-      auto d = state - initial;
-      state.copy_(initial.add(d, weight.wght1()).add(tendency, weight.wght2()));
+      rk_stage_delta(initial, state, tendency, weight.wght1(),
+                     weight.wght2());
     } else {
       pintg->forward(stage, initial, state, tendency, state);
     }
