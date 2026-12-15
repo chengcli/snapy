@@ -368,8 +368,11 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
     // the fused kernel (rk_stage.cu) rounds as pyharp does in FP64, bitwise
     // with the integrator; in FP32 it takes the delta form instead (below);
     // the FP32 state is the perturbation form's, the anomaly path keeps FP64
+    // the FP32 (delta-form) combine belongs to the perturbation form: with
+    // the key off an FP32 state takes the integrator's path on every device
     auto fused_dtype = state.scalar_type() == torch::kFloat64 ||
-                       state.scalar_type() == torch::kFloat32;
+                       (state.scalar_type() == torch::kFloat32 &&
+                        phydro->options->perturbation());
     if (state.is_cuda() && fused_dtype &&
         initial.options().type_equal(state.options()) &&
         tendency.options().type_equal(state.options()) &&

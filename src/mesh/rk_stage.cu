@@ -51,6 +51,9 @@ void rk_stage_cuda(const at::Tensor& initial, at::Tensor& state,
                   .add_const_input(state)
                   .add_const_input(tendency)
                   .build();
+  // an FP32 state reaches this kernel only under dynamics.perturbation: the
+  // caller (MeshBlockImpl::stage_combine) keeps a key-off FP32 state on the
+  // integrator's path, so the delta form is the perturbation form's
   bool delta = state.scalar_type() == at::kFloat && std::abs(w0 + w1 - 1.) < 1.e-14;
   AT_DISPATCH_FLOATING_TYPES(state.scalar_type(), "rk_stage_cuda", [&] {
     at::native::gpu_kernel(
