@@ -53,8 +53,13 @@ class CastProbe(TorchDispatchMode):
         outs = [o for o in (out if isinstance(out, (tuple, list)) else (out,))
                 if isinstance(o, torch.Tensor) and o.is_floating_point()]
         # tensors with more than one element: the host dt scalar and other
-        # 0-d factors are read, not converted, and do not set the result dtype
-        big = [t for t in ins + outs if t.numel() > 1]
+        # 0-d factors are read, not converted, and do not set the result dtype;
+        # a conversion op converts whatever it is given, so there every
+        # tensor counts (a 0-d coordinate difference cast per stage is a
+        # hidden kernel, not a read)
+        convert = str(func.overloadpacket) in ("aten._to_copy", "aten.copy_",
+                                               "aten.to")
+        big = [t for t in ins + outs if convert or t.numel() > 1]
         dts = {t.dtype for t in big}
         if len(dts) > 1:
             self.casts.append((str(func), sorted(str(d) for d in dts),

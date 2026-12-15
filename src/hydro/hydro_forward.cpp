@@ -1,4 +1,5 @@
 // C/C++
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <numeric>
@@ -592,7 +593,10 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       wp[IDN] = perturb.density_delta, wp[IPR] = perturb.pressure_delta;
       int il = pmb->pcoord->il(), iu = pmb->pcoord->iu();
       int ng = pmb->pcoord->options->nghost();
-      auto z = pmb->pcoord->x1v;
+      // centre distances dx1v[i] = x1v[i] - x1v[i-1] in the policy's dtype,
+      // converted once per grid (a per-stage cast of each 0-d difference was
+      // ten hidden kernels under precision float32)
+      auto dz = pmb->pcoord->dx1v_as(wp);
       double g1 = options->grav()->grav1();
       for (int f : {0, 1}) {
         if (!(f ? phys_x1outer : phys_x1inner) ||
@@ -607,10 +611,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
           at(IDN, f ? iu + k : il - k)
               .copy_(at(IDN, f ? iu + 1 - k : il + k - 1));
         q[0] = torch::zeros_like(at(IDN, i0));
+        double gs = g1 * 0.5 * s;  // z[i] - z[h] = s dz[max(i, h)]
         for (int j = 1; j < 2 * ng; ++j) {
           int i = i0 + s * j, h = i - s;
-          q[j] = q[j - 1] + g1 * 0.5 * (at(IDN, i) + at(IDN, h)) *
-                                (z[i] - z[h]).to(wp.options());
+          q[j] = q[j - 1] +
+                 gs * (at(IDN, i) + at(IDN, h)) * dz[std::max(i, h)];
         }
         for (int k = 1; k <= ng; ++k) {
           int gi = ng - 1 + k, mi = ng - k;  // indices into q

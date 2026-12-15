@@ -162,6 +162,9 @@ class CoordinateImpl {
   torch::Tensor dx1f_as(torch::Tensor const& like) const {
     return dx1f_cast_.get(dx1f, like);
   }
+  torch::Tensor dx1v_as(torch::Tensor const& like) const {
+    return dx1v_cast_.get(dx1v, like);
+  }
   torch::Tensor dx2f_as(torch::Tensor const& like) const {
     return dx2f_cast_.get(dx2f, like);
   }
@@ -447,8 +450,8 @@ class CoordinateImpl {
  protected:
   mutable TensorCastCache area1_cast_, area2_cast_, area3_cast_, volume_cast_;
   torch::Tensor x1_moment2_, x1_shift_;  // radial grids: x1 constants, reset()
-  mutable TensorCastCache x1f_cast_, x1v_cast_, dx1f_cast_, dx2f_cast_,
-      dx3f_cast_, cos_cast_, fm2_cast_;
+  mutable TensorCastCache x1f_cast_, x1v_cast_, dx1f_cast_, dx1v_cast_,
+      dx2f_cast_, dx3f_cast_, cos_cast_, fm2_cast_;
 
   //! one cached face_area1/2/3() or cell_volume() and its grid inputs
   struct GeomCache {
