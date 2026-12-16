@@ -8,6 +8,9 @@ namespace snap {
 //! Static totals and small changes, kept separate through reconstruction.
 struct IdealMoistPerturbations {
   torch::Tensor density0, pressure0, density_delta, pressure_delta;
+  //! dynamics.perturbation only (undefined otherwise): T - T0 of the constant
+  //! cv mixture, in the stored dtype, the T' that goes with pressure_delta
+  torch::Tensor temperature_delta;
 };
 
 class IdealMoistImpl final : public torch::nn::Cloneable<IdealMoistImpl>,
