@@ -197,6 +197,77 @@ TEST(PerturbationMoist, nan_increment_is_written) {
   std::remove(path.c_str());
 }
 
+// (6) the conserved limiter's departure write-back with a repair that fires:
+// one interior cell's condensate departure is pushed below minus its
+// reference, so its total is negative and the limiter borrows the deficit
+// from the parent vapour of the same cell. The stored rows of that cell
+// become rows + (totals after the repair - totals before), formed in the
+// stored dtype (the condensate total is then zero to round-off of the
+// reference, the vapour total takes the deficit); every other element of
+// hydro_u stays bitwise. FP64 and FP32 storage, CPU and CUDA
+TEST(PerturbationMoist, limiter_write_back_of_a_repair) {
+  auto p64 = deck("repair64", kCloudy);
+  auto p32 = deck("repair32",
+                  "{dynamics: {precision: float32, riemann-solver: {type: "
+                  "hllc}}}");
+  for (auto path : {p64, p32})
+    for (auto dev : devices()) {
+      auto block = make_block(path, dev);
+      auto vars = at_rest(block, path, dev);
+      auto u = vars.at("hydro_u");
+      auto ph = block->phydro;
+      ASSERT_TRUE(ph->species_departures(u));
+      int ny = u.size(0) - ICY, il = block->pcoord->il();
+      int j = block->pcoord->jl() + 1;
+      // the totals the limiter reads, in the stored dtype
+      auto tot = [&](torch::Tensor const& c) {
+        return (c.narrow(0, ICY, ny) + ph->species_ref_as(c)).cpu();
+      };
+      // the interior cell of row j with the most reference condensate
+      int nx1 = block->pcoord->iu() - il + 1;
+      int i = il + tot(u)[1][0][j].narrow(0, il, nx1).argmax().item<int>();
+      double ref_c = tot(u)[1][0][j][i].item<double>();  // u is 0 at rest
+      ASSERT_GT(ref_c, 0.) << "the fixture's reference carries condensate";
+      u[ICY + 1][0][j][i] = -ref_c - 1.e-6;  // condensate total -1e-6
+      auto before = u.cpu().clone();
+      double dep_c0 = before[ICY + 1][0][j][i].item<double>();
+      auto t0 = tot(u);
+      double cv = t0[0][0][j][i].item<double>(), cc = t0[1][0][j][i].item<double>();
+      ASSERT_LT(cc, 0.) << dev;
+      ASSERT_GT(cv + cc, 0.) << "the vapour must cover the deficit";
+      ph->peos->apply_conserved_limiter_(u);
+      auto after = u.cpu();
+      // the cell's species rows: rows + (now - old) in the stored dtype
+      auto want = before.narrow(0, ICY, ny).select(-1, i).select(-1, j).clone();
+      auto now = t0.select(-1, i).select(-1, j).clone();
+      now[0] += now[1];  // H2O(l)'s parent is H2O, mass fraction 1
+      now[1] = 0.;
+      want += now - t0.select(-1, i).select(-1, j);
+      auto got = after.narrow(0, ICY, ny).select(-1, i).select(-1, j).clone();
+      EXPECT_TRUE(torch::equal(got, want))
+          << dev << " " << u.scalar_type() << ": got " << got << " want "
+          << want;
+      double c_after = tot(u)[1][0][j][i].item<double>();
+      double eps = u.scalar_type() == torch::kFloat32
+                       ? std::numeric_limits<float>::epsilon()
+                       : std::numeric_limits<double>::epsilon();
+      EXPECT_LE(std::abs(c_after), 2. * eps * std::abs(ref_c) + 1.e-30)
+          << "the condensate total is not zero after the write-back";
+      // and nothing else changed
+      after.narrow(0, ICY, ny).select(-1, i).select(-1, j).zero_();
+      before.narrow(0, ICY, ny).select(-1, i).select(-1, j).zero_();
+      EXPECT_TRUE(torch::equal(after, before)) << dev;
+      EXPECT_TRUE(torch::equal(torch::signbit(after), torch::signbit(before)));
+      std::printf(
+          "limiter write-back on %s %s, cell i=%d: condensate departure "
+          "%.9e -> %.9e (reference %.9e), total after %.3e\n",
+          dev.str().c_str(), c10::toString(u.scalar_type()), i,
+          dep_c0, got[1][0].item<double>(), ref_c, c_after);
+    }
+  std::remove(p64.c_str());
+  std::remove(p32.c_str());
+}
+
 // (5) T' (lane 3, 3.1): the temperature departure that goes with p', from
 // the same split inputs. FP64 state: equal to T(totals) - T0 through the EOS
 // to 1e-11 K. FP32 state (lane 2's storage, precision float32): T' comes
