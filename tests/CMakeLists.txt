@@ -645,6 +645,10 @@ snapy_add_python_test(test_perturbation_flux_split TIMEOUT 300 LABELS "python;hy
 snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+# a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
+# each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
+snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240
+                      LABELS "python;mesh;perturbation;fp32-dynamics")
 # lane 2: at t = 0 the FP32 stored departures are within 1 ulp32 of the departure (CPU, and CUDA when built)
 snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
