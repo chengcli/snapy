@@ -11,9 +11,13 @@ condenses. The second step runs stage by stage under lane 2's probe
 (test_perturbation_no_cast.py): every op whose floating tensors mix dtypes;
 for _to_copy/copy_/to every tensor counts, otherwise tensors with more than
 one element. Stages before the last must be empty; the last holds exactly
-the solve's three conversions: drho (1 + ny rows) and de up, the increment
-(1 + ny rows) down. hydro_u, hydro_w, scalar_s and scalar_r stay FP32. CPU,
-and CUDA when built.
+the solve's three conversions on the interior cells: drho (1 + ny rows) and
+de up, the increment (1 + ny rows) down. hydro_u, hydro_w, scalar_s and scalar_r stay FP32. CPU,
+and CUDA when built. On CUDA the same deck without the tracer (strict capture
+admits the limiter on a state without scalars) runs four captured steps: one
+capture per stage, replayed after that (the phase step leaves kintera's
+buffers where prepare_thermo put them, so no step recaptures), and bitwise
+with the eager block.
 
   python test_perturbation_moist_no_cast.py
 """
@@ -58,15 +62,17 @@ class CastProbe(TorchDispatchMode):
         return out
 
 
-def make_case(device):
+def make_case(device, execution="eager", tracer=True):
     os.environ["DEVICE"] = device.type
     os.environ["DEVICE_ID"] = "0"
     cfg = yaml.safe_load(Path(HERE, "test_reference_column.yaml").read_text())
     cfg["dynamics"].update({"precision": "float32",
                             "riemann-solver": {"type": "hllc"}})
-    cfg["scalar"] = {"nvar": 1, "names": ["tracer"]}
+    if tracer:
+        cfg["scalar"] = {"nvar": 1, "names": ["tracer"]}
     cfg["outputs"] = []
-    cfg["integration"]["execution"] = "eager"
+    cfg["integration"].update({"execution": execution,
+                               "execution-strict": execution != "eager"})
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         yaml.safe_dump(cfg, f)
     try:
@@ -85,9 +91,29 @@ def make_case(device):
     w[kIPR] = 1.0e5 * exner ** (cp / rd)
     w[kIDN] = w[kIPR] / (rd * (temp + bubble))
     w[kICY] = (1.0e-2 - 9.0e-3 * (z / 6.4e3).clamp(0, 1)) * (1.0 + 0.3 * bubble)
-    ratio = torch.zeros_like(w[:1]) + (z / 6.4e3).clamp(0, 1)
-    state, _ = block.initialize({"hydro_w": w, "scalar_r": ratio})
+    init = {"hydro_w": w}
+    if tracer:
+        init["scalar_r"] = torch.zeros_like(w[:1]) + (z / 6.4e3).clamp(0, 1)
+    state, _ = block.initialize(init)
     return block, state
+
+
+def check_capture():
+    cuda = torch.device("cuda")
+    graph, gs = make_case(cuda, "cuda-graph", tracer=False)
+    eager, es = make_case(cuda, tracer=False)
+    nst, dt = len(graph.intg.stages), 0.2
+    for n in range(4):
+        for b, st in ((graph, gs), (eager, es)):
+            for s in range(nst):
+                b.forward(st, dt, s)
+            assert b.check_redo(st) == 0
+        for k in ("hydro_u", "hydro_w"):
+            assert torch.equal(gs[k], es[k]), (n, k)
+    report = graph.execution_report()
+    assert report["eager"] == 0 and report["captures"] == nst, report
+    print("cuda: four captured moist FP32 steps, one capture per stage, "
+          "bitwise with eager:", report, flush=True)
 
 
 def check(device):
@@ -97,10 +123,13 @@ def check(device):
     for s in range(nst):
         block.forward(state, dt, s)
     assert block.check_redo(state) == 0
-    u = state["hydro_u"]
-    rows = (1 + u.shape[0] - kICY,) + tuple(u.shape[1:])
-    solve = Counter({("aten._to_copy", rows): 2,
-                     ("aten._to_copy", tuple(u.shape[1:])): 1})
+    # the solve runs on the interior cells, the shape prepare_thermo gives
+    # kintera (so a capture keeps its buffers)
+    cells = yaml.safe_load(Path(HERE, "test_reference_column.yaml").read_text())
+    cells = cells["geometry"]["cells"]
+    inner = (cells["nx3"], cells["nx2"], cells["nx1"])
+    rows = (1 + state["hydro_u"].shape[0] - kICY,) + inner
+    solve = Counter({("aten._to_copy", rows): 2, ("aten._to_copy", inner): 1})
     counts = []
     for s in range(nst):
         probe = CastProbe()
@@ -121,6 +150,7 @@ def main():
     check(torch.device("cpu"))
     if build_has_cuda():
         check(torch.device("cuda"))
+        check_capture()
 
 
 if __name__ == "__main__":
