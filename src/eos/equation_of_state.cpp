@@ -364,8 +364,9 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     t.narrow(0, ICY, ny).add_(phydro->species_ref_as(t));
     return t;
   };
+  torch::Tensor tot;  // the one totals clone under departures, per call
   if (nvar() > IPR) {
-    auto cons_r = dep ? with_species() : cons;
+    auto cons_r = dep ? (tot = with_species()) : cons;
     auto ke = cons_kinetic_energy_(cons_r, dry_total(cons_r), ny);
     auto min_temp = options->temperature_floor() * torch::ones_like(ke);
     // UT->I reads the dry density: hand it the total
@@ -379,12 +380,14 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     auto min_ie = compute("UT->I", {cons_t, min_temp});
     floor_row_(cons[IPR], ke + min_ie, anom ? ref[1] : torch::Tensor(),
                float_anomaly);
+    // the repairs reuse the clone: its rows before ICY back to cons (exact)
+    if (dep) tot.narrow(0, 0, ICY).copy_(cons.narrow(0, 0, ICY));
   }
   if (mark) status.mark(0, dens_energy().ne(before).any());
 
   if (options->thermo() && ny > 0) {
     // the repairs run on totals: the rows themselves, or an FP64 copy
-    auto cs = dep ? with_species() : cons;
+    auto cs = dep ? (tot.defined() ? tot : with_species()) : cons;
     auto old = dep ? cs.narrow(0, ICY, ny).clone() : torch::Tensor();
     auto species = [&] { return cs.index(interior).narrow(0, ICY, ny); };
     auto species_before = mark ? species().clone() : torch::Tensor();
