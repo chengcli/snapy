@@ -51,7 +51,9 @@ void OutputType::loadDiagOutputData(MeshBlockImpl* pmb, Variables const& vars) {
   auto modules = pmb->named_modules(std::string(), /*include_self=*/false);
   if (ContainVariable("thermo") && pmb->phydro->options->eos()->thermo() &&
       modules.contains("hydro.eos.thermo")) {
-    auto const& w = vars.at("hydro_w");
+    // kintera's tables are FP64: an FP32 perturbation state is read in FP64
+    // here, an output outside the stages (an FP64 state is not copied)
+    auto w = vars.at("hydro_w").to(torch::kFloat64);
 
     auto m = modules["hydro.eos.thermo"];
     auto thermo_y = std::dynamic_pointer_cast<kintera::ThermoYImpl>(m);
