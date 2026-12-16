@@ -18,6 +18,8 @@
 #include <snap/mesh/meshblock.hpp>
 #include <snap/output/restart.hpp>
 
+#include "cuda_test_gate.hpp"
+
 using namespace snap;
 
 namespace {
@@ -109,7 +111,8 @@ void step(MeshBlock block, Variables& vars, double dt) {
 
 std::vector<torch::Device> devices() {
   std::vector<torch::Device> d{torch::kCPU};
-  if (torch::cuda::is_available()) d.emplace_back(torch::kCUDA, 0);
+  // a CPU build skips CUDA even with a GPU visible (the build is the gate)
+  if (snapy_cuda_test_enabled()) d.emplace_back(torch::kCUDA, 0);
   return d;
 }
 
