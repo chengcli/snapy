@@ -445,9 +445,9 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
       // reference's own, exactly zero where the solve changed nothing
       auto drho =
           torch::cat({hydro_u[IDN].unsqueeze(0), hydro_u.narrow(0, ICY, ny)});
-      // E' less the kinetic energy, both FP64 (E' upcast exactly)
-      auto de = hydro_u[IPR].to(torch::kFloat64) -
-                phydro->peos->compute("U->K", {ut});
+      // E' less the kinetic energy in the stored dtype (kintera upcasts the
+      // departures exactly for its FP64 solve)
+      auto de = hydro_u[IPR] - phydro->peos->compute("U->K", {ut});
       auto [rho_ref, e_ref] = phydro->reference_for(de.sizes());
       auto inc = pthermo->forward_increments(rho_ref, e_ref, drho, de);
       auto sub = part({0, 0, 0}, PartOptions().exterior(false));

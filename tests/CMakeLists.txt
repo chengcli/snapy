@@ -643,6 +643,8 @@ snapy_add_python_test(test_fp32_jupiter TIMEOUT 600 LABELS "python;hydro;fp32-ac
 snapy_add_python_test(test_perturbation_flux_split TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 # lane 2: an FP32 perturbation step performs no dtype conversion (CUDA probe)
 snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
+# lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
+snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
 # lane 2: at t = 0 the FP32 stored departures are within 1 ulp32 of the departure (CPU, and CUDA when built)
 snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")

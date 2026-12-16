@@ -321,8 +321,11 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
   // applied to the anomaly against (floor - ref); the totals are formed only
   // to be read. Never limit a total and write total - ref back: that
   // re-rounds the anomaly on every call.
+  // (the FP32 perturbation form keeps its reference in FP32: its floors are
+  // plain FP32 differences, lane 3)
   bool float_anomaly = !totals && phydro->has_reference() &&
-                       cons.scalar_type() == torch::kFloat32;
+                       cons.scalar_type() == torch::kFloat32 &&
+                       !phydro->fp32_perturbation();
   auto ref = (!totals && phydro->has_reference()) ? phydro->u_ref_like(cons)
                                                   : torch::Tensor();
   bool anom = ref.defined();
@@ -352,9 +355,13 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
   // dynamics.perturbation: the species rows are departures too; KE, UT->I
   // and the species repairs read totals formed in FP64 (lane 3, 3.4)
   bool dep = !totals && ny > 0 && phydro->species_departures(cons);
+  // (in the stored dtype under the FP32 perturbation form, else FP64)
   auto with_species = [&] {
-    auto t = cons.to(torch::kFloat64, /*non_blocking=*/false, /*copy=*/true);
-    t.narrow(0, ICY, ny).add_(phydro->species_ref());
+    auto t = phydro->fp32_perturbation()
+                 ? cons.clone()
+                 : cons.to(torch::kFloat64, /*non_blocking=*/false,
+                           /*copy=*/true);
+    t.narrow(0, ICY, ny).add_(phydro->species_ref_as(t));
     return t;
   };
   if (nvar() > IPR) {
@@ -412,11 +419,8 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     }
 
     // cell volumes, so a column repair conserves mass, not density (#241)
-    auto vol = pcoord->cell_volume()
-                   .to(cs.options())
-                   .unsqueeze(0)
-                   .contiguous()
-                   .index(interior);
+    auto vol =
+        pcoord->cell_volume_as(cs).unsqueeze(0).contiguous().index(interior);
 
     auto eb = pmb->eb_geometry();
     auto lower_face = eb ? eb->face_fraction[0]
@@ -490,10 +494,11 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     }
     if (dep) {  // write back only the cells a repair changed, cast once
       auto rows = cons.narrow(0, ICY, ny), now = cs.narrow(0, ICY, ny);
-      rows.copy_(torch::where(
-          now.ne(old),
-          (rows.to(torch::kFloat64) + (now - old)).to(rows.scalar_type()),
-          rows));
+      auto moved =
+          rows.scalar_type() == now.scalar_type()
+              ? rows + (now - old)
+              : (rows.to(torch::kFloat64) + (now - old)).to(rows.scalar_type());
+      rows.copy_(torch::where(now.ne(old), moved, rows));
     }
   }
 }
