@@ -132,7 +132,8 @@ ReferenceColumn build_reference_column(ReferenceColumnOptions const& op,
   // kappa grav1 a p0^kappa / theta is a function of z alone and s is its
   // integral from the bottom face. The profiles are piecewise polynomial, so
   // the integral splits at the table heights and takes 8-point Gauss-Legendre
-  // on each smooth piece: exact to rounding at faces and cell centres alike.
+  // on each smooth piece: exact to rounding for the tested profile, at faces
+  // and cell centres alike.
   double const gx[4] = {0.1834346424956498, 0.5255324099163290,
                         0.7966664774136267, 0.9602898564975363};
   double const gw[4] = {0.3626837833783620, 0.3137066458778873,

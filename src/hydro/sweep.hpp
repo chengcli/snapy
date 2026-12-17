@@ -87,9 +87,6 @@ void riemann_solve(HydroImpl& hydro, torch::Tensor lr, int dim,
                    torch::Tensor u_eff = torch::Tensor(),
                    torch::Tensor face_departure = torch::Tensor());
 
-//! CANOE-136 (c) experiment switch (env SNAPY_PERT_ENERGY_FP64)
-bool pert_energy_fp64();
-
 //! called with the unrotated face states before the solve
 using FaceHook = std::function<void(torch::Tensor const&, int)>;
 

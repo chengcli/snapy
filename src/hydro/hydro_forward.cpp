@@ -592,11 +592,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       // scan; x1 ghosts at a reflecting wall continue rho' linearly and p'
       // hydrostatically (dp'/dz = g rho'): the departures of a stratified
       // state are not even about the wall
-      // CANOE-136 (c) experiment (SNAPY_PERT_ENERGY_FP64): the x1 faces,
-      // their column totals and the x1 solve in FP64 from the FP32 departures
-      bool faces64 = pert_energy_fp64() && energy_split() &&
-                     wx1.scalar_type() == torch::kFloat32;
-      auto wp = faces64 ? wx1.to(torch::kFloat64) : wx1.clone();
+      auto wp = wx1.clone();
       wp[IDN] = perturb.density_delta, wp[IPR] = perturb.pressure_delta;
       int il = pmb->pcoord->il(), iu = pmb->pcoord->iu();
       int ng = pmb->pcoord->options->nghost();
@@ -630,11 +626,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       }
       wtmp = precon1->forward(wp, DIM1, /*floor=*/false);
       // face totals for c and h: rho_h at a face is the mean of its cells
-      auto rc = faces64 ? column_cells()[0] : column_cells_as(wtmp)[0];
+      auto rc = column_cells_as(wtmp)[0];
       auto below =
           torch::cat({rc.narrow(0, 0, 1), rc.narrow(0, 0, rc.size(0) - 1)});
       wtmp.select(1, IDN) += (0.5 * (rc + below)).view({1, 1, -1});
-      pressure_base1 = (faces64 ? column_faces() : column_faces_as(w))
+      pressure_base1 = column_faces_as(w)
                            .narrow(0, 0, rc.size(0))
                            .view({1, 1, -1})
                            .expand_as(w[IPR])

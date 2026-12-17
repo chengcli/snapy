@@ -76,8 +76,7 @@ void dry_face_thermo_loop(at::TensorIterator &iter, double gm1, bool residual) {
   });
 }
 
-void dry_face_thermo_cuda(at::TensorIterator &iter, double gm1,
-                          bool residual) {
+void dry_face_thermo_cuda(at::TensorIterator &iter, double gm1, bool residual) {
   at::cuda::CUDAGuard guard(iter.device());
   if (!iter.can_use_32bit_indexing()) {
     for (auto &sub : iter.with_32bit_indexing())
@@ -108,11 +107,11 @@ void riemann_cuda(at::TensorIterator &iter, int kind, int dim,
       // 7 operands, +1 with the face background, +1 with central, +1 with
       // u_eff (the energy split)
       bool bg = iter.ninputs() == 6, ue = params.ueff;
-#define SNAP_HLLC_CUDA(BG, CC, UE)                                        \
-  if (bg == BG && c == CC && ue == UE)                                    \
-    return riemann_cuda_loop<RiemannKind::hllc, 7 + BG + CC + UE, CC, false, \
-                             UE>(iter, dim, params, inv_mu_ratio_m1,      \
-                                 cv_ratio_m1, u0)
+#define SNAP_HLLC_CUDA(BG, CC, UE)                                         \
+  if (bg == BG && c == CC && ue == UE)                                     \
+  return riemann_cuda_loop<RiemannKind::hllc, 7 + BG + CC + UE, CC, false, \
+                           UE>(iter, dim, params, inv_mu_ratio_m1,         \
+                               cv_ratio_m1, u0)
       SNAP_HLLC_CUDA(false, false, false);
       SNAP_HLLC_CUDA(false, false, true);
       SNAP_HLLC_CUDA(false, true, false);
