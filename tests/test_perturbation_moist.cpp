@@ -231,7 +231,8 @@ TEST(PerturbationMoist, limiter_write_back_of_a_repair) {
       auto before = u.cpu().clone();
       double dep_c0 = before[ICY + 1][0][j][i].item<double>();
       auto t0 = tot(u);
-      double cv = t0[0][0][j][i].item<double>(), cc = t0[1][0][j][i].item<double>();
+      double cv = t0[0][0][j][i].item<double>(),
+             cc = t0[1][0][j][i].item<double>();
       ASSERT_LT(cc, 0.) << dev;
       ASSERT_GT(cv + cc, 0.) << "the vapour must cover the deficit";
       ph->peos->apply_conserved_limiter_(u);
@@ -260,8 +261,8 @@ TEST(PerturbationMoist, limiter_write_back_of_a_repair) {
       std::printf(
           "limiter write-back on %s %s, cell i=%d: condensate departure "
           "%.9e -> %.9e (reference %.9e), total after %.3e\n",
-          dev.str().c_str(), c10::toString(u.scalar_type()), i,
-          dep_c0, got[1][0].item<double>(), ref_c, c_after);
+          dev.str().c_str(), c10::toString(u.scalar_type()), i, dep_c0,
+          got[1][0].item<double>(), ref_c, c_after);
     }
   std::remove(p64.c_str());
   std::remove(p32.c_str());

@@ -405,8 +405,7 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(
         Refusal{"no_column", "{dynamics: {reference-column: '-'}}",
                 "needs a reference column"},
-        Refusal{"restart_without_column", "{}",
-                "no 'hydro_ref_column_cells'"},
+        Refusal{"restart_without_column", "{}", "no 'hydro_ref_column_cells'"},
         Refusal{"restart_without_species", "{}", "no 'hydro_ref_species'"},
         Refusal{"anomaly_on", "{dynamics: {anomaly: true}}",
                 "replaces dynamics/anomaly"},
