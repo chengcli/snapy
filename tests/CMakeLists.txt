@@ -644,6 +644,9 @@ snapy_add_python_test(test_fp32_jupiter TIMEOUT 600 LABELS "python;hydro;fp32-ac
 snapy_add_python_test(test_perturbation_flux_split TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 # lane 2: an FP32 perturbation step performs no dtype conversion (CUDA probe)
 snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation;cuda")
+# the probe needs a CUDA build and a visible device; without one it ends with
+# tests/cuda_build.py's SKIP_RETURN_CODE, which ctest then reports as skipped
+set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
