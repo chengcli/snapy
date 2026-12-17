@@ -428,7 +428,7 @@ INSTANTIATE_TEST_SUITE_P(
         Refusal{"non_cartesian",
                 "{geometry: {type: cylindrical, bounds: {x1min: 1.e3, x1max: "
                 "7.4e3, x2min: 0., x2max: 0.1, x3min: 0., x3max: 1.}}}",
-                "Cartesian grids only"},
+                "gnomonic-equiangle cubed sphere only, got 'cylindrical'"},
         Refusal{"gravity_not_along_x1",
                 "{forcing: {const-gravity: {grav1: -9.8, grav2: -1.}}}",
                 "gravity along -x1 only"},
