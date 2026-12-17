@@ -184,15 +184,8 @@ IdealMoistPerturbations IdealMoistImpl::perturbations(
                                                   rho0, gas, cv)
           : kintera::eval_const_cv_pressure_delta(thermal0, gas0, cv0, dthermal,
                                                   dot(drho, gas), dcv);
-  // lane 3: the matching T' from the same split inputs, in the working dtype
-  // (exactly p' = (gas0 + dgas) T' + T0 dgas, T0 = thermal0 / cv0)
-  auto temperature_delta = phydro->options->perturbation()
-                               ? kintera::eval_const_cv_temperature_delta(
-                                     thermal0, cv0, dthermal, dcv)
-                                     .to(stored.scalar_type())
-                               : torch::Tensor();
   return {density0, pressure0, density_delta.to(stored.scalar_type()),
-          pressure_delta.to(stored.scalar_type()), temperature_delta};
+          pressure_delta.to(stored.scalar_type())};
 }
 
 torch::Tensor IdealMoistImpl::compute(std::string ab,

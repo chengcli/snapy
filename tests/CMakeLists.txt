@@ -269,6 +269,7 @@ setup_test(test_check_redo_vapor_deficit)
 setup_test(test_reference_column)
 # dynamics.perturbation lane 3: species departures, phase write-back, Gate 1
 setup_test(test_perturbation_moist)
+set_tests_properties(test_perturbation_moist.${buildl} PROPERTIES LABELS "hydro;perturbation")
 setup_test(test_flux_register)
 # V3 S4: the post-implicit apply after a source's post
 setup_test(test_prescribed_after_sources)

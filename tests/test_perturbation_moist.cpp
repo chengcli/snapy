@@ -13,7 +13,6 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
-#include <snap/eos/ideal_moist.hpp>
 #include <snap/layout/layout.hpp>
 #include <snap/mesh/meshblock.hpp>
 #include <snap/output/restart.hpp>
@@ -264,68 +263,6 @@ TEST(PerturbationMoist, limiter_write_back_of_a_repair) {
           dev.str().c_str(), c10::toString(u.scalar_type()), i,
           dep_c0, got[1][0].item<double>(), ref_c, c_after);
     }
-  std::remove(p64.c_str());
-  std::remove(p32.c_str());
-}
-
-// (5) T' (lane 3, 3.1): the temperature departure that goes with p', from
-// the same split inputs. FP64 state: equal to T(totals) - T0 through the EOS
-// to 1e-11 K. FP32 state (lane 2's storage, precision float32): T' comes
-// back FP32, within 64 eps32 max|T'| of the FP64 T' of the same departures
-// (a totals difference in FP32 rounds at eps32 T0, about 10x that bound)
-TEST(PerturbationMoist, temperature_delta_matches_totals_in_working_dtype) {
-  auto p64 = deck("tprime64", kCloudy);
-  auto p32 = deck("tprime32",
-                  "{dynamics: {precision: float32, riemann-solver: {type: "
-                  "hllc}}}");
-  double const eps32 = std::numeric_limits<float>::epsilon();
-  for (auto dev : devices()) {
-    auto a = make_block(p64, dev);
-    auto va = at_rest(a, p64, dev);
-    auto b = make_block(p32, dev);
-    auto vb = at_rest(b, p32, dev);
-    auto u64 = va.at("hydro_u"), u32 = vb.at("hydro_u");
-    ASSERT_EQ(u32.scalar_type(), torch::kFloat32) << dev;
-    // departures, exactly representable in FP32, in every cell
-    torch::manual_seed(7);
-    auto r = [&](double s) {
-      return s * (torch::rand(u64[0].sizes(), torch::kFloat64) - 0.5);
-    };
-    auto d = torch::zeros_like(u64, torch::kFloat64).cpu();
-    d[IDN] = r(1.e-3), d[IPR] = r(800.);
-    for (int v : {(int)IVX, (int)IVY}) d[v] = r(1.);
-    d[ICY] = r(2.e-5);
-    d[ICY + 1] = 0.5e-6 * torch::rand(u64[0].sizes(), torch::kFloat64);
-    d = d.to(torch::kFloat32).to(torch::kFloat64).to(u64.device());
-    u64.copy_(d);
-    u32.copy_(d);
-    auto& m64 = dynamic_cast<IdealMoistImpl&>(*a->phydro->peos);
-    auto& m32 = dynamic_cast<IdealMoistImpl&>(*b->phydro->peos);
-    auto t64 = m64.perturbations(u64, false).temperature_delta;
-    auto t32 = m32.perturbations(u32, false).temperature_delta;
-    ASSERT_TRUE(t64.defined() && t32.defined()) << dev;
-    EXPECT_EQ(t64.scalar_type(), torch::kFloat64);
-    EXPECT_EQ(t32.scalar_type(), torch::kFloat32) << "T' leaves the FP32 dtype";
-    // the truth: T of the FP64 totals minus T of the reference, via the EOS
-    auto eos = a->phydro->peos;
-    auto temp = [&](torch::Tensor const& stored) {
-      auto w = eos->compute("U->W", {a->phydro->total_u(stored)});
-      return eos->compute("W->T", {w});
-    };
-    auto truth = temp(u64) - temp(torch::zeros_like(u64));
-    auto in = a->part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
-    double tmax = t64.index(in).abs().max().item<double>();
-    double e64 = (t64 - truth).index(in).abs().max().item<double>();
-    double e32 =
-        (t32.to(torch::kFloat64) - t64).index(in).abs().max().item<double>();
-    std::printf(
-        "T' on %s: max|T'| %.3e K, FP64 vs totals %.3e K (<= 1e-11), "
-        "FP32 vs FP64 %.3e K (<= %.3e)\n",
-        dev.str().c_str(), tmax, e64, e32, 64. * eps32 * tmax);
-    EXPECT_GT(tmax, 0.1) << "the departures must move T";
-    EXPECT_LE(e64, 1.e-11) << dev;
-    EXPECT_LE(e32, 64. * eps32 * tmax) << dev;
-  }
   std::remove(p64.c_str());
   std::remove(p32.c_str());
 }
