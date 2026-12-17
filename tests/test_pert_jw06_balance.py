@@ -15,12 +15,20 @@ discrete residual. A column that is the point-value hydrostatic solution of
 its profile leaves a residual at the key-off truncation level; the
 face-mean column (p_c the mean of its faces, an O(dz^2) offset) does not.
 
-Pass: on the cells clear of the x1-wall stencils (levels 3 to 22, nghost from
-either wall), the volume-weighted rms of the key-on radial-momentum tendency
-is at or below the key-off one; the excess rms(L_on - L_off) is printed. RED with the face-mean column: 4.5e-3 against 6.4e-5 there (70x).
-The cells next to the walls are printed but do not gate: they carry an excess
-of their own (about 4e-2 N/m^3 in the bottom cell) that the column does not
-set (the key-on wall ghosts, a separate question).
+Pass, two gates:
+- interior: on the cells clear of the x1-wall stencils (levels 3 to 22,
+  nghost from either wall), the volume-weighted rms of the key-on radial-
+  momentum tendency is at or below the key-off one; the excess
+  rms(L_on - L_off) is printed. RED with the face-mean column: 4.5e-3
+  against 6.4e-5 there (70x).
+- bottom wall cell: its key-on rms is at most WALL_BOUND = 5 times the
+  key-off rms of the same cell. RED with even-parity departure ghosts at the
+  reflecting wall (rho' mirrored, so its vertical gradient is forced to zero
+  at the wall): 4.17e-2 against 1.35e-3 (30.8x). rho' continued linearly and
+  p' hydrostatically through the ghosts gives 2.9e-3 (2.2x). The remainder
+  is a local wall-cell flux/source error that does not converge with dz, so
+  the bound is a fixed multiple, not an order. The other wall levels are
+  printed only.
 
   python test_pert_jw06_balance.py
 """
@@ -36,6 +44,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "examples"))
 import jw06  # noqa: E402
 
 NG, DT, RES, LEVELS = 3, 1.6357368, 24, 26
+WALL_BOUND = 5.0
 
 
 def reference_column(x1min, x1max):
@@ -110,8 +119,22 @@ def main():
               f"({excess / r_off:.3f} of key off)", flush=True)
     r_off, r_on, excess = stats["levels 3-22"]
     ok = r_on <= r_off
-    print("PASS" if ok else "RED: the key-on JW06 state starts out of balance "
-          "(the column's own residual exceeds the key-off truncation)", flush=True)
+    if not ok:
+        print("RED: the key-on JW06 state starts out of balance (the column's "
+              "own residual exceeds the key-off truncation)", flush=True)
+    wall = {}
+    for k in (0, 1, 2, LEVELS - 3, LEVELS - 2, LEVELS - 1):
+        sl = slice(k, k + 1)
+        wall[k] = (rms([l[1] for l in off], vol, sl), rms([l[1] for l in on], vol, sl))
+        print(f"wall level {k}: key off {wall[k][0]:.4e}, key on {wall[k][1]:.4e} "
+              f"N/m^3 (ratio {wall[k][1] / wall[k][0]:.3f})", flush=True)
+    if wall[0][1] > WALL_BOUND * wall[0][0]:
+        ok = False
+        print(f"RED: the bottom wall cell is {wall[0][1] / wall[0][0]:.1f}x key off "
+              f"(bound {WALL_BOUND:g}x): the departure ghosts at the reflecting "
+              "wall are out of balance", flush=True)
+    if ok:
+        print("PASS", flush=True)
     sys.exit(0 if ok else 1)
 
 
