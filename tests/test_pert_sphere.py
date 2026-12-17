@@ -21,7 +21,8 @@ Case -> promise (#419 Lane 5):
                        names its own reason (one-cell radial block, anomaly,
                        perturbation-flux, axial transport/exact, other layout)
   reference      L5.1  one FP64 global radial column, bitwise identical on all
-                       six panels; FP64 C1 residual <= 1e-12 Pa/m
+                       six panels; p at faces and centres within 1e-14 of
+                       the isothermal column's exact solution
   rest           L5.2+L5.3  exact rest: zero tendency on every stage and zero
                        departures after 100 RK3 steps, FP32/FP64, LMARS/HLLC,
                        interpolation orders 2/4, CPU and CUDA (signed zero ok)
@@ -251,15 +252,22 @@ def case_reference():
     faces = [buf(b, "hydro.ref.column_faces") for b in mesh.blocks]
     for n in range(1, 6):
         assert torch.equal(cells[n], cells[0]) and torch.equal(faces[n], faces[0]), n
+    # the isothermal column's exact solution, p = p_b exp(-g (r - r_b) / (R T0)),
+    # at the faces and the cell centres (R from the column's own rho, p, T)
     b = mesh.blocks[0]
-    dx = buf(b, "coord.dx1f").double()
-    il, iu = NG, dx.numel() - NG
+    x1f = buf(b, "coord.x1f").double()
     pf = faces[0].double()
-    rho = cells[0][0].double()
+    rho, pc, tc = (cells[0][k].double() for k in range(3))
     nc = rho.numel()
-    res = ((pf[1:nc + 1] - pf[:nc]) / dx[:nc] + GRAV * rho)[il:iu].abs().max().item()
-    assert res <= 1.0e-12, f"C1 residual {res:.3e} Pa/m"
-    print(f"shared column bitwise on 6 panels; C1 residual {res:.3e} Pa/m")
+    gas = (pc / (rho * tc)).mean().item()
+    assert ((pc / (rho * tc) - gas).abs() / gas).max().item() <= 1.0e-14
+    exact = lambda r: 1.0e5 * torch.exp(-GRAV * (r - R0) / (gas * T0))  # noqa: E731
+    xc = 0.5 * (x1f[1:nc + 1] + x1f[:nc])
+    ef = ((pf[:nc + 1] - exact(x1f[:nc + 1])).abs() / exact(x1f[:nc + 1])).max().item()
+    ec = ((pc - exact(xc)).abs() / exact(xc)).max().item()
+    assert ef <= 1.0e-14 and ec <= 1.0e-14, f"column vs exact: faces {ef:.3e}, centres {ec:.3e}"
+    print(f"shared column bitwise on 6 panels; p vs the exact column: faces {ef:.2e}, "
+          f"centres {ec:.2e} (relative)")
 
 
 def case_rest():
