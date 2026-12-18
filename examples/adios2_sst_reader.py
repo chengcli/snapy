@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """Follow a running SNAPy `adios2` output with `engine: SST` (CANOE-114).
 
-The writer opens one SST stream per block rank, `<basename>.<fileid>[.r<rank>].bp`,
+The writer opens one SST stream per process, `<basename>.<fileid>[.r<process>].bp`,
 with RendezvousReaderCount 0, so a reader may attach late and a slow reader
 cannot stall the model (QueueLimit 3, Discard). This reader attaches to every
-rank stream (listed from the `.index.json` files when the writer has committed
-a step, else the single stream), steps them in lockstep and prints, per step,
-the time and the min/max of every cell field assembled over the ranks (face
-axis on the cubed sphere). It ends when the writer closes its streams.
+process stream (listed from the `.index.json` files when the writer has
+committed a step, else the stream names themselves), steps them in lockstep
+and prints, per step, the time and the min/max of every cell field assembled
+over the blocks of every stream (face axis on the cubed sphere). It ends when
+the writer closes its streams.
 
     python examples/adios2_sst_reader.py <dir> <basename> <fileid> [--timeout 60] [--steps N]
 
 The same layout rules as examples/adios2_reader.py apply: the ADIOS2 step is
-the time axis and every variable carries its global shape, start and count as
-attributes (`<name>/global_shape`, `<name>/start`, `<name>/count`). The reader
-needs the adios2 Python bindings of the same ADIOS2 version as the writer:
-BP5 files read across versions, an SST stream does not.
+the time axis, every global variable carries its shape, and each block of a
+step carries its own start and count (the step's block metadata, so a late
+reader needs no attribute). The reader needs the adios2 Python bindings of the
+same ADIOS2 version as the writer: BP5 files read across versions, an SST
+stream does not.
 """
 import argparse
 import glob
@@ -33,9 +35,9 @@ except ImportError as exc:  # pragma: no cover
 
 
 def stream_paths(directory, basename, fileid):
-    """(stream path, index dict or None) per rank stream: from the index files
-    the writer puts beside each stream after its first step, else the stream
-    names themselves (a reader attached before the first step committed)"""
+    """the process stream paths: from the index files the writer puts beside
+    each stream after its first step, else the stream names themselves (a
+    reader attached before the first step committed)"""
     idx = sorted(glob.glob(os.path.join(directory, f"{basename}.{fileid}*.index.json")))
     if idx:
         out = []
@@ -43,31 +45,16 @@ def stream_paths(directory, basename, fileid):
             with open(p) as f:
                 meta = json.load(f)
             s = meta["stream"]
-            out.append((s if os.path.isabs(s) else os.path.join(directory, os.path.basename(s)), meta))
+            out.append(s if os.path.isabs(s) else os.path.join(directory, os.path.basename(s)))
         return out
-    ranks = sorted(glob.glob(os.path.join(directory, f"{basename}.{fileid}.r*.bp.sst")))
-    paths = [r[:-4] for r in ranks] or [os.path.join(directory, f"{basename}.{fileid}.bp")]
-    return [(p, None) for p in paths]
+    procs = sorted(glob.glob(os.path.join(directory, f"{basename}.{fileid}.r*.bp.sst")))
+    return [r[:-4] for r in procs] or [os.path.join(directory, f"{basename}.{fileid}.bp")]
 
 
 def ints(seq):
-    return [int(x) for x in str(seq).strip("{}[] ").replace(",", " ").split()] if isinstance(seq, str) else [int(x) for x in seq]
-
-
-def region(stream, meta, name):
-    """(global_shape, start, count) of `name` as this stream writes it: from the
-    index file, else from the step's block metadata (SST carries the attributes
-    only in the step that defined them, which a late reader never sees)"""
-    if meta is not None and name in meta["variables"] and meta["variables"][name]["global_shape"]:
-        v = meta["variables"][name]
-        return v["global_shape"], v["start"], v["count"]
-    var = stream.inquire_variable(name)
-    shape = [int(x) for x in var.shape()]
-    if not shape:
-        return None
-    blocks = stream.engine.blocks_info(name, stream.current_step())
-    b = blocks[0]
-    return shape, ints(b["Start"]), ints(b["Count"])
+    if isinstance(seq, str):
+        return [int(x) for x in seq.strip("{}[] ").replace(",", " ").split()]
+    return [int(x) for x in seq]
 
 
 def main(argv=None):
@@ -79,14 +66,12 @@ def main(argv=None):
 
     paths = stream_paths(args.directory, args.basename, args.fileid)
     adios = adios2.Adios()
-    streams, metas = [], []
-    for i, (p, meta) in enumerate(paths):
+    streams = []
+    for i, p in enumerate(paths):
         io = adios.declare_io(f"sst_reader_{i}")
         io.set_engine("SST")
         streams.append(adios2.Stream(io, p, "r"))
-        metas.append(meta)
-    print(f"attached to {len(streams)} SST stream(s): {[os.path.basename(p) for p, _ in paths]}"
-          f" ({sum(m is not None for m in metas)} with an index file)", flush=True)
+    print(f"attached to {len(streams)} SST stream(s): {[os.path.basename(p) for p in paths]}", flush=True)
 
     nsteps = 0
     t0 = time.time()
@@ -97,22 +82,24 @@ def main(argv=None):
             if any(ok):
                 print("streams out of lockstep, stopping:", [str(st) for st in status], flush=True)
             break
-        # assemble every variable with a global shape from the ranks
+        # assemble every variable with a global shape from the blocks of every stream
         names = sorted(n for n in streams[0].available_variables()
                        if n not in ("time", "file_number", "x1", "x2", "x3", "lon", "lat"))
         t = float(np.asarray(streams[0].read(streams[0].inquire_variable("time"))).ravel()[0])
         line = [f"step {nsteps} time {t:g}"]
         for name in names:
             full = None
-            for s, meta in zip(streams, metas):
-                reg = region(s, meta, name)
-                if reg is None:
+            for s in streams:
+                var = s.inquire_variable(name)
+                shape = [int(x) for x in var.shape()]
+                if not shape:
                     break  # block-local variable
-                shape, start, count = reg
-                data = np.asarray(s.read(s.inquire_variable(name), start, count)).reshape(count)
-                if full is None:
-                    full = np.zeros(shape, dtype=data.dtype)
-                full[tuple(slice(a, a + c) for a, c in zip(start, count))] = data
+                for b in s.engine.blocks_info(name, s.current_step()):
+                    start, count = ints(b["Start"]), ints(b["Count"])
+                    data = np.asarray(s.read(var, start, count)).reshape(count)
+                    if full is None:
+                        full = np.zeros(shape, dtype=data.dtype)
+                    full[tuple(slice(a, a + c) for a, c in zip(start, count))] = data
             if full is not None:
                 line.append(f"{name} min {full.min():.6g} max {full.max():.6g}")
         for s in streams:

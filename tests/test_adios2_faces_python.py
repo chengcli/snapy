@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Lane 5 (adios2 output), CANOE-108: the six-panel layout of the BP5 streams.
+"""Lane 5 (adios2 output), CANOE-108: the six-panel layout of a BP5 stream.
 
 The shallow_splash_mesh6 deck (six panels, one process) runs two steps through
-`type: adios2` (BP5). Every block rank must write its own stream,
-`shallow_splash.out0.r<rank>.bp`, with the cell fields as global arrays
-[x1, 6, x3, x2] and its block at (0, face, 0, 0), lon and lat as [6, x3, x2],
-the stream attributes and an index file beside the stream; and
-examples/adios2_reader.py must assemble every face from the six streams, each
-face equal to that stream's own block.
+`type: adios2` (BP5). The process must write one stream,
+`shallow_splash.out0.bp`, holding all six panel blocks: the cell fields as
+global arrays [x1, 6, x3, x2] with each block at (0, face, 0, 0), lon and lat
+as [6, x3, x2] with each block at (face, 0, 0), the stream attributes
+(`layout`, per block `<name>/r<rank>/start`) and the index file beside the
+stream listing the six blocks; and examples/adios2_reader.py must assemble
+every face from the stream, each face equal to the block the stream holds for
+it.
 
     python tests/test_adios2_faces_python.py --build-dir <build> --build-type release
 
@@ -34,6 +36,10 @@ ROOT = HERE.parents[0]
 def skip(why):
     print("SKIP:", why, flush=True)
     sys.exit(SKIP)
+
+
+def ints(text):
+    return [int(x) for x in str(text).strip("{}[] ").replace(",", " ").split()]
 
 
 def main():
@@ -69,66 +75,81 @@ def main():
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=work, check=True)
 
-    bps = sorted(glob.glob(str(work / "shallow_splash.out0.r*.bp")))
     bad = []
-    if len(bps) != 6:
-        bad.append(f"expected six rank streams, found {[Path(b).name for b in bps]}")
+    bps = sorted(glob.glob(str(work / "shallow_splash.out0*.bp")))
+    if [Path(b).name for b in bps] != ["shallow_splash.out0.bp"]:
+        bad.append(f"expected one process stream shallow_splash.out0.bp, found {[Path(b).name for b in bps]}")
     blocks = {}
-    for bp in bps:
-        rank = int(Path(bp).name.split(".r")[1].split(".")[0])
+    nsteps = 0
+    if not bad:
+        bp = bps[0]
         idx_path = bp[:-3] + ".index.json"
         if not os.path.exists(idx_path):
-            bad.append(f"r{rank}: no index file {idx_path}")
-            continue
-        idx = json.load(open(idx_path))
-        face = idx.get("face")
-        with adios2.FileReader(bp) as f:
-            av = f.available_variables()
-            nsteps = int(av["time"]["AvailableStepsCount"])
-            attrs = f.available_attributes()
-            if attrs.get("layout", {}).get("Value", "").strip('"') != "cubed-sphere":
-                bad.append(f"r{rank}: layout attribute {attrs.get('layout')}")
-            for name, shape, start, count in (("rho", [1, 6, 48, 48], [0, face, 0, 0], [1, 1, 48, 48]),
-                                              ("lon", [6, 48, 48], [face, 0, 0], [1, 48, 48]),
-                                              ("lat", [6, 48, 48], [face, 0, 0], [1, 48, 48])):
-                var = f.inquire_variable(name)
-                if var is None:
-                    bad.append(f"r{rank}: {name} missing"); continue
-                if list(var.shape()) != shape:
-                    bad.append(f"r{rank}: {name} shape {list(var.shape())} != {shape}")
-                info = f.all_blocks_info(name)[nsteps - 1 if name == "rho" else 0]
-                starts = {(b["Start"], b["Count"]) for b in info}
-                want = (",".join(map(str, start)), ",".join(map(str, count)))
-                if starts != {want}:
-                    bad.append(f"r{rank}: {name} blocks {starts} != {want}")
-                meta = idx["variables"].get(name)
-                if meta != {"global_shape": shape, "start": start, "count": count}:
-                    bad.append(f"r{rank}: index {name} {meta}")
-                a = f"{name}/start"
-                if a not in attrs or [int(x) for x in attrs[a]["Value"].strip("{} ").split(",")] != start:
-                    bad.append(f"r{rank}: attribute {a} {attrs.get(a)}")
-            # this stream's own block of rho at the last step
-            var = f.inquire_variable("rho")
-            var.set_step_selection([nsteps - 1, 1])
-            var.set_selection([[0, face, 0, 0], [1, 1, 48, 48]])
-            blocks[face] = np.asarray(f.read(var)).reshape(48, 48)
-        print(f"r{rank}: face {face}, {nsteps} steps, layout/shape/blocks/index ok", flush=True)
+            bad.append(f"no index file {idx_path}")
+        else:
+            idx = json.load(open(idx_path))
+            faces = sorted(b["face"] for b in idx["blocks"])
+            if faces != list(range(6)):
+                bad.append(f"index: faces {faces}")
+            if idx.get("process") != 0 or idx.get("layout") != "cubed-sphere":
+                bad.append(f"index: process {idx.get('process')} layout {idx.get('layout')}")
+            with adios2.FileReader(bp) as f:
+                av = f.available_variables()
+                nsteps = int(av["time"]["AvailableStepsCount"])
+                attrs = f.available_attributes()
+                if attrs.get("layout", {}).get("Value", "").strip('"') != "cubed-sphere":
+                    bad.append(f"layout attribute {attrs.get('layout')}")
+                if ints(attrs.get("faces", {}).get("Value", "")) != faces:
+                    bad.append(f"faces attribute {attrs.get('faces')}")
+                for name, shape, count in (("rho", [1, 6, 48, 48], [1, 1, 48, 48]),
+                                           ("lon", [6, 48, 48], [1, 48, 48]),
+                                           ("lat", [6, 48, 48], [1, 48, 48])):
+                    var = f.inquire_variable(name)
+                    if var is None:
+                        bad.append(f"{name} missing"); continue
+                    if list(var.shape()) != shape:
+                        bad.append(f"{name} shape {list(var.shape())} != {shape}")
+                    if idx["variables"].get(name) != {"global_shape": shape}:
+                        bad.append(f"index: {name} global_shape {idx['variables'].get(name)}")
+                    # every panel's block in the step: six blocks, one per face
+                    info = f.all_blocks_info(name)[nsteps - 1 if name == "rho" else 0]
+                    starts = {(b["Start"], b["Count"]) for b in info}
+                    want = {(",".join(map(str, ([0, face] if name == "rho" else [face]) + [0, 0])),
+                             ",".join(map(str, count))) for face in range(6)}
+                    if starts != want:
+                        bad.append(f"{name} blocks {sorted(starts)} != {sorted(want)}")
+                    for b in idx["blocks"]:
+                        face, rank = b["face"], b["rank"]
+                        start = ([0, face] if name == "rho" else [face]) + [0, 0]
+                        meta = b["variables"].get(name)
+                        if meta != {"start": start, "count": count}:
+                            bad.append(f"index: block r{rank} {name} {meta}")
+                        a = f"{name}/r{rank}/start"
+                        if a not in attrs or ints(attrs[a]["Value"]) != start:
+                            bad.append(f"attribute {a} {attrs.get(a)}")
+                # each face's own block of rho at the last step
+                var = f.inquire_variable("rho")
+                for face in range(6):
+                    var.set_step_selection([nsteps - 1, 1])
+                    var.set_selection([[0, face, 0, 0], [1, 1, 48, 48]])
+                    blocks[face] = np.asarray(f.read(var)).reshape(48, 48)
+            print(f"stream: {nsteps} steps, six blocks, layout/shape/blocks/index ok", flush=True)
 
     if not bad:
         run = adios2_reader.Run(str(work), "shallow_splash", "out0")
-        if run.steps != 3 or len(run.blocks) != 6:
-            bad.append(f"reader: steps {run.steps}, blocks {len(run.blocks)}")
-        rho = run.read("rho")           # raises if any cell is written by no stream
+        if run.steps != nsteps or len(run.blocks) != 6 or len(run.streams) != 1:
+            bad.append(f"reader: steps {run.steps}, blocks {len(run.blocks)}, streams {len(run.streams)}")
+        rho = run.read("rho")           # raises if any cell is written by no block
         lon = run.read("lon")
         for face, blk in blocks.items():
             d = np.abs(rho[0, face] - blk).max()
             if d != 0.0:
-                bad.append(f"reader: face {face} differs from its stream's block by {d:.3e}")
+                bad.append(f"reader: face {face} differs from the stream's block by {d:.3e}")
         if rho.shape != (1, 6, 48, 48) or lon.shape != (6, 48, 48):
             bad.append(f"reader shapes {rho.shape} {lon.shape}")
         if not np.isfinite(lon).all() or lon.min() < -2 * np.pi or lon.max() > 2 * np.pi:
             bad.append("reader: lon out of range")
-        print(f"reader: rho {rho.shape} assembled from six streams, every face equal to its own block; "
+        print(f"reader: rho {rho.shape} assembled from one stream, every face equal to its own block; "
               f"lon {lon.shape} in [{lon.min():.3f}, {lon.max():.3f}]", flush=True)
     for b in bad:
         print("FAIL", b, flush=True)
