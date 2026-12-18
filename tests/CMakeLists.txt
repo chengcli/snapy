@@ -438,10 +438,10 @@ if(ADIOS2 AND BUILD_EXAMPLES)
     TIMEOUT 300
     SKIP_RETURN_CODE 125
   )
-  # one stream per process on an uneven decomposition (straka, two processes,
-  # four blocks at three per process): both streams commit every step and the
-  # assembled field equals the combined netcdf file (skips without NETCDF,
-  # torchrun or the adios2 / netCDF4 bindings)
+  # one stream per process holding several blocks (straka, two processes, two
+  # blocks each): both streams commit every step and the assembled field equals
+  # the combined netcdf file (skips without NETCDF, torchrun or the adios2 /
+  # netCDF4 bindings)
   add_test(
     NAME test_adios2_uneven_python
     COMMAND ${Python3_EXECUTABLE}

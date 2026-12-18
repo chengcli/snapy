@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Lane 5 (adios2 output): one stream per process on an uneven decomposition.
+"""Lane 5 (adios2 output): one stream per process holding several blocks.
 
 The straka example runs two steps on two processes (gloo) with four blocks at
-three per process, so process 0 owns three blocks and the tail process one,
-writing the same fields through `type: adios2` (BP5) and `type: netcdf` side
-by side. Every process must write its own stream, `straka.out0.r<process>.bp`,
-with its blocks at their global offsets and the same number of committed steps
-on both (the tail process's step completes on its real local block count), and
+two per process, writing the same fields through `type: adios2` (BP5) and
+`type: netcdf` side by side. Every process must write its own stream,
+`straka.out0.r<process>.bp`, holding both of its blocks at their global
+offsets, with the same number of committed steps on both processes, and
 examples/adios2_reader.py must assemble `rho` from the two streams equal,
 bitwise, to the combined NetCDF file of the same step.
+
+The tail process of an uneven decomposition (fewer blocks than
+blocks_per_process) is not built here: a Mesh always holds blocks_per_process
+blocks, and bare blocks built one after another barrier once each in
+initialize, so the uneven case needs lane 1's two-process harness. The sink
+has no block count of its own; the step completes when lane 1's OutputStream
+calls end_step after the process's real local blocks, which that lane gated.
 
     python tests/test_adios2_uneven_python.py --build-dir <build> --build-type release
 
@@ -64,10 +70,10 @@ def main():
     sys.path.insert(0, str(ROOT / "examples"))
     import adios2_reader  # noqa: E402
 
-    work = Path(tempfile.mkdtemp(prefix="adios2_uneven_", dir=os.environ.get("TMPDIR", "/tmp")))
+    work = Path(tempfile.mkdtemp(prefix="adios2_multiblock_", dir=os.environ.get("TMPDIR", "/tmp")))
     cfg = yaml.safe_load((ROOT / "examples" / "straka.yaml").read_text())
     cfg["distribute"].update({"layout": "slab", "nb2": 4, "nb3": 1,
-                              "blocks_per_process": 3, "backend": "gloo"})
+                              "blocks_per_process": 2, "backend": "gloo"})
     cfg["integration"].update({"nlim": 2, "tlim": 1.0e30, "ncycle_out": 1})
     cfg["outputs"] = [{"type": "adios2", "dt": 1.0e-3, "variables": ["prim"]},
                       {"type": "netcdf", "dt": 1.0e-3, "variables": ["prim"]}]
@@ -84,20 +90,21 @@ def main():
         bad.append(f"expected one stream per process, found {names}")
     steps = {}
     if not bad:
-        want_blocks = {0: 3, 1: 1}
         for bp in bps:
             proc = int(Path(bp).name.split(".r")[1].split(".")[0])
             idx = json.load(open(bp[:-3] + ".index.json"))
-            if idx["process"] != proc or len(idx["blocks"]) != want_blocks[proc]:
-                bad.append(f"r{proc}: index process {idx['process']}, blocks {len(idx['blocks'])} != {want_blocks[proc]}")
+            ranks = sorted(b["rank"] for b in idx["blocks"])
+            if idx["process"] != proc or ranks != [2 * proc, 2 * proc + 1]:
+                bad.append(f"r{proc}: index process {idx['process']}, block ranks {ranks}")
             with adios2.FileReader(bp) as f:
                 steps[proc] = int(f.available_variables()["time"]["AvailableStepsCount"])
                 info = f.all_blocks_info("rho")[steps[proc] - 1]
-                if len(info) != want_blocks[proc]:
-                    bad.append(f"r{proc}: {len(info)} rho blocks in the last step != {want_blocks[proc]}")
+                starts = sorted(b["Start"] for b in info)
+                if starts != [f"0,0,{64 * (2 * proc + i)}" for i in range(2)]:
+                    bad.append(f"r{proc}: rho blocks in the last step at {starts}")
                 if list(f.inquire_variable("rho").shape()) != [64, 1, 256]:
                     bad.append(f"r{proc}: rho shape {list(f.inquire_variable('rho').shape())}")
-            print(f"r{proc}: {steps[proc]} steps, {want_blocks[proc]} block(s)", flush=True)
+            print(f"r{proc}: {steps[proc]} steps, two blocks", flush=True)
         if len(set(steps.values())) != 1:
             bad.append(f"committed steps differ between the processes: {steps}")
 
@@ -124,13 +131,13 @@ def main():
             bad.append(f"rho differs from the combined netcdf by {d:.3e}")
         if abs(t_bp - t_nc) > 1e-6 * max(1.0, abs(t_bp)):
             bad.append(f"step time adios2 {t_bp} netcdf {t_nc}")
-        print(f"reader: rho {rho.shape} from two streams (3 + 1 blocks) equals the combined netcdf "
+        print(f"reader: rho {rho.shape} from two streams (2 + 2 blocks) equals the combined netcdf "
               f"at step {last} (t = {t_bp:g}) bitwise", flush=True)
     for b in bad:
         print("FAIL", b, flush=True)
     if not bad:
         shutil.rmtree(work, ignore_errors=True)
-        print("adios2 uneven decomposition OK", flush=True)
+        print("adios2 per-process multi-block streams OK", flush=True)
     else:
         print("work dir kept:", work, flush=True)
     sys.exit(1 if bad else 0)
