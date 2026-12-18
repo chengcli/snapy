@@ -438,6 +438,22 @@ if(ADIOS2 AND BUILD_EXAMPLES)
     TIMEOUT 300
     SKIP_RETURN_CODE 125
   )
+  # one stream per process on an uneven decomposition (straka, two processes,
+  # four blocks at three per process): both streams commit every step and the
+  # assembled field equals the combined netcdf file (skips without NETCDF,
+  # torchrun or the adios2 / netCDF4 bindings)
+  add_test(
+    NAME test_adios2_uneven_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_uneven_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_uneven_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
 endif()
 
 # Every python ctest that imports snapy goes through this, so it is enrolled for

@@ -39,6 +39,9 @@ struct Frame {
 
   //! one copy per field to the host, cast to float64 once (#350)
   void to_host();
+  //! the values where the model holds them (a sink that accepts the device
+  //! space): the same [nx4, nx3, nx2, nx1] view, contiguous, no copy, no cast
+  void to_frame();
   //! slices, then sums; false when a slice misses this block
   bool transform(MeshBlockImpl const* pmb, OutputOptionsImpl const& op);
   //! how f is written: 'c' cells, '1'-'3' faces along x1-x3, 'z' a column
