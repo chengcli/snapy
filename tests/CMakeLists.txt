@@ -775,6 +775,8 @@ set_tests_properties(test_lmars_fp32_nocast_python PROPERTIES SKIP_RETURN_CODE 1
 snapy_add_python_test(test_perturbation_tracer_precision TIMEOUT 300
                       LABELS "python;hydro;perturbation;fp32-dynamics")
 snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
+# R2-5: a zero density at a reference-cloud level reaches the phase step as an FP64 total of exactly 0
+snapy_add_python_test(test_perturbation_residue_clamp TIMEOUT 300 LABELS "python;hydro;perturbation")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240
