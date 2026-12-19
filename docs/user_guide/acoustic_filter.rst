@@ -1,0 +1,645 @@
+.. _acoustic-filter:
+
+Conservative acoustic filtering in FP32
+=======================================
+
+Use this option to take longer explicit RK3 steps in low-Mach atmospheric
+flows when grid-scale sound limits the step. It reduces the pressure response
+to short waves by moving mass, momentum and energy between cells. Long waves
+still propagate. If the result depends on acoustic arrival times, shocks or
+small-scale symmetry, check the error against an unfiltered run.
+
+The filter is **off by default**. In two dimensions, a configured CFL of
+0.9 or less bypasses the correction. At 1.8 the correction has full strength.
+This doubles the requested step relative to a run at 0.9 for the same state.
+The linear stability limit, the number of accepted steps and elapsed
+time are separate measurements.
+
+Configuration
+-------------
+
+This fragment assumes a Cartesian dry-air deck with the dry species defined
+under ``species``. Keep the problem's full geometry, initial conditions and
+boundary conditions. The benchmark commands below generate complete decks.
+
+.. code-block:: yaml
+
+   dynamics:
+     precision: float32
+     perturbation: true
+     acoustic-filter: true
+     conversion-order: 2
+     reference-column: {pressure: 1.e5, potential-temperature: [300.]}
+     equation-of-state: {type: ideal-moist, limiter: true}
+     reconstruct:
+       vertical:   {type: wenoz, scale: false, shock: false}
+       horizontal: {type: wenoz, scale: false, shock: false}
+     riemann-solver: {type: hllc}
+   integration:
+     type: rk3
+     implicit-scheme: 0
+     execution: eager
+     redo: true
+     cfl: 1.8
+   forcing:
+     const-gravity: {grav1: -9.8}
+
+* Choose ``hllc`` or ``lmars`` and ``weno5`` or ``wenoz`` independently.
+  With ``shock: false`` the pressure and velocity traces use CP5. The
+  nonlinear WENO choice still affects density and composition.
+* Use ``ideal-moist`` even for dry air. For a moist column add the vapor and
+  condensate species and supply the reference composition. For example,
+  ``temperature: [300.]`` with ``mass-fractions: {H2O: [0.01]}`` describes an
+  isothermal column with one percent vapor by mass. Use ``temperature`` in
+  place of ``potential-temperature``. Constant potential temperature in the
+  dry example gives a stratified temperature profile. Bryan's driver
+  supplies its own bubble-free moist column.
+* Set ``geometry.cells.nghost`` to 3 and keep at least three owned cells
+  per active direction in each block. Use ``cartesian`` or
+  ``gnomonic-equiangle`` with the ``cubed-sphere`` layout. On the sphere
+  leave axial momentum conservation off.
+* Use full gravity along negative :math:`x_1` and all active flux directions.
+  Omit the separate ``anomaly`` and ``perturbation-flux`` options. The filter
+  excludes implicit correction, sedimentation, diffusion, passive scalars
+  and embedded boundaries. Use eager execution. Automatic selection falls
+  back to eager because the intermediate exchanges occur inside the stage.
+
+From the conservative stage to a pressure increment
+---------------------------------------------------
+
+Let :math:`U=(\rho_s,\boldsymbol m,E)` collect the partial densities of
+dry air and all other species, momentum density and gas energy density
+(including kinetic energy). Write :math:`U=U_0(x_1)+U'`, where the prescribed
+hydrostatic reference is fixed in time. Thus :math:`\delta U'=\delta U`.
+The standard hydro stage computes its Euler increment from face fluxes
+and source terms, including the balanced pressure force and gravity work,
+
+.. math::
+
+   \delta U_i = -\frac{\Delta t}{V_i}
+       \sum_{f\in\partial i} A_f F_{if} + \Delta t\,S_i .
+
+Here :math:`F_{if}` is outward and includes the usual face corrections.
+The filter reads the resulting increment after flux limiting and before
+the RK combination. Each RK stage uses its own current primitive state.
+The stage's Euler candidate becomes :math:`U'_i+\delta U_i+\Delta U_i`,
+with the additional exchange :math:`\Delta U_i` defined below. The method
+uses no elliptic solve. It leaves registered face fluxes unchanged, so a
+regional budget based only on face fluxes misses the extra transfers.
+
+For the ideal-moist EOS, let :math:`Y_s=\rho_s/\rho`,
+:math:`\rho=\sum_s\rho_s`, :math:`\boldsymbol u=\boldsymbol m/\rho`
+and :math:`K=|\boldsymbol u|^2/2` in an orthonormal frame.
+Write :math:`(c_v,R,b)=\sum_sY_s(c_{v,s},R_s,b_s)` for the mixture heat
+capacity, gas constant and energy offset. Condensed species have
+:math:`R_s=0`. The stage EOS supplies the coefficients. At fixed composition,
+
+.. math::
+
+   p=\rho R T,\qquad E=\rho(c_v T+b+K),\qquad
+   H=(c_v+R)T+b+K,\qquad c^2=(1+R/c_v)R T .
+
+The derivative allows each partial density to vary independently. Differentiate
+the internal energy and pressure before eliminating :math:`\delta T`,
+
+.. math::
+
+   \begin{aligned}
+   \rho c_v\delta T &=
+   \delta E-\boldsymbol u\cdot\delta\boldsymbol m + K\delta\rho
+   -\sum_s (b_s+T c_{v,s})\delta\rho_s,\\
+   \delta p &= \rho R\delta T+T\sum_s R_s\delta\rho_s .
+   \end{aligned}
+
+The scalar to exchange has units of density,
+
+.. math::
+
+   r=\frac{\delta p}{c^2} =
+   \frac{\delta E-\boldsymbol u\cdot\delta\boldsymbol m+K\delta\rho
+   -\sum_s b_s\delta\rho_s+
+   T\left[(c_v/R)\sum_s R_s\delta\rho_s-\sum_s c_{v,s}\delta\rho_s\right]}
+   {(c_v+R)T} .
+
+This is a frozen-phase derivative. The normal phase adjustment still runs.
+Dropping the composition terms would interpret changes of species or binding
+energy as compression. In a uniform state the direction
+:math:`(Y_s,\boldsymbol u,H)\,d\rho` preserves velocity, composition and
+specific entropy to first order, with :math:`dp=c^2 d\rho`. Moving mass
+along that direction changes the pressure increment while leaving the linear
+contact and shear modes alone. In a stratified or condensing flow the
+decomposition is approximate. The filter responds to any source in the
+hydro increment that changes the projected pressure.
+
+
+Riemann flux and pressure precision
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+HLLC and LMARS both use the existing face reconstruction. For FP32 LMARS
+let :math:`p'_L,p'_R` be departures from a common face pressure
+:math:`p_0` and :math:`Z=\bar\rho\bar c` the acoustic impedance.
+The face velocity and pressure contribution are
+
+.. math::
+
+   u_* = \frac{u_L+u_R}{2}+\frac{p'_L-p'_R}{2Z},\qquad
+   p'_* = \frac{p'_L+p'_R}{2}+\frac{Z}{2}(u_L-u_R).
+
+Computing the jump from departures preserves pressure differences smaller
+than one FP32 spacing at :math:`p_0`. The sound speed uses total pressure.
+The dry Cartesian energy split transports the common reference enthalpy
+density :math:`\gamma p_0/(\gamma-1)` at :math:`u_*` in the high-precision
+part of the flux. Moist and spherical runs use the full enthalpy flux.
+
+Spatial response
+----------------
+
+Let :math:`C` be the configured CFL, :math:`C_0=0.9` for a vertical plane
+and :math:`C_0=0.7` for three active directions. The strength multiplies
+the conservative exchange. The ideal uniform-grid operator on :math:`r` is
+
+.. math::
+
+   a(C)=\begin{cases}
+      0 & 0<C\le C_0,\\
+      \dfrac{1-(C_0/C)^2}{1-(C_0/1.8)^2} & C_0<C\le1.8,
+   \end{cases}
+   \qquad \mathcal S=I+a(\mathcal T-I).
+
+The ramp follows the inverse square of the desired step since the wave
+frequency scales as the square root of the pressure response. A shorter
+last step or a retry retains the configured strength. The code rejects a
+configured CFL above 1.8. Reduce the CFL if retries or solution differences
+grow. Set ``acoustic-filter: false`` for an unfiltered control.
+
+Vertical plane
+~~~~~~~~~~~~~~
+
+Let :math:`A_{lm}` average the distinct signed permutations of offset
+:math:`(l,m)` in cells. With uniform volumes and no limiting,
+
+.. math::
+
+   \mathcal T_2=\frac{49 I +30 A_{10}+17 A_{11}+29 A_{20}
+                     +18 A_{21}-15 A_{33}}{128} .
+
+There are four points in each orbit except :math:`A_{21}`, which has eight.
+The central coefficient follows from the neighbor differences. The sum is
+one and the radial second moment cancels,
+
+.. math::
+
+   30+2(17)+4(29)+5(18)-18(15)=0.
+
+By symmetry :math:`\widehat{\mathcal T}_2=1+O(|\boldsymbol\theta|^4)` at
+small grid angle. To evaluate it, replace :math:`A_{lm}` by
+
+.. math::
+
+   \frac{\cos(l\theta_1)\cos(m\theta_2)
+        +\cos(m\theta_1)\cos(l\theta_2)}{2} .
+
+The radius is three cells **on the increment**. Reconstruction reads its
+own halos first. The combined dependency on the initial state can extend
+farther than three cells, so exchanging the newly computed increment is
+essential. In a single vertical column the absent horizontal offset collapses
+to zero.
+
+Three dimensions and the cubed sphere
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use only face neighbors :math:`j\sim i`, with volume :math:`V_i`. Define
+
+.. math::
+
+   (Q f)_i=f_i+\mu\sum_{j\sim i}
+     \frac{\min(V_i,V_j)}{V_i}(f_j-f_i),\qquad \mu=\frac9{64}.
+
+Start with :math:`g=r` and repeat :math:`g\leftarrow r+Qg` three times.
+The final transfer uses :math:`0.9(Q-I)g`, giving
+
+.. math::
+
+   \mathcal T_3=0.1I+0.9Q^4,\qquad
+   \widehat{\mathcal T}_3=0.1+0.9
+   \left(1-\frac9{16}\sum_{d=1}^{3}\sin^2(\theta_d/2)\right)^4 .
+
+The Fourier expression assumes a periodic uniform cube. The leading
+long-wave change is quadratic in grid angle. This is a larger modification
+of resolved sound than in a vertical plane. Four successive nearest-neighbor
+operations reach four graph edges while requiring only one halo layer per
+exchange. A panel corner needs no choice of diagonal neighbor.
+
+.. figure:: ../_static/acoustic/response.png
+   :alt: Signed stencil coefficients and pressure response versus grid angle.
+   :width: 100%
+
+   Full-strength response for a uniform background. Each nonzero component
+   of the grid angle is the same along a given cut. Unity preserves the
+   pressure tendency of main. This multiplier acts on one equation of
+   the linear system and differs from a wave-speed ratio.
+
+
+Pairwise transfer and energy balance
+-------------------------------------
+
+Each pair uses the same volume factor and the same donor on both sides.
+For a plane take :math:`g=r` and divide each off-center coefficient of
+:math:`\mathcal T_2` by its orbit size to obtain :math:`w_{ij}`. In 3D
+use the accumulated :math:`g` and :math:`w_{ij}=0.9\mu`. Define the
+available density and the signed mass entering :math:`i` from :math:`j` by
+
+.. math::
+
+   \begin{aligned}
+   B_i&=\max\left(0,\min\left[\rho_i,
+     \min_{s:Y_{s,i}>0}\frac{\rho_{s,i}+\delta\rho_{s,i}}{Y_{s,i}}\right]\right),\\
+   M_{ij}&=a\,|w_{ij}|\min(V_i,V_j)\,
+      \operatorname{clip}\left(\operatorname{sgn}(w_{ij})(g_j-g_i),
+                              -B_i,B_j\right).
+   \end{aligned}
+
+Take the sign of the weight **before** selecting the donor. A positive
+:math:`M_{ij}` uses donor :math:`d=j`, a negative one uses :math:`d=i`.
+The sum of the absolute outgoing weights is at most :math:`109/128` in a
+plane and :math:`6(0.9)\mu` in 3D. Since both bounds are below one, even
+simultaneous outflows cannot exhaust a species that had a nonnegative
+provisional density. This bound assumes physical mass fractions. It cannot
+repair a negative provisional state or guarantee positive internal energy.
+
+For each partner add the following densities, with
+:math:`\Phi_i=-g_1(x_{1v,i}-x_{1,\min})` and :math:`g_1<0`,
+
+.. math::
+
+   \begin{aligned}
+   V_i\Delta\rho_{s,i} &= \sum_j M_{ij}Y_{s,d},\\
+   V_i\Delta\boldsymbol m_i &= \sum_j M_{ij}
+                    \frac{\boldsymbol u_i+\boldsymbol u_j}{2},\\
+   V_i\Delta E_i^{\rm pair} &= \sum_j M_{ij}
+                    \left(H_{ij}+\frac{\Phi_j-\Phi_i}{2}\right).
+   \end{aligned}
+
+Dry air receives the residual after all explicit species. For a dry fluid
+:math:`H_{ij}=(H_i+H_j)/2`. With additional species use :math:`H_d` so
+their offsets travel with their mass. The mean velocity makes the transfer
+of momentum consistent with the first variation of kinetic energy at both
+ends. In exact arithmetic :math:`M_{ji}=-M_{ij}`. The two gas-energy changes
+sum to :math:`M_{ij}(\Phi_j-\Phi_i)`, exactly the negative of the change in
+cell-center potential energy.
+
+SNAPy also accounts for the variation of density inside a vertical cell.
+For the extra density :math:`\Delta\rho_i=\sum_j M_{ij}/V_i`, add the same
+moment correction used by gravity,
+
+.. math::
+
+   \Delta E_i=\Delta E_i^{\rm pair}+g_1
+      \left[\sigma_i^2 D_1(\Delta\rho)_i+
+             (\bar x_{1,i}-x_{1v,i})\Delta\rho_i\right].
+
+Here :math:`D_1` is the centroid slope, and :math:`\bar x_1,\sigma^2` are
+the centroid and variance under the cell measure. A uniform Cartesian cell
+has variance :math:`\Delta x_1^2/12` and zero centroid shift. On the sphere
+the radial measure is :math:`x_1^2\,dx_1`. This term balances the corresponding
+subcell contribution to potential energy. The invariant is gas plus
+gravitational energy. Pairwise conservation alone says little about the
+accuracy of buoyancy, phase changes or the resolved wave spectrum.
+
+
+Communication and panel geometry
+---------------------------------
+
+The filter has its own message tags. It uses the existing mesh exchange,
+panel orientation table and vector transformations. With the option off
+there are no filter allocations, exchanges or changes to the panel fluxes.
+In particular the existing JW06 mixed-precision anomaly configuration and
+its CUDA graph eligibility are independent of this option.
+
+#. Each block projects owned cells and packs :math:`r`, velocity, enthalpy,
+   mass fractions, available density, volume and potential. In 2D the
+   vertical exchange precedes the horizontal one. The latter carries the
+   newly filled vertical ghosts, including diagonal partners in a different
+   block. Local periodic faces wrap. Physical faces extend the **partner
+   index** by reflection, without reversing the partner velocity. This is
+   a closed correction at the boundary. The physical flux still uses the
+   problem's normal boundary condition.
+#. In 3D exchange one layer of this packet and one scalar layer after each
+   of the three recurrences. All horizontal sends are posted before waiting
+   for any receives. Across a panel seam the neighboring direction may
+   switch from :math:`x_2` to :math:`x_3` and the index along the edge may
+   reverse. These are direct face partners, with no interpolation at panel
+   corners.
+#. Form momentum transfers in global Cartesian components. On a panel,
+   convert the local contravariant velocity to Cartesian before exchange
+   and return the correction to the local covariant momentum basis. In
+   the EOS projection contract contravariant velocity with covariant
+   momentum. This keeps the work independent of the panel frame.
+#. For a vertical partition exchange the extra density row needed by the
+   gravity slope. Every exchange uses the mesh's local block transport
+   for same-process peers and the process group for remote peers. Run all
+   blocks of a mesh together so their stage exchanges can complete.
+
+For example, a Cartesian slab with four blocks uses the following layout
+on two processes. Set ``blocks_per_process: 4`` for a single process with
+the same global partition.
+
+.. code-block:: yaml
+
+   distribute: {layout: slab, nb2: 4, nb3: 1, blocks_per_process: 2}
+
+For a six-panel grid set ``geometry.type: gnomonic-equiangle``, use the
+angular bounds and custom horizontal boundaries of the sphere examples,
+and select the following layout for two processes. Use six blocks per
+process for a single process.
+
+.. code-block:: yaml
+
+   distribute: {layout: cubed-sphere, nb2: 1, nb3: 1, blocks_per_process: 3}
+
+Linear RK3 stability and long waves
+------------------------------------
+
+Consider a uniform resting fluid in one direction. Write
+:math:`\theta=k\Delta x`, :math:`x=\sin^2(\theta/2)`. In the smooth limit
+the centered derivative and the dissipative part of the upwind derivative
+have symbols
+
+.. math::
+
+   \kappa=\sin\theta\left(1+\frac23 x+\frac8{15}x^2\right),
+   \qquad \sigma=\frac{16}{15}x^3 .
+
+For variables :math:`(p'/(\rho c),u')` and time measured in units of
+:math:`\Delta x/c`, the pressure row is scaled by
+:math:`S=\widehat{\mathcal S}`. The eigenvalues solve
+
+.. math::
+
+   \lambda^2+(1+S)\sigma\lambda+S(\sigma^2+\kappa^2)=0.
+
+Away from strong dissipation the oscillation frequency is approximately
+:math:`\sqrt S\,|\kappa|`. Thus the pressure filter slows short acoustic
+waves. Its effect on damping also depends on the Riemann flux and the
+RK polynomial. A spatially constant increment has :math:`S=1`. Both
+operators recover the unmodified long-wave sound speed in the limit.
+
+The script ``docs/derivations/check_acoustic_filter.py`` builds the coupled
+pressure and velocity matrix for all directions, adds the contact modes,
+and bisects the largest step satisfying
+
+.. math::
+
+   \max_{\boldsymbol\theta,j}
+   \left|1+z_j+\frac{z_j^2}{2}+\frac{z_j^3}{6}\right|\le 1,\qquad
+   z_j=\lambda_j\Delta t .
+
+The table gives sampled limits in axis CFL :math:`(1+M)c\Delta t/\Delta x`
+on a square or cube with equal Mach component :math:`M` in every direction,
+:math:`\gamma=1.4` and optimal linear reconstruction. Angle increments are
+:math:`\pi/96` in 2D and :math:`\pi/40` in 3D. Each column holds the
+operator fixed as the step varies. Main's unfiltered LMARS symbol corresponds
+to its FP64 perturbation solver. The nonlinear FP32 benchmarks below use HLLC.
+
+.. csv-table:: Sampled RK3 stability ceilings
+   :header: "Grid", "Flux", "M", "Main", "Full strength"
+
+   2D, HLLC, 0.00, 1.0230, 1.9251
+   2D, HLLC, 0.05, 1.0023, 1.9184
+   2D, HLLC, 0.10, 0.9841, 1.9053
+   2D, HLLC, 0.15, 0.9682, 1.8892
+   2D, LMARS, 0.00, 1.0230, 1.9251
+   2D, LMARS, 0.05, 1.0032, 1.9183
+   2D, LMARS, 0.10, 0.9859, 1.9051
+   2D, LMARS, 0.15, 0.9706, 1.8890
+   3D, HLLC, 0.00, 0.7852, 2.0782
+   3D, HLLC, 0.05, 0.8151, 1.9885
+   3D, HLLC, 0.10, 0.7892, 1.9091
+   3D, HLLC, 0.15, 0.7670, 1.8364
+   3D, LMARS, 0.00, 0.7852, 2.0782
+   3D, LMARS, 0.05, 0.7706, 1.9885
+   3D, LMARS, 0.10, 0.7577, 1.9091
+   3D, LMARS, 0.15, 0.7463, 1.8364
+
+At rest in 2D the ratio of the sampled ceilings is 1.88. The target
+of 1.8 uses margin relative to the unfiltered working CFL of 0.9. The
+script also samples intermediate configured CFLs along the ramp. These
+periodic estimates omit gravity, unequal spacing, panel geometry, nonlinear
+weights, clipping and phase changes. They give no universal stability bound
+for realistic meshes.
+
+
+Benchmarks against main
+-----------------------
+
+The reference is ``main`` at ``0a080867``. Both builds used the same example
+drivers for the Robert initial condition and exact final step. The reference
+library was built from main without any filter changes. The runs used FP32
+perturbations, ideal-moist, HLLC, WENO-Z, explicit eager RK3 with retry
+enabled, three ghosts and one Cartesian block. Output was written in FP64.
+Each comparison requires identical initial fields, coordinates and final
+time. All six runs reached the requested stop with **zero retries**.
+
+.. csv-table:: Accepted steps and mean step size
+   :header: "Case", "Horizontal × vertical", "Stop (s)", "Main steps", "Filtered steps", "Main dt (s)", "Filtered dt (s)"
+
+   Straka, 256 × 64, 900, 3751, 1876, 0.239936, 0.479744
+   Robert, 200 × 300, 1080, 83817, 41909, 0.012885, 0.025770
+   Bryan, 400 × 200, 1000, 7570, 3785, 0.132100, 0.264201
+
+Main used CFL 0.9 and the filtered runs used 1.8. As a separate bypass
+check, Straka with the option enabled at 0.9 took 3751 steps and matched
+all 18 final NetCDF variables on main exactly. In 3D the bypass ends at
+0.7, so a 3D run at 0.9 already applies a correction.
+
+The single-run wall times for main and filtered were 36.47 and 18.20 s
+for Straka, 792.86 and 373.14 s for Robert, and 215.94 and 100.63 s for
+Bryan. These include initialization and output. Main ran on dart11 and
+the filtered version on dart10, both with Quadro RTX 4000 GPUs and other
+work running concurrently. The step counts measure the reduction in work
+cycles directly. The elapsed times cannot isolate a same-device speedup.
+
+Field differences
+~~~~~~~~~~~~~~~~~
+
+For a field :math:`q` the relative difference is
+:math:`\|q_{\mathrm{filt}}-q_{\mathrm{main}}\|_2/\|q_{\mathrm{main}}\|_2`.
+RMS divides the norm of the difference by the square root of the number
+of cells. For Straka and Robert use dry potential temperature minus 300 K
+and 303.15 K, respectively. For Bryan use equivalent potential temperature
+minus the initial undisturbed edge column at each height. The pressure
+comparison uses the change since initialization in pascals.
+
+.. csv-table:: Final differences relative to main at the same physical time
+   :header: "Case", "Thermal L2", "Thermal RMS (K)", "Vertical velocity L2", "Velocity RMS (m/s)", "Pressure RMS (Pa)"
+
+   Straka, 0.0306%, 0.000390, 0.268%, 0.01029, 3.099
+   Robert, 8.59%, 0.006042, 2.30%, 0.01851, 0.0282
+   Bryan, 1.79%, 0.009104, 0.699%, 0.02382, 0.597
+
+.. figure:: ../_static/acoustic/temperature.png
+   :alt: Thermal departures on main and with filtering, and their signed differences.
+   :width: 100%
+
+   Dry potential temperature departure in the first two rows and moist
+   equivalent potential temperature departure in the third. The two
+   solutions share a scale. The signed difference has its own scale.
+
+**Robert is the most sensitive case.** Its 0.5 K warm perturbation has a
+50 m core and a Gaussian tail of width 100 m. The positive-temperature
+centroid rose to 852.68 m on main and 853.06 m with filtering. The small
+centroid shift hides local differences up to 0.118 K along the rolled-up
+edges. Both solutions have some left-right asymmetry. The norm of the
+difference from the reflected field, relative to the field itself, is
+7.54% on main and 7.38% with filtering. Check the unfiltered result before
+using the larger step for fine structure.
+
+.. figure:: ../_static/acoustic/velocity.png
+   :alt: Vertical velocity and signed differences for Straka, Robert and Bryan.
+   :width: 100%
+
+   Vertical velocity at the same stops. The Straka difference extends
+   across the domain, while the strongest Robert and Bryan differences
+   occur near sharp gradients in the rising bubbles.
+
+Straka's cold front reached 15.35 km in both runs. The diagnostic takes
+the furthest cell center below or at 1 km with a potential temperature
+departure below −1 K. Bryan's maximum updraft changed from 16.067 to
+16.043 m/s. Its integrated liquid mass per meter changed from 2,146,597.8
+to 2,146,595.0 kg/m. The relative total water drift was
+:math:`1.77\times10^{-9}` on main and :math:`7.38\times10^{-10}` with
+filtering. The comparison checks that vapor and liquid sum to total water.
+
+.. csv-table:: Signed relative drift from each run's initial integral
+   :header: "Case", "Mass on main", "Mass filtered", "Energy on main", "Energy filtered"
+
+   Straka, 2.45e-10, 5.31e-11, 1.05e-7, 1.05e-7
+   Robert, 4.96e-11, -7.90e-11, -2.27e-11, 6.08e-11
+   Bryan, 5.48e-9, 5.74e-9, 1.42e-9, 1.52e-9
+
+These are cell-area integrals of the output fields, with
+:math:`E+\rho\Phi` evaluated at cell centers. The mesh test separately
+checks the subcell potential-energy term in the stage correction. The
+benchmark differences reflect both the larger RK3 step and the modified
+spatial operator. These measurements establish agreement with
+main within the reported differences. They do not measure absolute error.
+
+Mesh and solver verification
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* The scalar kernel tests check the dry and moist pressure derivative,
+  vanishing species at a cloud edge, conservative transfers and cosine waves.
+* At CFL 1.2 the native mesh test exercises HLLC and LMARS with WENO5 and
+  WENO-Z on four layouts. It covers two horizontal blocks in a vertical
+  plane, four blocks split vertically and horizontally, four blocks in a
+  3D Cartesian box and the six panels of a cubed sphere. All 16 combinations
+  passed on one process and on two CPU Gloo ranks on one host. The test
+  compares owned states after stage one and a complete step. It checks dry
+  mass, total water and gas plus corrected potential energy. A pulse on
+  panel 1 at edge index 2 must appear on panel 5 at index 5 of eight.
+* The filtered six-panel rest and edge-pulse tests passed on CPU and CUDA
+  with all four solver combinations. The two-block CUDA Straka and Bryan
+  runs also passed all combinations through 8 s at CFL 1.8. These are
+  short integration checks. Only HLLC with WENO-Z has full-duration
+  field comparisons here. The distributed checks used Gloo. Multi-node
+  and GPU UCX performance and accuracy remain unmeasured.
+
+
+Default cubed-sphere safeguards
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The existing panel flux reconciliation, panel geometry, rotation kernels
+and exchange implementation are unchanged. The unfiltered sphere tests
+passed all nine cases, including exact rest for 100 steps with HLLC and
+LMARS on CPU and CUDA at both panel interpolation orders. The existing
+JW06 C48/L26 speed gate passed all nine pairs in strict CUDA graph mode
+with the filter off.
+
+A separate check compared every owned conserved component of the default
+JW06 FP32 mode with main after ten 1 s RK3 steps. The results were bitwise
+equal at C48/L26 with six blocks and C16/L26 with 24 blocks. Each used
+strict CUDA graph replay. These checks protect the existing solver.
+They do not establish a speedup for the optional three-dimensional filter.
+
+To check for overhead when filtering is off, the default FP32 benchmark
+also ran in nine alternating main and branch pairs on dart11 GPU 0. Each
+process used C48/L26, ten warm-ups, 100 timed 1 s RK3 steps, and strict
+CUDA graph replay. The medians were 5.9923 s on main and 5.9843 s on this
+branch. The difference of 0.13% lies within the observed variation across
+runs (5.895–6.017 s on main and 5.923–6.011 s on the branch).
+
+Reproduction
+------------
+
+Use the repository build prerequisites, a compatible CUDA toolkit, and
+NetCDF. The Python analysis needs PyYAML, NumPy, netCDF4 and Matplotlib.
+Use fresh directories for both builds. To reproduce the reference with
+identical initial conditions and stopping logic, extract main and copy
+only the two example drivers into that scratch tree. Run these commands
+from the checkout containing the filter.
+
+.. code-block:: bash
+
+   reference=$(mktemp -d)
+   git archive 0a080867 | tar -x -C "$reference"
+   cp examples/{straka,bryan}.cpp "$reference/examples/"
+   flags=(-DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=ON -DCUDA=ON
+          -DNETCDF=ON -DPNETCDF=OFF -DUCX=OFF)
+   cmake -S "$reference" -B build-main "${flags[@]}" -DBUILD_TESTS=OFF
+   cmake -S . -B build "${flags[@]}" -DBUILD_TESTS=ON
+   cmake --build build-main --target straka.release bryan.release
+   cmake --build build --target straka.release bryan.release \
+       test_acoustic_filter test_acoustic_mesh.release test_riemann.release
+
+.. code-block:: bash
+
+   for c in straka robert bryan; do
+       python tests/acoustic_cases.py --case "$c" --build build-main \
+           --cfl 0.9 --output "runs/main/$c/$c.yaml"
+       python tests/acoustic_cases.py --case "$c" --build build \
+           --cfl 1.8 --acoustic-filter --output "runs/filtered/$c/$c.yaml"
+       python tests/compare_acoustic.py --case "$c" \
+           --reference runs/main/"$c"/*.00001.nc \
+           --candidate runs/filtered/"$c"/*.00001.nc
+   done
+   python tests/plot_acoustic.py --runs runs --output docs/_static/acoustic
+   python docs/derivations/check_acoustic_filter.py
+   python docs/derivations/plot_acoustic_filter.py
+
+Each run writes the deck, ``run.log``, ``run.json`` and the initial and
+final snapshots together. To repeat the bypass check, run the filtered
+Straka command at ``--cfl 0.9`` in a separate folder. To repeat the short
+two-block tests add ``--blocks 2 --tlim 8`` and select ``--solver lmars``
+or ``--solver hllc`` together with ``--recon weno5`` or ``--recon wenoz``.
+The field comparison script expects one snapshot per time on a single
+global grid. Use the mesh tests for distributed comparisons.
+
+Run the native checks and, with the matching Python extension installed,
+the panel regressions and default speed gate.
+
+.. code-block:: bash
+
+   ctest --test-dir build --output-on-failure \
+       -R '^(test_acoustic_filter|test_acoustic_mesh.*|test_riemann.release|test_options_pyi)$'
+   python tests/test_acoustic_sphere.py
+   python tests/test_pert_sphere.py --case rest
+   python tests/bench_jw06.py --device cuda --resolution 48
+
+The two-process CTest launches ``torchrun`` with Gloo. A distributed CUDA
+deployment needs a UCX-enabled build and environment. The example builds
+above intentionally exercise local CUDA and distributed CPU separately.
+
+Implementation map
+------------------
+
+* ``src/hydro/hydro_forward.cpp`` applies the opt-in correction once at the
+  end of the hydro stage. ``src/hydro/acoustic_filter.cpp`` selects the
+  operator, exchanges fields, transforms velocities and adds gravity work.
+* ``src/hydro/acoustic_filter.h`` implements the shared CPU and CUDA arithmetic.
+  ``src/hydro/acoustic_filter.cu`` launches it on the current device stream.
+* ``src/eos/ideal_moist.cpp`` supplies the species coefficients.
+  ``src/riemann/riemann.cpp`` and ``src/riemann/riemann_kernels.h`` implement
+  pressure departures and reference energy transport.
+* ``tests/test_acoustic_filter.cpp`` checks the local algebra.
+  ``tests/test_acoustic_mesh.cpp`` compares partitions and conserved budgets.
+  ``tests/test_acoustic_sphere.py`` exercises the active six-panel path.

@@ -1,0 +1,213 @@
+#include <limits>
+#include <snap/coord/coord_rotation.hpp>
+#include <snap/eos/ideal_moist.hpp>
+#include <snap/layout/exchange.hpp>
+#include <snap/mesh/meshblock.hpp>
+
+#include "acoustic_filter_dispatch.hpp"
+#include "gravity_work.hpp"
+#include "hydro.hpp"
+
+namespace {
+using snap::AcousticFilter;
+using torch::Tensor;
+
+void acoustic_cpu(const at::Tensor &, AcousticFilter op,
+                  AcousticFilter::Pass pass) {
+  for (int k = 0; k < op.nx * op.ny * op.nz; ++k) op(k, pass);
+}
+
+// A physical boundary mirrors the partner index, including for velocity,
+// so both ends use the same pair data. A local periodic boundary wraps.
+void physical_halo(Tensor f, int dim, int ng, int n, int depth, int side,
+                   bool periodic) {
+  int dst = side ? ng + n : ng - depth;
+  int src = (side != periodic) ? ng + n - depth : ng;
+  auto inside = f.narrow(dim, src, depth);
+  f.narrow(dim, dst, depth).copy_(periodic ? inside : inside.flip(dim));
+}
+
+// Pack depth into the channel index, nearest cell first. The seam exchange
+// orders the along-edge index even when one panel's x2 joins another's x3.
+// Exchange x1 first so a 2-D diagonal crossing two block faces is available.
+void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth) {
+  using namespace snap;
+  auto co = block->pcoord->options;
+  int ng = co->nghost();
+  Exchange ex(block);
+  auto [below, above] = ex.x1_neighbors();
+  if (below >= 0 || above >= 0)
+    ex.x1_rows({f}, depth, false, kTagAcousticColumn);
+  for (int side : {0, 1}) {
+    if ((side ? above : below) < 0)
+      physical_halo(f, 3, ng, co->nx1(), depth, side,
+                    ex.kind(side) == FaceKind::periodic);
+  }
+  // An x2 edge can meet an x3 edge. Post all horizontal faces before
+  // waiting for any peer, including when a panel spans several ranks.
+  auto layout = block->get_layout();
+  std::vector<Exchange::SeamSide> sides;
+  for (int axis : {2, 3}) {
+    int n = axis == 2 ? co->nx2() : co->nx3();
+    if (n == 1) continue;
+    auto slab = axis == 2 ? f.transpose(1, 2) : f;
+    auto pack = [&](int start, bool upper) {
+      auto rows = slab.narrow(1, start, depth);
+      if (upper) rows = rows.flip(1);
+      return rows.flatten(0, 1).clone();
+    };
+    bool split =
+        layout &&
+        (layout->options->is_cubed_sphere() ||
+         (axis == 2 ? layout->options->px() : layout->options->py()) > 1);
+    for (int side : {0, 1}) {
+      int edge = 2 * (axis - 2) + side;
+      Exchange::SeamSide s{axis, edge, {}, {}};
+      if (split && ex.resolve_seam(s, false)) {
+        s.send = pack(side ? ng + n - depth : ng, side).contiguous();
+        sides.push_back(std::move(s));
+      } else {
+        physical_halo(slab, 1, ng, n, depth, side,
+                      ex.kind(edge + 2) == FaceKind::periodic);
+      }
+    }
+  }
+  if (sides.empty()) return;
+  ex.seam_exchange(sides, kTagAcousticSides);
+  for (auto const &s : sides) {
+    auto slab = s.dim == 2 ? f.transpose(1, 2) : f;
+    int n = s.dim == 2 ? co->nx2() : co->nx3();
+    bool upper = s.side % 2;
+    auto dst = slab.narrow(1, upper ? ng + n : ng - depth, depth);
+    auto rows = (s.reversed ? s.recv.flip(1) : s.recv).view(dst.sizes());
+    dst.copy_(upper ? rows : rows.flip(1));
+  }
+}
+}  // namespace
+
+namespace at::native {
+DEFINE_DISPATCH(call_acoustic_filter);
+REGISTER_ALL_CPU_DISPATCH(call_acoustic_filter, &acoustic_cpu);
+}  // namespace at::native
+
+namespace snap {
+
+void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du) {
+  auto coord = pmb->pcoord;
+  auto co = coord->options;
+  int nz = co->nx1(), nx = co->nx2(), ny = co->nx3(), ng = co->nghost();
+  bool box = nx > 1 && ny > 1;
+  bool sphere = co->type() == "gnomonic-equiangle";
+  double cfl = pmb->pintg->options->cfl();
+  double start = box ? .7 : .9;
+  TORCH_CHECK(fp32_perturbation() && !picorr && options->grav() &&
+                  options->grav()->non_hydrostatic() == 1. &&
+                  !options->disable_flux_x1() &&
+                  (nx == 1 || !options->disable_flux_x2()) &&
+                  (ny == 1 || !options->disable_flux_x3()),
+              "acoustic-filter needs explicit FP32 perturbations with full "
+              "vertical gravity and all active flux directions");
+  TORCH_CHECK(
+      !psed && !pdiffusion && !pmb->pscalar->nvar() && !pmb->eb_geometry(),
+      "acoustic-filter does not support sedimentation, diffusion, "
+      "passive scalars or embedded boundaries");
+  TORCH_CHECK(
+      ng >= 3 && nz >= 3 && (nx == 1 || nx >= 3) && (ny == 1 || ny >= 3),
+      "acoustic-filter requires three halo cells and at least three "
+      "owned cells per active direction");
+  TORCH_CHECK(cfl > 0. && cfl <= 1.8 && pmb->options->intg()->type() == "rk3",
+              "acoustic-filter requires RK3 and a configured CFL in (0, 1.8]");
+  if (cfl <= start) return;
+
+  auto w = w_in.contiguous();
+  auto delta = du.contiguous();
+  int nv = w.size(0);
+  TORCH_CHECK(
+      (w.is_cpu() || w.is_cuda()) && delta.device() == w.device() &&
+          w.dim() == 4 && w.sizes() == delta.sizes() &&
+          w.size(1) == co->nc3() && w.size(2) == co->nc2() &&
+          w.size(3) == co->nc1() &&
+          w[IDN].numel() <= std::numeric_limits<int>::max() / (nv + 3),
+      "acoustic-filter requires matching 32-bit indexable CPU/CUDA fields");
+  auto [cv, gas, offset] =
+      dynamic_cast<IdealMoistImpl &>(*peos).perturbation_coefficients();
+  TORCH_CHECK(
+      cv.defined() && cv.numel() == 1 + nv - ICY && gas.numel() == cv.numel() &&
+          offset.numel() == cv.numel() && cv.is_contiguous() &&
+          gas.is_contiguous() && offset.is_contiguous(),
+      "acoustic-filter needs the species coefficients from the stage EOS");
+
+  auto packet =
+      torch::zeros({nv + 3, co->nc3(), co->nc2(), co->nc1()}, w.options());
+  auto change = torch::zeros_like(w);
+  auto mass = torch::zeros_like(w[IDN]);
+  auto velocity = packet.narrow(0, IVX, 3);
+  velocity.copy_(w.narrow(0, IVX, 3));
+  int panel = 0;
+  Tensor alpha, beta;
+  if (sphere) {
+    auto layout = pmb->get_layout();
+    panel = layout->panel_of(layout->options->rank());
+    alpha = coord->x2v.to(w.options()).view({1, -1, 1});
+    beta = coord->x3v.to(w.options()).view({-1, 1, 1});
+    PanelRotation().contra_to_cart_(velocity, panel, alpha, beta);
+  }
+  double g = options->grav()->grav1();
+  packet[nv + 1].copy_(coord->cell_volume_as(w));
+  packet[nv + 2].copy_(-g * (coord->x1v - co->global_x1min()));
+  double rate = (1. - (start / cfl) * (start / cfl)) /
+                (1. - (start / 1.8) * (start / 1.8));
+  AcousticFilter op{w.data_ptr<float>(),
+                    delta.data_ptr<float>(),
+                    cv.data_ptr<float>(),
+                    gas.data_ptr<float>(),
+                    offset.data_ptr<float>(),
+                    packet.data_ptr<float>(),
+                    change.data_ptr<float>(),
+                    mass.data_ptr<float>(),
+                    nullptr,
+                    nullptr,
+                    nz,
+                    nx,
+                    ny,
+                    ng,
+                    nv,
+                    co->nc1(),
+                    co->nc1() * co->nc2(),
+                    int(mass.numel()),
+                    float(rate)};
+  auto launch = [&](AcousticFilter::Pass pass) {
+    at::native::call_acoustic_filter(w.device().type(), w, op, pass);
+  };
+  launch(AcousticFilter::project);
+  fill_halos(pmb, packet, box ? 1 : 3);
+  if (box) {
+    auto field = packet.narrow(0, IDN, 1);
+    auto initial = field.clone(), next = torch::zeros_like(field);
+    op.base = initial.data_ptr<float>();
+    op.next = next.data_ptr<float>();
+    for (int pass = 0; pass < 3; ++pass) {
+      launch(AcousticFilter::smooth);
+      field.copy_(next);
+      fill_halos(pmb, field, 1);
+    }
+  }
+  launch(AcousticFilter::transfer);
+  if (sphere) {
+    PanelRotation().cart_to_face_rows_(change.narrow(0, IVX, 3), panel, alpha,
+                                       beta, coord->cosine_cell_kj_as(w));
+  }
+  // Each pair carries the cell potential. Match the parent's higher moment
+  // of gravitational energy for the extra mass transfer as well.
+  int is = coord->il(), ie = coord->iu() + 1;
+  auto [below, above] = x1_neighbors();
+  change[IPR].slice(-1, is, ie) += corrected_pe_works(
+      {mass.slice(-1, is, ie)}, coord->x1f_as(w), coord->x1v_as(w), is, ie, g,
+      x1_measure(co->type()), below >= 0, above >= 0,
+      [&](std::vector<Tensor> &rows) {
+        Exchange(pmb).x1_rows(rows, 1, false, kTagAcousticMass);
+      },
+      &_pe_work)[0];
+  du.add_(change);
+}
+}  // namespace snap

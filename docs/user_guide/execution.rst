@@ -25,8 +25,10 @@ The two key names are provisional until the V3 naming is confirmed.
   other case runs eagerly, and each reason is logged once per block (a
   warning). With ``execution-strict: true`` such a case is refused before its
   first launch, and the error lists the reasons.
-- A ``Mesh`` runs its blocks eagerly; ``execution-strict: true`` is refused
-  there (graphs for several blocks come with a later milestone).
+- A ``Mesh`` can capture multiple blocks, including cubed-sphere panels.
+  Enabling ``dynamics.acoustic-filter`` requires eager execution because
+  intermediate increments are exchanged between blocks. Use ``auto`` or
+  ``eager`` with ``execution-strict: false`` for filtered runs.
 
 Capability matrix
 -----------------
@@ -40,15 +42,15 @@ Numerical support is the eager columns; graph support is separate.
    "Cartesian, N blocks, UCX ranks", "yes", "yes", "yes (ranks, below)", "yes (ranks, below)"
    "kintera moist", "yes", "partly", "no (G2)", "no (G2)"
    "vertical implicit correction", "yes", "Cartesian ideal-moist", "yes (below)", "yes (below)"
-   "cubed sphere", "yes", "no (G5)", "no (G6)", "no (G6)"
+   "cubed sphere", "yes", "yes", "yes (below)", "yes (below)"
    "user TorchScript forcing", "yes", "yes", "no", "no"
    "radiation (pyharp/pydisort)", "not on the step path", "no", "no", "no"
 
-CPU and MPS run eager only. The graph rows that say yes cover the dry Straka
-case: a CUDA device, Cartesian geometry, one species, no reactions, the EOS
-limiter off, an ideal-moist EOS, the hllc Riemann solver, rk3, one block,
-no solid mask and constant gravity. Its vertical implicit solve reads the
-block's device timestep.
+CPU and MPS run eager only. CUDA graph tests include a dry Cartesian Straka
+case with one species, no reactions, the EOS limiter off, an ideal-moist EOS,
+HLLC, RK3, one block, no solid mask and constant gravity. Its vertical
+implicit solve reads the block's device timestep. Cubed-sphere graph tests
+use six dry gnomonic-equiangle panels with a radial reference column.
 
 The stage executor supports both ``rk2`` and ``rk3``. The production
 Double Mach reflection example captures one graph per RK2 stage on CUDA
@@ -158,9 +160,15 @@ reads only conserved variables can call
 redo is disabled and the run has no configured outputs. In that case
 ``hydro_w`` contains the primitives at the start of the last RK stage.
 
-In mixed precision, ``dynamics.perturbation-flux: false`` makes HLLC carry
-the total pressure in its momentum flux. This skips the perturbation EOS,
-background pressure shifts at faces, and separate background gradient.
+With ``dynamics.perturbation: true``, FP32 storage requires ``ideal-moist``
+and supports both HLLC and LMARS on Cartesian and cubed-sphere grids.
+Both solvers compute face pressure departures from the prescribed column.
+
+With ``dynamics.perturbation`` off, mixed precision uses HLLC and keeps
+the conserved state in FP64. Setting ``dynamics.perturbation-flux: false``
+makes HLLC carry the total pressure in its momentum flux. This skips the
+perturbation EOS, background pressure shifts at faces, and separate
+background gradient.
 The Cartesian shock sweeps share one FP32 copy of the primitive state.
 The Double Mach reflection example uses total pressure. In a stratified
 atmosphere, use ``perturbation-flux: true`` when the pressure differences

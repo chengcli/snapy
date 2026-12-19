@@ -108,6 +108,16 @@ class HydroOptions:
     def x1_mass_covariance(self, value: bool) -> "HydroOptions": ...
 
     @overload
+    def acoustic_filter(self) -> bool:
+        """Apply a conservative acoustic correction to the explicit FP32 ideal-
+        moist perturbation increment at each RK3 stage. Deck key
+        `dynamics/acoustic-filter`."""
+        ...
+
+    @overload
+    def acoustic_filter(self, value: bool) -> "HydroOptions": ...
+
+    @overload
     def perturbation_flux(self) -> bool:
         """Split pressure into a reference and perturbation in the face flux
         and apply the reference gradient separately. With false the flux

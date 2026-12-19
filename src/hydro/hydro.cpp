@@ -38,8 +38,11 @@ void HydroImpl::reset() {
   // conserve-axial-momentum: lane A's consumer makes the mode's refusals
   paam = std::make_shared<AxialMomentum>(this);
   TORCH_CHECK(!fp32() || (options->eos()->type() == "ideal-moist" &&
-                          options->riemann()->type() == "hllc"),
-              "dynamics/precision float32 requires ideal-moist and HLLC");
+                          (options->riemann()->type() == "hllc" ||
+                           (options->perturbation() &&
+                            options->riemann()->type() == "lmars"))),
+              "dynamics/precision float32 requires ideal-moist and HLLC "
+              "or LMARS with dynamics/perturbation");
 
   //// ---- (1) set up equation-of-state model ---- ////
   peos = EquationOfStateImpl::create(options->eos(), this);
@@ -290,7 +293,8 @@ void HydroImpl::reset() {
   auto* moist = dynamic_cast<IdealMoistImpl*>(peos.get());
   auto layout = pmb->options->layout();
   _energy_split = fp32_perturbation() && moist && nvar == ICY &&
-                  priemann->kind == RiemannKind::hllc &&
+                  (priemann->kind == RiemannKind::hllc ||
+                   priemann->kind == RiemannKind::lmars) &&
                   !(layout && layout->is_cubed_sphere());
   _ueff1 = _ueff2 = _ueff3 = torch::Tensor();
   _eref_factor = 0.;

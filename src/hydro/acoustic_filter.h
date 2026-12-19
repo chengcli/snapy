@@ -1,0 +1,152 @@
+#pragma once
+
+#include <snap/snap.h>
+
+namespace snap {
+
+// Exchange r = dp/c^2, global velocity, H and Y in the primitive slots,
+// followed by available mass, cell volume and potential.
+struct AcousticFilter {
+  enum Pass { project, smooth, transfer };
+  const float *w, *du, *cv, *gas, *offset;
+  float *fields, *change, *mass, *next;
+  const float *base;
+  int nz, nx, ny, ng, nvar, pitch, layer, cells;
+  float strength;
+
+  DISPATCH_MACRO int index(int k) const {
+    int col = k / nz;
+    return (col / nx + (ny > 1 ? ng : 0)) * layer +
+           (col % nx + (nx > 1 ? ng : 0)) * pitch + ng + k % nz;
+  }
+  DISPATCH_MACRO float &field(int v, int i) const {
+    return fields[v * cells + i];
+  }
+
+  // Project the conservative increment onto dp/c^2, freezing the phase
+  // partition for this derivative only. Include all energy offsets.
+  DISPATCH_MACRO void prepare(int i) const {
+    float C = cv[0], R = gas[0], b = offset[0];
+    float drho = du[i], dC = cv[0] * drho, dR = gas[0] * drho;
+    float dI = du[IPR * cells + i] - offset[0] * drho;
+    float available = w[i], dry = 1.f;
+    for (int s = ICY; s < nvar; ++s) {
+      int k = s - ICY + 1;
+      float y = w[s * cells + i], d = du[s * cells + i];
+      field(s, i) = y;
+      C += y * (cv[k] - cv[0]);
+      R += y * (gas[k] - gas[0]);
+      b += y * (offset[k] - offset[0]);
+      dry -= y;
+      if (y > 0.f && d < 0.f) {
+        float remaining = w[i] + d / y;
+        if (remaining < available) available = remaining;
+      }
+      drho += d;
+      dC += cv[k] * d;
+      dR += gas[k] * d;
+      dI -= offset[k] * d;
+    }
+    if (dry > 0.f && du[i] < 0.f) {
+      float remaining = w[i] + du[i] / dry;
+      if (remaining < available) available = remaining;
+    }
+    field(nvar, i) = available > 0.f ? available : 0.f;
+    float K = 0.f;
+    for (int v = IVX; v <= IVZ; ++v) {
+      float u = field(v, i);
+      K += .5f * u * u;
+      // Use the local contravariant velocity and covariant momentum.
+      dI -= w[v * cells + i] * du[v * cells + i];
+    }
+    float T = w[IPR * cells + i] / (w[i] * R);
+    float cpT = (C + R) * T;
+    field(IPR, i) = cpT + b + K;
+    float composition = nvar == ICY ? 0.f : T * (C / R * dR - dC);
+    field(IDN, i) = (dI + K * drho + composition) / cpT;
+  }
+
+  // Both endpoints use the smaller volume for a conservative transfer.
+  DISPATCH_MACRO float fraction(int i, int j) const {
+    float vi = field(nvar + 1, i), vj = field(nvar + 1, j);
+    return vi <= vj ? 1.f : vj / vi;
+  }
+
+  // Form (I + Q + Q^2 + Q^3)r by Horner's rule, one halo per pass.
+  // The final conservative transfer supplies (Q - I).
+  static constexpr float mu = 9.f / 64;
+  DISPATCH_MACRO int adjacent(int i, int d) const {
+    int stride = d < 2 ? 1 : d < 4 ? pitch : layer;
+    return i + (d % 2 == 0 ? -stride : stride);
+  }
+  DISPATCH_MACRO void accumulate(int i) const {
+    float sum = 0.f;
+    for (int d = 0; d < 6; ++d) {
+      int j = adjacent(i, d);
+      sum += fraction(i, j) * (field(IDN, j) - field(IDN, i));
+    }
+    next[i] = base[i] + (field(IDN, i) + mu * sum);
+  }
+
+  // Select a common donor after taking the weight's sign. The absolute
+  // outgoing weights sum to at most 109/128 in 2D and 6*0.9*mu in 3D.
+  DISPATCH_MACRO void pair(int i, int j, float weight) const {
+    float delta = field(IDN, j) - field(IDN, i);
+    if (weight < 0.f) {
+      weight = -weight;
+      delta = -delta;
+    }
+    int donor = delta > 0.f ? j : i;
+    if (delta > field(nvar, j)) delta = field(nvar, j);
+    if (delta < -field(nvar, i)) delta = -field(nvar, i);
+    float f = strength * weight * delta * fraction(i, j);
+    float dry = f;
+    for (int s = ICY; s < nvar; ++s) {
+      float amount = f * field(s, donor);
+      change[s * cells + i] += amount;
+      dry -= amount;
+    }
+    for (int v = IVX; v <= IVZ; ++v)
+      change[v * cells + i] += .5f * f * (field(v, i) + field(v, j));
+    float h =
+        nvar == ICY ? .5f * (field(IPR, i) + field(IPR, j)) : field(IPR, donor);
+    float dphi = field(nvar + 2, j) - field(nvar + 2, i);
+    mass[i] += f;
+    change[i] += dry;
+    change[IPR * cells + i] += f * (h + .5f * dphi);
+  }
+
+  DISPATCH_MACRO void exchange(int i) const {
+    if (nx > 1 && ny > 1) {
+      for (int d = 0; d < 6; ++d) pair(i, adjacent(i, d), .9f * mu);
+      return;
+    }
+    // Four axial or diagonal points per orbit, eight for (2,1).
+    // The centre coefficient is implicit in the differences.
+    int stride = nx > 1 ? pitch : ny > 1 ? layer : 0;
+    for (int sign = -1; sign <= 1; sign += 2) {
+      int x = sign * stride;
+      pair(i, i + sign, 30.f / 512);
+      pair(i, i + x, 30.f / 512);
+      pair(i, i + 2 * sign, 29.f / 512);
+      pair(i, i + 2 * x, 29.f / 512);
+      for (int z = -1; z <= 1; z += 2) {
+        pair(i, i + x + z, 17.f / 512);
+        pair(i, i + 2 * x + z, 18.f / 1024);
+        pair(i, i + x + 2 * z, 18.f / 1024);
+        pair(i, i + 3 * (x + z), -15.f / 512);
+      }
+    }
+  }
+
+  DISPATCH_MACRO void operator()(int k, Pass pass) const {
+    int i = index(k);
+    if (pass == project)
+      prepare(i);
+    else if (pass == smooth)
+      accumulate(i);
+    else
+      exchange(i);
+  }
+};
+}  // namespace snap

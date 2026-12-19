@@ -4,6 +4,17 @@
 
 enable_testing()
 
+add_executable(test_acoustic_filter test_acoustic_filter.cpp)
+target_include_directories(test_acoustic_filter PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
+add_test(NAME test_acoustic_filter COMMAND test_acoustic_filter)
+setup_test(test_acoustic_mesh)
+add_test(NAME test_acoustic_mesh_mp.${buildl}
+  COMMAND torchrun --standalone --no-python --nproc-per-node=2
+    $<TARGET_FILE:test_acoustic_mesh.${buildl}>)
+set_tests_properties(test_acoustic_mesh.${buildl} test_acoustic_mesh_mp.${buildl}
+  PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
+  ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
+
 setup_test(test_eos)
 # shallow water: the primitive limiter has no pressure or species row
 setup_test(test_shallow_water_limiter)
@@ -660,6 +671,7 @@ snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
+snapy_add_python_test(test_acoustic_sphere TIMEOUT 300 LABELS "python;hydro;perturbation")
 # lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
 foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
   snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py

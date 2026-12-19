@@ -1,0 +1,287 @@
+// Compare one block, a local team, and a team spanning two CPU Gloo ranks.
+// Run the executable directly and with torchrun --no-python --nproc-per-node=2.
+#include <snap/snap.h>
+#include <unistd.h>
+#include <yaml-cpp/yaml.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <snap/hydro/gravity_work.hpp>
+#include <snap/mesh/mesh.hpp>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace snap;
+
+constexpr double gravity = -9.8;
+enum class Grid { plane, column, box, sphere };
+
+struct Case {
+  Grid grid;
+  std::string solver, recon;
+};
+
+Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl) {
+  auto cfg = YAML::Load(R"(
+reference-state: {Tref: 0., Pref: 1.e5}
+species:
+  - {name: dry, composition: {O: 0.42, N: 1.56, Ar: 0.01}, cv_R: 2.5}
+  - {name: H2O, composition: {H: 2, O: 1}, cv_R: 3.08424, u0_R: 0.}
+  - {name: H2O(l), composition: {H: 2, O: 1}, cv_R: 9.070249, u0_R: -6778.6962}
+reactions:
+  - {equation: H2O <=> H2O(l), type: nucleation, rate-constant: {formula: h2o_bryan}}
+geometry:
+  type: cartesian
+  cells: {nx1: 8, nx2: 16, nx3: 1, nghost: 3}
+  bounds: {x1min: 0., x1max: 800., x2min: 0., x2max: 1600., x3min: 0., x3max: 1600.}
+distribute: {layout: slab, nb2: 1, nb3: 1, verbose: false}
+dynamics:
+  precision: float32
+  perturbation: true
+  reference-column: {pressure: 1.e5, temperature: [300.], mass-fractions: {H2O: [0.01]}}
+  equation-of-state: {type: ideal-moist, limiter: true, density-floor: 1.e-10, pressure-floor: 1.e-10}
+  reconstruct:
+    vertical: {type: weno5, scale: false, shock: false}
+    horizontal: {type: weno5, scale: false, shock: false}
+  riemann-solver: {type: hllc}
+boundary-condition:
+  external: {x1-inner: reflecting, x1-outer: reflecting, x2-inner: reflecting,
+             x2-outer: reflecting, x3-inner: periodic, x3-outer: periodic}
+integration: {type: rk3, cfl: 1.2, implicit-scheme: 0, execution: eager, redo: true,
+              nlim: -1, tlim: 1.e6, ncycle_out: 0}
+forcing: {const-gravity: {grav1: -9.8}}
+)");
+  cfg["dynamics"]["riemann-solver"]["type"] = c.solver;
+  cfg["dynamics"]["acoustic-filter"] = filter;
+  cfg["integration"]["cfl"] = cfl;
+  for (auto dir : {"vertical", "horizontal"})
+    cfg["dynamics"]["reconstruct"][dir]["type"] = c.recon;
+
+  if (c.grid == Grid::sphere) {
+    cfg["geometry"] = YAML::Load(R"(
+type: gnomonic-equiangle
+cells: {nx1: 8, nx2: 8, nx3: 8, nghost: 3}
+bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
+         x3min_pi: -0.25, x3max_pi: 0.25}
+)");
+    cfg["distribute"]["layout"] = "cubed-sphere";
+    for (auto key : {"x2-inner", "x2-outer", "x3-inner", "x3-outer"})
+      cfg["boundary-condition"]["external"][key] = "custom";
+  } else {
+    if (blocks > 1) cfg["distribute"]["nb2"] = 2;
+    if (c.grid == Grid::column) {
+      cfg["geometry"]["cells"]["nx1"] = 16;
+      cfg["geometry"]["bounds"]["x1max"] = 1600.;
+      cfg["distribute"]["layout"] = "cubed";
+      if (blocks > 1) cfg["distribute"]["nb1"] = 2;
+    }
+    if (c.grid == Grid::box) {
+      cfg["geometry"]["cells"]["nx3"] = 16;
+      if (blocks > 1) cfg["distribute"]["nb3"] = 2;
+    }
+  }
+  cfg["distribute"]["blocks_per_process"] = blocks / processes;
+
+  char path[] = "/tmp/snapy-acoustic-XXXXXX";
+  int fd = mkstemp(path);
+  TORCH_CHECK(fd >= 0, "could not create temporary deck");
+  close(fd);
+  std::ofstream(path) << cfg;
+  auto op = MeshOptionsImpl::from_yaml(path);
+  std::remove(path);
+  // Each process independently computes the in-process reference.
+  auto lo = op->block()->layout();
+  if (processes == 1) lo->process_rank(0).process_world_size(1);
+  lo->device("cpu").backend("gloo");
+  auto mesh = Mesh(op);
+  auto layout = mesh->blocks.front()->get_layout();
+  TORCH_CHECK(layout->has_process_group() == (processes > 1));
+  // Keep Gloo's session alive between configurations on the same rendezvous.
+  static std::shared_ptr<ProcessGroupContext> session;
+  if (processes > 1) session = layout->comm;
+  return mesh;
+}
+
+MeshVariables initial(Mesh mesh) {
+  MeshVariables state(mesh->blocks.size());
+  for (size_t i = 0; i < state.size(); ++i) {
+    auto block = mesh->blocks[i];
+    auto co = block->pcoord->options;
+    auto w = torch::zeros({ICY + 2, co->nc3(), co->nc2(), co->nc1()},
+                          torch::kFloat64);
+    auto z = block->pcoord->x1v.view({1, 1, -1}) - co->global_x1min();
+    // Use global integer cell indices so every partition starts identically.
+    auto line = [](int start, int size) {
+      return torch::arange(size, torch::kFloat64) + start;
+    };
+    auto x = line(co->ix2() - co->nghost(), co->nc2()).view({1, -1, 1});
+    auto y = line(co->ix3() - (co->nc3() > 1 ? co->nghost() : 0), co->nc3())
+                 .view({-1, 1, 1});
+    auto layout = block->get_layout();
+    auto panel = layout->options->is_cubed_sphere()
+                     ? layout->panel_of(block->options->layout()->rank())
+                     : 0;
+    auto phase = 1.21 * x - .73 * y + .59 * panel + .007 * z;
+    auto p = 1.e5 * torch::exp(gravity * z / (289. * 300.));
+    w[IDN].copy_(p / (289. * 300.));
+    w[IPR].copy_(p + 100. * phase.sin());
+    w[IVX].copy_(.4 * phase.cos());
+    w[IVY].copy_(.5 * (.8 * phase).sin());
+    w[IVZ].copy_(.3 * (.5 * phase).cos());
+    w[ICY].copy_(.01 + .0002 * phase.cos());
+    state[i]["hydro_w"] = w;
+  }
+  mesh->initialize(state);
+  return state;
+}
+
+// Assemble only the owned cells in global order, then sum disjoint regions.
+torch::Tensor gather(Mesh mesh, MeshVariables const &state, bool volumes) {
+  auto layout = mesh->blocks.front()->get_layout();
+  int panels = layout->options->is_cubed_sphere() ? 6 : 1;
+  auto shape = mesh->blocks.front()->pcoord->options;
+  auto result =
+      torch::zeros({volumes ? 1 : ICY + 2, panels, shape->global_nx3(),
+                    shape->global_nx2(), shape->global_nx1()},
+                   torch::kFloat64);
+  for (size_t i = 0; i < state.size(); ++i) {
+    auto block = mesh->blocks[i];
+    auto co = block->pcoord->options;
+    auto plane =
+        panels == 1 ? 0 : layout->panel_of(block->options->layout()->rank());
+    auto dst = result.select(1, plane)
+                   .narrow(1, co->ix3(), co->nx3())
+                   .narrow(2, co->ix2(), co->nx2())
+                   .narrow(3, co->ix1(), co->nx1());
+    auto u = state[i].at("hydro_u");
+    TORCH_CHECK(u.scalar_type() == torch::kFloat32 && u.size(0) == ICY + 2);
+    if (volumes) u = block->pcoord->cell_volume().unsqueeze(0);
+    dst.copy_(u.index(block->part({0, 0, 0}, PartOptions().exterior(false))));
+  }
+  if (layout->has_process_group()) {
+    std::vector<torch::Tensor> payload{result};
+    layout->comm->allreduce(payload, c10d::ReduceOp::SUM);
+    result = payload[0];
+  }
+  TORCH_CHECK(result.isfinite().all().item<bool>());
+  return result;
+}
+
+struct Step {
+  torch::Tensor first, final, volume;
+};
+
+// A split vs local comparison alone cannot detect missing exchange on both.
+// Inject a single energy increment directly into the filter on panel 1's
+// bottom edge. It must reach panel 5's right edge with reversed along-edge
+// index (j=2 -> k=5), across processes when running on two ranks.
+void check_panel_exchange(Mesh mesh, MeshVariables const &state) {
+  MeshVariables impulse(state.size());
+  std::vector<std::future<void>> tasks;
+  for (size_t i = 0; i < state.size(); ++i) {
+    tasks.push_back(std::async(std::launch::async, [&, i] {
+      auto block = mesh->blocks[i];
+      auto pc = block->pcoord;
+      auto panel =
+          block->get_layout()->panel_of(block->options->layout()->rank());
+      auto du = torch::zeros_like(state[i].at("hydro_u"));
+      if (panel == 1) du[IPR][pc->kl()][pc->jl() + 2][pc->il() + 4] = 100.;
+      block->phydro->filter_acoustic_increment(state[i].at("hydro_w"), du);
+      impulse[i]["hydro_u"] = du;
+    }));
+  }
+  for (auto &task : tasks) task.get();
+  auto edge = gather(mesh, impulse, false)[IPR][5].select(1, 7).abs().amax(1);
+  TORCH_CHECK(edge[5].item<double>() > 0. && edge.argmax().item<int64_t>() == 5,
+              "expected a reversed pulse on panel 5, found ", edge);
+}
+
+Step advance(Mesh mesh) {
+  auto state = initial(mesh);
+  mesh->set_cycle(1);
+  auto dt = mesh->max_time_step(state);
+  TORCH_CHECK(dt > 0. && std::isfinite(dt));
+  TORCH_CHECK(mesh->blocks.front()->pintg->stages.size() == 3);
+  mesh->forward(state, dt, 0);
+  auto first = gather(mesh, state, false);
+  for (int s = 1; s < 3; ++s) mesh->forward(state, dt, s);
+  TORCH_CHECK(mesh->check_redo(state) == 0, "unexpected RK3 retry");
+  auto block = mesh->blocks.front();
+  if (block->get_layout()->options->is_cubed_sphere() &&
+      block->phydro->options->acoustic_filter())
+    check_panel_exchange(mesh, state);
+  return {first, gather(mesh, state, false), gather(mesh, state, true)[0]};
+}
+
+// The difference at stage zero isolates the conservative exchange. Volume
+// weighting matters on the sphere. Use the same discrete potential as gravity.
+void budgets(Mesh mesh, torch::Tensor delta, torch::Tensor const &vol) {
+  auto b = mesh->blocks.front();
+  auto co = b->pcoord->options;
+  TORCH_CHECK((vol > 0.).all().item<bool>());
+  int is = b->pcoord->il(), ie = b->pcoord->iu() + 1;
+  auto water = delta[ICY] + delta[ICY + 1];
+  auto rho = delta[IDN] + water;
+  auto x1v = b->pcoord->x1v, x1f = b->pcoord->x1f;
+  auto z = x1v.slice(0, is, ie) - co->global_x1min();
+  auto pe =
+      -gravity * rho * z -
+      corrected_pe_work(rho, x1f, x1v, is, ie, gravity, x1_measure(co->type()));
+  auto check = [&](torch::Tensor q, char const *name) {
+    auto integral = vol * q;
+    double scale = integral.abs().sum().item<double>();
+    double err = std::abs(integral.sum().item<double>());
+    TORCH_CHECK(scale > 0. && err < 2.e-5 * scale, name,
+                " conservation residual ", err, " on exchange scale ", scale);
+  };
+  check(delta[IDN], "dry mass");
+  check(water, "water");
+  check(delta[IPR] + pe, "gas plus potential energy");
+}
+
+void compare(Step const &a, Step const &b) {
+  TORCH_CHECK(torch::equal(a.volume, b.volume), "partition changed volumes");
+  for (auto const &pair :
+       {std::pair{a.first, b.first}, std::pair{a.final, b.final}}) {
+    auto scale = pair.first.flatten(1).abs().amax(1);
+    auto err = (pair.first - pair.second).flatten(1).abs().amax(1);
+    TORCH_CHECK((err <= 3.e-5 * scale).all().item<bool>(),
+                "partition changed state, row errors ", err, " scales ", scale);
+  }
+}
+
+void test(Case const &c) {
+  bool sphere = c.grid == Grid::sphere;
+  int nblocks = sphere ? 6 : c.grid == Grid::plane ? 2 : 4;
+  auto local = build(c, sphere ? 6 : 1, 1, true, 1.2);
+  auto filtered = advance(local);
+  auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, 1.2));
+  budgets(local, filtered.first - baseline.first, filtered.volume);
+  if (!sphere) compare(filtered, advance(build(c, nblocks, 1, true, 1.2)));
+  if (get_world_size() > 1)
+    compare(filtered, advance(build(c, nblocks, get_world_size(), true, 1.2)));
+  if (!get_rank())
+    std::cout << "PASS "
+              << (sphere                   ? "sphere"
+                  : c.grid == Grid::box    ? "box"
+                  : c.grid == Grid::column ? "column"
+                                           : "plane")
+              << " " << c.solver << " " << c.recon << " blocks=" << nblocks
+              << " ranks=" << get_world_size() << std::endl;
+}
+}  // namespace
+
+int main() {
+  torch::set_num_threads(1);
+  torch::set_num_interop_threads(1);
+  TORCH_CHECK(get_world_size() == 1 || get_world_size() == 2);
+  for (auto grid : {Grid::plane, Grid::column, Grid::box, Grid::sphere})
+    for (auto solver : {"hllc", "lmars"})
+      for (auto recon : {"weno5", "wenoz"}) test({grid, solver, recon});
+}

@@ -655,6 +655,8 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   auto* pmb = block_at(block);
   auto const& op = pmb->options;
   auto const& hydro = op->hydro();
+  if (hydro->acoustic_filter())
+    why.push_back("acoustic-filter exchanges intermediate cell increments");
 #ifndef USE_CUDA
   why.push_back("snapy was built without CUDA");
 #endif

@@ -1586,6 +1586,7 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     du.index(interior) += src.index(interior);
   }
 
+  if (options->acoustic_filter()) filter_acoustic_increment(w, du);
   return du;
 }
 
