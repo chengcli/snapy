@@ -31,6 +31,7 @@
 #include <snap/utils/log.hpp>
 
 #include "cubed_sphere_layout.hpp"
+#include "exchange.hpp"
 #include "layout.hpp"
 
 namespace snap {
@@ -889,6 +890,58 @@ torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
     }
   }
   return column;
+}
+
+// The coalescing window belongs to the process group. Hold the same lock
+// as send_to_block and recv_from_block through the posts only. UCX can
+// synchronize the panel's stream once for both pairs of requests. Keep
+// individual edge tags so panels never have to wait for a local gather.
+void Exchange::grouped_acoustic_exchange(
+    std::vector<SeamSide>& sides, std::function<void()> const& interior) const {
+  auto layout = pmb_->get_layout();
+  auto opts = layout->options;
+  auto& comm = *layout->comm;
+  for (auto& s : sides) {
+    if (layout->is_local_block(s.peer))
+      layout->post_to_local_block(s.peer, s.send,
+                                  kTagAcousticSides + s.peer_side);
+    else
+      s.recv = torch::empty_like(s.send);
+  }
+  std::vector<CommWorkPtr> pending;
+  {
+    int me = opts->local_block_index(opts->rank());
+    int bpp = opts->blocks_per_process();
+    std::lock_guard<std::mutex> lock(g_process_comm_mutex);
+    bool grouped = comm.supports_coalescing();
+    if (grouped) comm.start_coalescing();
+    for (auto& s : sides) {
+      if (layout->is_local_block(s.peer)) continue;
+      int peer = opts->local_block_index(s.peer);
+      int send = kTagAcousticSides + s.peer_side + (me * bpp + peer) * 0x10000;
+      int recv = kTagAcousticSides + s.side + (peer * bpp + me) * 0x10000;
+      std::vector<torch::Tensor> sends{s.send}, recvs{s.recv};
+      exchange_each_var(comm, sends, recvs, opts->owner_process_rank(s.peer),
+                        send, recv, pending);
+    }
+    if (grouped) {
+      if (auto work = comm.end_coalescing()) pending.push_back(work);
+    }
+  }
+  auto finish = [&]() {
+    for (auto& work : pending) work->wait();
+  };
+  try {
+    if (interior) interior();
+    for (auto& s : sides)
+      if (layout->is_local_block(s.peer))
+        s.recv =
+            layout->take_from_local_block(s.peer, kTagAcousticSides + s.side);
+  } catch (...) {
+    finish();
+    throw;
+  }
+  finish();
 }
 
 CommWorkPtr LayoutImpl::send_to_block(std::vector<torch::Tensor>& tensors,

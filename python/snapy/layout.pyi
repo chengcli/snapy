@@ -229,6 +229,16 @@ class LayoutOptions:
         ...
 
     @overload
+    def aggregate_panel_messages(self) -> bool:
+        """Whether to batch remote acoustic filter requests on grouped panels."""
+        ...
+
+    @overload
+    def aggregate_panel_messages(self, value: bool) -> "LayoutOptions":
+        """Request compact filter strips and per-panel batching with group_adjacent_faces."""
+        ...
+
+    @overload
     def device_id(self) -> int:
         """Get explicit device id."""
         ...

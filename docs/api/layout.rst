@@ -49,6 +49,15 @@ LayoutOptions
       runs with one block per cubed-sphere face. Other configurations
       retain their existing schedule. This option leaves ownership unchanged.
 
+   .. method:: aggregate_panel_messages() -> bool
+               aggregate_panel_messages(value: bool) -> LayoutOptions
+
+      Send compact acoustic filter strips and submit each panel's remote
+      requests together on UCX. The default is false. Set this on both
+      processes with ``group_adjacent_faces`` for eager distributed filtering.
+      It works with either setting of ``overlap_panel_exchange``. Without
+      grouping or an active filter, the usual exchanges remain in place.
+
 SlabLayout
 ~~~~~~~~~~
 

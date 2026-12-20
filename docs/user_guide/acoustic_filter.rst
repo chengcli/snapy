@@ -571,6 +571,37 @@ can raise peak memory. Measure wall time on the target interconnect.
 Distributed filtering still requires eager execution. With the filter
 off, the vertical sweep can run between the existing CUDA graph exchanges.
 
+Batching filter messages
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+On two ranks with three adjacent whole panels each, add
+``aggregate_panel_messages: true`` under ``distribute`` on **both** ranks.
+This option defaults to false. It requires ``group_adjacent_faces: true``
+to take effect and works with or without communication overlap. The
+filter must be active and the distributed run must use eager execution.
+The option leaves the exchange of reconstructed face states and the
+conserved state unchanged.
+
+Each panel has two local neighbors and two remote neighbors. A panel
+posts its two remote sends and two receives together. With UCX and
+``COMMUX_GROUP=1``, these requests share one CUDA stream synchronization.
+Each edge keeps its own message tag and the usual index reversal where
+the two panel axes differ. No panel waits for another block to gather
+its data. Local neighbors continue to exchange strips directly. Gloo
+uses the same compact strips with individual requests.
+
+The box stencil moves along one coordinate at a time. A horizontal
+neighbor therefore has the same radial level and an owned position
+along the edge, even at a panel corner. For a panel with :math:`N`
+cells per edge, :math:`L` levels and :math:`g` ghost cells, a strip
+needs :math:`NL` values per channel instead of
+:math:`(N+2g)(L+2g)`. At C96 with 26 levels and three ghost cells this
+saves 23.5% of the filter payload. The first exchange carries all donor
+data, including any tracer ratios. The next three carry one scalar each.
+Over three RK stages each rank submits :math:`3\times4\times3=36` UCX
+batches covering 72 sends and 72 receives. The number of messages on
+the wire and the four successive exchanges per stage stay the same.
+
 Linear RK3 stability and long waves
 ------------------------------------
 
@@ -889,6 +920,40 @@ GPU still finished first. With the filter off and strict CUDA graph
 execution at CFL 0.9, overlapping the vertical sweep reduced wall time
 by 4.5% at C48 and 3.1% at C96. Timings depend on the interconnect and
 the work available between posting an exchange and waiting for it.
+
+
+Two-host JW06 timings with compact filter strips
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A separate test on dart10 and dart11 kept grouping and overlap on and
+varied only ``aggregate_panel_messages``. It used the same filtered JW06
+case and timing window as above. Each row reports three fresh pairs
+with alternating execution order. Time saved compares the two-host
+medians. Traffic is the mean of the two hosts' outgoing interface byte
+counts per step, reported as a median across runs in decimal MB. It
+includes the other exchanges and network protocol overhead.
+
+.. csv-table:: Wall seconds and outgoing MB per host per RK3 step
+   :header: "Grid", "One GPU", "Batch off", "Batch on", "Time saved", "MB off", "MB on"
+
+   C48, 2.333, 2.904, 2.793, 3.8%, 3.831, 3.434
+   C96, 6.043, 5.070, 4.905, 3.2%, 7.325, 6.693
+   C192, 21.301, 13.897, 13.533, 2.6%, 14.304, 13.191
+
+All 18 two-host trials reproduced the one-GPU timestep sequence and
+initial and final owned conserved fields bit for bit. Batching reduced
+elapsed time in eight of nine pairs. C48 had overlapping ranges of
+2.819–2.907 s without batching and 2.755–2.836 s with batching. One
+GPU still finished first there. At C96 and C192 the two hosts delivered
+1.23× and 1.57× the throughput of one GPU.
+
+An earlier experiment gathered all six remote strips at one local block
+and sent a single message per rank per exchange. Despite a similar
+reduction in bytes, that schedule took 3.5–4.3% longer than its paired
+baseline. Keeping the panels independent avoids that extra gather.
+Sending compact strips alone also reduced time in that experiment.
+The table measures the combined effect of the smaller strips and
+per-panel batching.
 
 
 Default cubed-sphere safeguards

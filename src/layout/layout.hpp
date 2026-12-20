@@ -91,7 +91,7 @@ struct LayoutOptionsImpl {
 
   // the rows of src/options/layout.yaml: type, px, py, pz,
   // blocks_per_process, verbose, group_adjacent_faces, overlap_panel_exchange,
-  // backend, device
+  // aggregate_panel_messages, backend, device
 #include <snap_options/layout_members.inc>
 
  public:
@@ -231,6 +231,12 @@ class LayoutImpl {
     return options->overlap_panel_exchange() && has_process_group() &&
            options->is_cubed_sphere() && options->px() == 1 &&
            options->py() == 1 && options->pz() == 1;
+  }
+
+  // _init_process_group validates the two triples of whole panels.
+  bool can_aggregate_panels() const {
+    return options->aggregate_panel_messages() &&
+           options->group_adjacent_faces() && has_process_group();
   }
 
   virtual ~LayoutImpl();

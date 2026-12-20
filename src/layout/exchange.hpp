@@ -149,6 +149,11 @@ class Exchange {
   void seam_exchange(std::vector<SeamSide>& sides, int tag,
                      std::function<void()> const& independent = {}) const;
 
+  //! Eager acoustic filter on two grouped triples of whole panels. Batch
+  //! each panel's remote sends and receives in one backend submission.
+  void grouped_acoustic_exchange(std::vector<SeamSide>& sides,
+                                 std::function<void()> const& interior) const;
+
   //! the x1 reference anchor relay down the column (row 6): the running
   //! face value from the block above; undefined when the column is not
   //! split or this block is its top

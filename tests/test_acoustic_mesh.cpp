@@ -30,7 +30,7 @@ struct Case {
 };
 
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl,
-           bool grouped = false, bool overlap = false) {
+           bool grouped = false, bool overlap = false, bool aggregate = false) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -101,6 +101,7 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   if (!late_count) cfg["distribute"]["blocks_per_process"] = blocks / processes;
   if (grouped) cfg["distribute"]["group_adjacent_faces"] = true;
   if (overlap) cfg["distribute"]["overlap_panel_exchange"] = true;
+  if (aggregate) cfg["distribute"]["aggregate_panel_messages"] = true;
 
   char path[] = "/tmp/snapy-acoustic-XXXXXX";
   int fd = mkstemp(path);
@@ -122,6 +123,8 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   TORCH_CHECK(layout->options->overlap_panel_exchange() == overlap);
   TORCH_CHECK(layout->can_overlap_panels() ==
               (overlap && c.grid == Grid::sphere && processes > 1));
+  TORCH_CHECK(layout->options->aggregate_panel_messages() == aggregate);
+  TORCH_CHECK(layout->can_aggregate_panels() == (aggregate && grouped));
   // Keep Gloo's session alive between configurations on the same rendezvous.
   static std::shared_ptr<ProcessGroupContext> session;
   if (processes > 1) session = layout->comm;
@@ -357,12 +360,16 @@ void test(Case const &c, std::string const &name) {
   int nblocks = sphere ? 6 : c.grid == Grid::plane ? 2 : 4;
   if (name == "seam") {
     if (!sphere) return;
-    auto mesh = build(c, 6, get_world_size(), true, 1.2);
-    auto state = initial(mesh);
-    // The first native stage populates the EOS projection coefficients.
-    mesh->set_cycle(1);
-    mesh->forward(state, .15, 0);
-    check_panel_exchange(mesh, state);
+    auto check_seam = [](Mesh mesh) {
+      auto state = initial(mesh);
+      // The first native stage populates the EOS projection coefficients.
+      mesh->set_cycle(1);
+      mesh->forward(state, .15, 0);
+      check_panel_exchange(mesh, state);
+    };
+    check_seam(build(c, 6, get_world_size(), true, 1.2));
+    if (get_world_size() == 2)
+      check_seam(build(c, 6, 2, true, 1.2, true, true, true));
   } else {
     if (name == "partition" && sphere && get_world_size() == 1) return;
     auto local = build(c, sphere ? 6 : 1, 1, true, 1.2);
@@ -371,15 +378,25 @@ void test(Case const &c, std::string const &name) {
       auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, 1.2));
       budgets(local, filtered.first - baseline.first, filtered.volume);
     } else {
-      compare(filtered,
-              advance(build(c, nblocks, get_world_size(), true, 1.2)));
+      auto split = advance(build(c, nblocks, get_world_size(), true, 1.2));
+      compare(filtered, split);
       if (sphere && get_world_size() == 2) {
         auto grouped = advance(build(c, nblocks, 2, true, 1.2, true));
         compare(filtered, grouped);
-        auto overlap = advance(build(c, nblocks, 2, true, 1.2, true, true));
-        TORCH_CHECK(torch::equal(grouped.first, overlap.first) &&
-                        torch::equal(grouped.final, overlap.final),
-                    "overlapping panel exchanges changed the RK3 update");
+        auto check_schedule = [&](bool group, bool overlap, bool aggregate) {
+          auto run = advance(
+              build(c, nblocks, 2, true, 1.2, group, overlap, aggregate));
+          auto const &ref = group ? grouped : split;
+          TORCH_CHECK(torch::equal(ref.first, run.first) &&
+                          torch::equal(ref.final, run.final),
+                      "panel exchange changed the RK3 update, grouped=", group,
+                      " overlap=", overlap, " aggregate=", aggregate);
+        };
+        check_schedule(true, true, false);
+        check_schedule(true, false, true);
+        check_schedule(true, true, true);
+        // The contiguous assignment has eight remote edges and must fall back.
+        if (c.vic) check_schedule(false, false, true);
       }
     }
   }

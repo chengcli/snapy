@@ -52,14 +52,26 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
   // An x2 edge can meet an x3 edge. Post all horizontal faces before
   // waiting for any peer, including when a panel spans several ranks.
   auto layout = block->get_layout();
+  bool aggregate = depth == 1 && layout && layout->can_aggregate_panels() &&
+                   !in_capture_rehearsal() && !in_segment_capture();
+  auto edge_view = [&](int axis) {
+    auto slab = axis == 2 ? f.transpose(1, 2) : f;
+    // The box stencil never offsets two axes at once. Only the owned
+    // along-edge columns and radial levels have a neighbour on this face.
+    if (aggregate)
+      return slab.narrow(2, ng, axis == 2 ? co->nx3() : co->nx2())
+          .narrow(3, ng, co->nx1());
+    return slab;
+  };
   auto sides = std::make_shared<std::vector<Exchange::SeamSide>>();
   sides->reserve(4);
   for (int axis : {2, 3}) {
     int n = axis == 2 ? co->nx2() : co->nx3();
     if (n == 1) continue;
-    auto slab = axis == 2 ? f.transpose(1, 2) : f;
+    auto slab = edge_view(axis);
     auto pack = [&](int start, bool upper) {
       auto rows = slab.narrow(1, start, depth);
+      if (aggregate) return rows.squeeze(1).contiguous();
       if (upper) rows = rows.flip(1);
       return rows.flatten(0, 1).clone();
     };
@@ -86,18 +98,20 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
   // Capture the pack and unpack on device. The host rendezvous replays
   // between them. Its closure retains this pass's distinct send buffers
   // and the local peers' matching tensors for the lifetime of the graph.
-  if (interior)
+  if (aggregate)
+    ex.grouped_acoustic_exchange(*sides, interior);
+  else if (interior)
     ex.seam_exchange(*sides, kTagAcousticSides, interior);
   else
     exchange_cut(
         [ex, sides]() { ex.seam_exchange(*sides, kTagAcousticSides); });
   for (auto const &s : *sides) {
-    auto slab = s.dim == 2 ? f.transpose(1, 2) : f;
+    auto slab = edge_view(s.dim);
     int n = s.dim == 2 ? co->nx2() : co->nx3();
     bool upper = s.side % 2;
     auto dst = slab.narrow(1, upper ? ng + n : ng - depth, depth);
     auto rows = (s.reversed ? s.recv.flip(1) : s.recv).view(dst.sizes());
-    dst.copy_(upper ? rows : rows.flip(1));
+    dst.copy_(upper || aggregate ? rows : rows.flip(1));
   }
 }
 }  // namespace
