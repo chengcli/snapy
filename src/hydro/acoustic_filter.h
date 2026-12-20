@@ -5,7 +5,7 @@
 namespace snap {
 
 // Exchange r = dp/c^2, global velocity, H and Y in the primitive slots,
-// followed by available mass, cell volume and potential.
+// followed by available mass, cell volume, potential and tracer ratios.
 struct AcousticFilter {
   enum Pass { project, smooth, transfer };
   const float *w, *du, *cv, *gas, *offset;
@@ -13,6 +13,9 @@ struct AcousticFilter {
   const float *base;
   int nz, nx, ny, ng, nvar, pitch, layer, cells;
   float strength;
+  bool horizontal_only = false;
+  int ntracer = 0;
+  float *ds = nullptr;
 
   DISPATCH_MACRO int index(int k) const {
     int col = k / nz;
@@ -81,7 +84,7 @@ struct AcousticFilter {
   }
   DISPATCH_MACRO void accumulate(int i) const {
     float sum = 0.f;
-    for (int d = 0; d < 6; ++d) {
+    for (int d = horizontal_only ? 2 : 0; d < 6; ++d) {
       int j = adjacent(i, d);
       sum += fraction(i, j) * (field(IDN, j) - field(IDN, i));
     }
@@ -106,6 +109,10 @@ struct AcousticFilter {
       change[s * cells + i] += amount;
       dry -= amount;
     }
+    // Use the same signed dry transfer and donor at both endpoints.
+    // The packet holds each provisional tracer per unit of dry air.
+    for (int t = 0; t < ntracer; ++t)
+      ds[t * cells + i] += dry * field(nvar + 3 + t, donor);
     for (int v = IVX; v <= IVZ; ++v)
       change[v * cells + i] += .5f * f * (field(v, i) + field(v, j));
     float h =
@@ -118,7 +125,8 @@ struct AcousticFilter {
 
   DISPATCH_MACRO void exchange(int i) const {
     if (nx > 1 && ny > 1) {
-      for (int d = 0; d < 6; ++d) pair(i, adjacent(i, d), .9f * mu);
+      for (int d = horizontal_only ? 2 : 0; d < 6; ++d)
+        pair(i, adjacent(i, d), .9f * mu);
       return;
     }
     // Four axial or diagonal points per orbit, eight for (2,1).
@@ -126,6 +134,13 @@ struct AcousticFilter {
     int stride = nx > 1 ? pitch : ny > 1 ? layer : 0;
     for (int sign = -1; sign <= 1; sign += 2) {
       int x = sign * stride;
+      if (horizontal_only) {
+        // Sum the plane stencil over the implicit coordinate (theta_1=0).
+        pair(i, i + x, 82.f / 512);
+        pair(i, i + 2 * x, 47.f / 512);
+        pair(i, i + 3 * x, -30.f / 512);
+        continue;
+      }
       pair(i, i + sign, 30.f / 512);
       pair(i, i + x, 30.f / 512);
       pair(i, i + 2 * sign, 29.f / 512);

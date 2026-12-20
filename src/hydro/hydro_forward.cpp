@@ -351,6 +351,10 @@ torch::Tensor HydroImpl::scalar_flux_covariance(torch::Tensor const& rl,
 
 torch::Tensor HydroImpl::forward(StepDt dt, torch::Tensor u,
                                  Variables const& other) {
+  TORCH_CHECK(
+      !options->acoustic_filter() || !pmb->pscalar || !pmb->pscalar->nvar(),
+      "acoustic-filter with passive tracers requires MeshBlock::forward "
+      "or Mesh::forward to advance dry air and tracers together");
   return forward_into(dt, u, other, {});
 }
 
@@ -1586,7 +1590,10 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     du.index(interior) += src.index(interior);
   }
 
-  if (options->acoustic_filter()) filter_acoustic_increment(w, du);
+  // When tracers ride on dry mass the filter needs their provisional
+  // increments too. The mesh runs it after the matching tracer transfers.
+  if (options->acoustic_filter() && !has_scalars)
+    filter_acoustic_increment(w, du);
   return du;
 }
 

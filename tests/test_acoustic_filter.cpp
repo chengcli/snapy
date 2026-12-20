@@ -29,7 +29,7 @@ void cells(F f) {
 
 struct Box {
   std::array<float, rows * plane> w{}, du{};
-  float packet[(rows + 3) * plane]{}, change[rows * plane]{}, mass[plane]{};
+  float packet[(rows + 5) * plane]{}, change[rows * plane]{}, mass[plane]{};
 
   AcousticFilter kernel(int count, float gdz, float a) {
     cells([&](int, int z, int i) {
@@ -48,7 +48,7 @@ struct Box {
     };
     for (int i = 0; i < plane; ++i) {
       int x = mirror(i / pitch - 3, nx), z = mirror(i % pitch - 3, nz);
-      for (int k = 0; k < op.nvar + 3; ++k)
+      for (int k = 0; k < op.nvar + 3 + op.ntracer; ++k)
         op.field(k, i) = op.field(k, (x + 3) * pitch + z + 3);
     }
     for (int k = 0; k < nx * nz; ++k) op(k, AcousticFilter::transfer);
@@ -170,9 +170,37 @@ void cloud_edge() {
   });
 }
 
-void cosine(int mx, int mz, float a) {
+void tracer_pair() {
+  Box b;
+  auto op = b.kernel(rows, 0.f, 1.f);
+  float ds[2 * plane]{};
+  op.ntracer = 2;
+  op.ds = ds;
+  // Negative coefficient: the high-pressure endpoint receives from
+  // the low-pressure one. Limit by the latter's remaining mass.
+  int i = op.index(0), j = op.index(3 * nz);
+  op.field(IDN, i) = 1.f;
+  op.field(IDN, j) = 0.f;
+  op.field(rows, i) = 1.f;
+  op.field(rows, j) = .25f;
+  op.field(ICY, j) = .125f;
+  op.field(ICY + 1, j) = .25f;
+  op.field(rows + 3, i) = 1.f;
+  op.field(rows + 3, j) = .5f;
+  op.field(rows + 4, i) = .25f;
+  op.field(rows + 4, j) = 0.f;
+  op.pair(i, j, -30.f / 512);
+  op.pair(j, i, -30.f / 512);
+  check("limited dry carrier", b.change[i], .25 * 30 / 512 * .625, 0.);
+  check("donor concentration", ds[i], .5 * b.change[i], 0.);
+  check("tracer conservation", ds[i] + ds[j], 0., 0.);
+  check("empty donor", ds[plane + i], 0., 0.);
+}
+
+void cosine(int mx, int mz, float a, bool vic = false) {
   Box b;
   auto op = b.kernel(ICY, 0.f, a);
+  op.horizontal_only = vic;
   double tx = std::acos(-1.) * mx / nx, tz = std::acos(-1.) * mz / nz;
   auto wave = [&](int x, int z) {
     return std::cos(tx * (x + .5)) * std::cos(tz * (z + .5));
@@ -184,9 +212,12 @@ void cosine(int mx, int mz, float a) {
     op.prepare(i);
   });
   b.apply(op);
+  // With VIC the multiplier is the plane symbol at zero vertical angle,
+  // even if this test wave varies rapidly in the vertical.
+  double zangle = vic ? 0. : tz;
   auto orbit = [&](int l, int m) {
-    return .5 * (std::cos(l * tx) * std::cos(m * tz) +
-                 std::cos(m * tx) * std::cos(l * tz));
+    return .5 * (std::cos(l * tx) * std::cos(m * zangle) +
+                 std::cos(m * tx) * std::cos(l * zangle));
   };
   double full = (49 + 30 * orbit(1, 0) + 17 * orbit(1, 1) + 29 * orbit(2, 0) +
                  18 * orbit(2, 1) - 15 * orbit(3, 3)) /
@@ -202,6 +233,7 @@ void cosine(int mx, int mz, float a) {
 
 int main() {
   cloud_edge();
+  tracer_pair();
   for (int count : {int(ICY), rows}) {
     conservation(count, true);
     conservation(count, false);
@@ -212,6 +244,8 @@ int main() {
     cosine(0, 4, a);
     cosine(3, 4, a);
     cosine(nx - 1, nz - 1, a);
+    cosine(0, nz - 1, a, true);
+    cosine(3, 4, a, true);
   }
   std::cout << "Acoustic EOS, conservation, zero and cosine tests passed\n";
 }

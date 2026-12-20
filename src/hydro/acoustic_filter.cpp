@@ -30,18 +30,21 @@ void physical_halo(Tensor f, int dim, int ng, int n, int depth, int side,
 // Pack depth into the channel index, nearest cell first. The seam exchange
 // orders the along-edge index even when one panel's x2 joins another's x3.
 // Exchange x1 first so a 2-D diagonal crossing two block faces is available.
-void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth) {
+void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
+                bool horizontal_only) {
   using namespace snap;
   auto co = block->pcoord->options;
   int ng = co->nghost();
   Exchange ex(block);
-  auto [below, above] = ex.x1_neighbors();
-  if (below >= 0 || above >= 0)
-    ex.x1_rows({f}, depth, false, kTagAcousticColumn);
-  for (int side : {0, 1}) {
-    if ((side ? above : below) < 0)
-      physical_halo(f, 3, ng, co->nx1(), depth, side,
-                    ex.kind(side) == FaceKind::periodic);
+  if (!horizontal_only) {
+    auto [below, above] = ex.x1_neighbors();
+    if (below >= 0 || above >= 0)
+      ex.x1_rows({f}, depth, false, kTagAcousticColumn);
+    for (int side : {0, 1}) {
+      if ((side ? above : below) < 0)
+        physical_halo(f, 3, ng, co->nx1(), depth, side,
+                      ex.kind(side) == FaceKind::periodic);
+    }
   }
   // An x2 edge can meet an x3 edge. Post all horizontal faces before
   // waiting for any peer, including when a panel spans several ranks.
@@ -92,7 +95,8 @@ REGISTER_ALL_CPU_DISPATCH(call_acoustic_filter, &acoustic_cpu);
 
 namespace snap {
 
-void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du) {
+void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
+                                          Variables const &vars, Tensor ds) {
   auto coord = pmb->pcoord;
   auto co = coord->options;
   int nz = co->nx1(), nx = co->nx2(), ny = co->nx3(), ng = co->nghost();
@@ -100,34 +104,35 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du) {
   bool sphere = co->type() == "gnomonic-equiangle";
   double cfl = pmb->pintg->options->cfl();
   double start = box ? .7 : .9;
-  TORCH_CHECK(fp32_perturbation() && !picorr && options->grav() &&
+  bool horizontal_only = static_cast<bool>(picorr);
+  TORCH_CHECK(fp32_perturbation() && options->grav() &&
                   options->grav()->non_hydrostatic() == 1. &&
                   !options->disable_flux_x1() &&
                   (nx == 1 || !options->disable_flux_x2()) &&
                   (ny == 1 || !options->disable_flux_x3()),
-              "acoustic-filter needs explicit FP32 perturbations with full "
+              "acoustic-filter needs FP32 perturbations with full "
               "vertical gravity and all active flux directions");
-  TORCH_CHECK(
-      !psed && !pdiffusion && !pmb->pscalar->nvar() && !pmb->eb_geometry(),
-      "acoustic-filter does not support sedimentation, diffusion, "
-      "passive scalars or embedded boundaries");
+  TORCH_CHECK(!pmb->eb_geometry(),
+              "acoustic-filter does not support embedded boundaries");
   TORCH_CHECK(
       ng >= 3 && nz >= 3 && (nx == 1 || nx >= 3) && (ny == 1 || ny >= 3),
       "acoustic-filter requires three halo cells and at least three "
       "owned cells per active direction");
   TORCH_CHECK(cfl > 0. && cfl <= 1.8 && pmb->options->intg()->type() == "rk3",
               "acoustic-filter requires RK3 and a configured CFL in (0, 1.8]");
-  if (cfl <= start) return;
+  if (cfl <= start || (horizontal_only && nx == 1 && ny == 1)) return;
 
   auto w = w_in.contiguous();
   auto delta = du.contiguous();
   int nv = w.size(0);
+  int nt = pmb->pscalar->nvar();
   TORCH_CHECK(
       (w.is_cpu() || w.is_cuda()) && delta.device() == w.device() &&
+          w.scalar_type() == torch::kFloat32 && delta.dtype() == w.dtype() &&
           w.dim() == 4 && w.sizes() == delta.sizes() &&
           w.size(1) == co->nc3() && w.size(2) == co->nc2() &&
           w.size(3) == co->nc1() &&
-          w[IDN].numel() <= std::numeric_limits<int>::max() / (nv + 3),
+          w[IDN].numel() <= std::numeric_limits<int>::max() / (nv + 3 + nt),
       "acoustic-filter requires matching 32-bit indexable CPU/CUDA fields");
   auto [cv, gas, offset] =
       dynamic_cast<IdealMoistImpl &>(*peos).perturbation_coefficients();
@@ -138,7 +143,22 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du) {
       "acoustic-filter needs the species coefficients from the stage EOS");
 
   auto packet =
-      torch::zeros({nv + 3, co->nc3(), co->nc2(), co->nc1()}, w.options());
+      torch::zeros({nv + 3 + nt, co->nc3(), co->nc2(), co->nc1()}, w.options());
+  Tensor tracer_change;
+  if (nt) {
+    TORCH_CHECK(ds.defined() && ds.is_contiguous() &&
+                    ds.device() == w.device() && ds.dtype() == w.dtype() &&
+                    ds.sizes() == packet.narrow(0, nv + 3, nt).sizes(),
+                "acoustic-filter needs a matching FP32 tracer increment");
+    // All transport, the vertical implicit correction and native dry
+    // sources must have updated both provisional states before this ratio.
+    auto dry = dry_density(vars.at("hydro_u")) + delta[IDN];
+    auto held = vars.at("scalar_s") + ds;
+    packet.narrow(0, nv + 3, nt).copy_(torch::where(dry > 0., held / dry, 0.));
+    // Sum the small pair contributions before adding them to an increment
+    // that may already remove almost all of a donor's tracer.
+    tracer_change = torch::zeros_like(ds);
+  }
   auto change = torch::zeros_like(w);
   auto mass = torch::zeros_like(w[IDN]);
   auto velocity = packet.narrow(0, IVX, 3);
@@ -175,12 +195,15 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du) {
                     co->nc1(),
                     co->nc1() * co->nc2(),
                     int(mass.numel()),
-                    float(rate)};
+                    float(rate),
+                    horizontal_only,
+                    nt,
+                    nt ? tracer_change.data_ptr<float>() : nullptr};
   auto launch = [&](AcousticFilter::Pass pass) {
     at::native::call_acoustic_filter(w.device().type(), w, op, pass);
   };
   launch(AcousticFilter::project);
-  fill_halos(pmb, packet, box ? 1 : 3);
+  fill_halos(pmb, packet, box ? 1 : 3, horizontal_only);
   if (box) {
     auto field = packet.narrow(0, IDN, 1);
     auto initial = field.clone(), next = torch::zeros_like(field);
@@ -189,13 +212,20 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du) {
     for (int pass = 0; pass < 3; ++pass) {
       launch(AcousticFilter::smooth);
       field.copy_(next);
-      fill_halos(pmb, field, 1);
+      fill_halos(pmb, field, 1, horizontal_only);
     }
   }
   launch(AcousticFilter::transfer);
+  if (nt) ds.add_(tracer_change);
   if (sphere) {
     PanelRotation().cart_to_face_rows_(change.narrow(0, IVX, 3), panel, alpha,
                                        beta, coord->cosine_cell_kj_as(w));
+  }
+  // All transfers stay on one height when x1 is implicit. The column
+  // solver has already accounted for the vertical mass and its work.
+  if (horizontal_only) {
+    du.add_(change);
+    return;
   }
   // Each pair carries the cell potential. Match the parent's higher moment
   // of gravitational energy for the extra mass transfer as well.

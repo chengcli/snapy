@@ -12,6 +12,7 @@
 #include <snap/eb/geometry.hpp>
 #include <snap/layout/exchange.hpp>
 #include <snap/mesh/meshblock.hpp>
+#include <snap/sedimentation/sed_hydro_dispatch.hpp>
 #include <snap/utils/log.hpp>
 
 #include "../eos/ideal_moist.hpp"
@@ -471,7 +472,24 @@ double HydroImpl::max_time_step(torch::Tensor w) const {
   }
 
   double dt = dt_min.min().item<double>();
-  dt = std::min(dt, sources.max_time_step({w}));
+  double source_dt = sources.max_time_step({w});
+  if (options->acoustic_filter()) {
+    // The block later multiplies by the requested acoustic CFL. Do not
+    // spend that increase on explicit diffusion or particle transport.
+    double cfl = pmb->pintg->options->cfl();
+    double base = cs.size(0) > 1 && cs.size(1) > 1 ? .7 : .9;
+    if (psed && psed->settles()) {
+      auto speed = w[IVX].abs() + settling_speed_bound(*psed.ptr(), w);
+      auto crossing = pmb->pcoord->center_width1() / speed;
+      double settling_dt = crossing.index(sub3).min().item<double>();
+      // Zero speed gives +infinity and leaves the step unrestricted.
+      TORCH_CHECK(settling_dt > 0.,
+                  "invalid particle crossing time for acoustic-filter");
+      source_dt = std::min(source_dt, settling_dt);
+    }
+    if (cfl > base) source_dt *= base / cfl;
+  }
+  dt = std::min(dt, source_dt);
   return dt;
 }
 
@@ -523,6 +541,9 @@ torch::Tensor HydroImpl::_apply_implicit_correction(torch::Tensor& du,
     rhs_roundoff = du - narrow_rhs;
     du = narrow_rhs;
     wi = wi.to(torch::kFloat32);
+  } else {
+    // A wide column solve may receive an FP32 perturbation stage.
+    wi = wi64;
   }
   auto correction = picorr->forward_stage(du, wi, peos->adiabatic_index(wi), dt,
                                           &freg, post_dt);

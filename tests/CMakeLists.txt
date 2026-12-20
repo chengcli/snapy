@@ -672,6 +672,7 @@ snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_acoustic_sphere TIMEOUT 300 LABELS "python;hydro;perturbation")
+snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")
 # lane 5 (#436): the perturbation form on the cubed sphere, one case per promise
 foreach(case admission reference rest seam x1face cache gravity_work total_sources graph)
   snapy_add_python_test(test_pert_sphere_${case} SCRIPT test_pert_sphere.py

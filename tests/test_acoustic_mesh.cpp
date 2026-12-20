@@ -25,6 +25,7 @@ enum class Grid { plane, column, box, sphere };
 struct Case {
   Grid grid;
   std::string solver, recon;
+  bool coupled = false;
 };
 
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl) {
@@ -60,6 +61,13 @@ forcing: {const-gravity: {grav1: -9.8}}
   cfg["dynamics"]["riemann-solver"]["type"] = c.solver;
   cfg["dynamics"]["acoustic-filter"] = filter;
   cfg["integration"]["cfl"] = cfl;
+  if (c.coupled) {
+    cfg["scalar"] = YAML::Load("{nvar: 1, names: [dye]}");
+    cfg["integration"]["implicit-scheme"] = 9;
+    cfg["forcing"]["diffusion"] = YAML::Load("{nu_iso: 2., kappa_iso: 1.}");
+    cfg["sedimentation"] =
+        YAML::Load("{radius: {}, density: {}, const-vsed: {H2O(l): -2.}}");
+  }
   for (auto dir : {"vertical", "horizontal"})
     cfg["dynamics"]["reconstruct"][dir]["type"] = c.recon;
 
@@ -135,6 +143,10 @@ MeshVariables initial(Mesh mesh) {
     w[IVY].copy_(.5 * (.8 * phase).sin());
     w[IVZ].copy_(.3 * (.5 * phase).cos());
     w[ICY].copy_(.01 + .0002 * phase.cos());
+    if (block->pscalar->nvar()) {
+      w[ICY + 1].copy_(.001 + .0001 * phase.sin());
+      state[i]["scalar_r"] = (.02 + .01 * phase.sin()).unsqueeze(0);
+    }
     state[i]["hydro_w"] = w;
   }
   mesh->initialize(state);
@@ -146,10 +158,11 @@ torch::Tensor gather(Mesh mesh, MeshVariables const &state, bool volumes) {
   auto layout = mesh->blocks.front()->get_layout();
   int panels = layout->options->is_cubed_sphere() ? 6 : 1;
   auto shape = mesh->blocks.front()->pcoord->options;
-  auto result =
-      torch::zeros({volumes ? 1 : ICY + 2, panels, shape->global_nx3(),
-                    shape->global_nx2(), shape->global_nx1()},
-                   torch::kFloat64);
+  bool tracer = state.front().count("scalar_s") != 0;
+  auto result = torch::zeros(
+      {volumes ? 1 : ICY + 2 + int(tracer), panels, shape->global_nx3(),
+       shape->global_nx2(), shape->global_nx1()},
+      torch::kFloat64);
   for (size_t i = 0; i < state.size(); ++i) {
     auto block = mesh->blocks[i];
     auto co = block->pcoord->options;
@@ -161,7 +174,10 @@ torch::Tensor gather(Mesh mesh, MeshVariables const &state, bool volumes) {
                    .narrow(3, co->ix1(), co->nx1());
     auto u = state[i].at("hydro_u");
     TORCH_CHECK(u.scalar_type() == torch::kFloat32 && u.size(0) == ICY + 2);
-    if (volumes) u = block->pcoord->cell_volume().unsqueeze(0);
+    if (volumes)
+      u = block->pcoord->cell_volume().unsqueeze(0);
+    else if (tracer)
+      u = torch::cat({u, state[i].at("scalar_s")}, 0);
     dst.copy_(u.index(block->part({0, 0, 0}, PartOptions().exterior(false))));
   }
   if (layout->has_process_group()) {
@@ -192,14 +208,28 @@ void check_panel_exchange(Mesh mesh, MeshVariables const &state) {
           block->get_layout()->panel_of(block->options->layout()->rank());
       auto du = torch::zeros_like(state[i].at("hydro_u"));
       if (panel == 1) du[IPR][pc->kl()][pc->jl() + 2][pc->il() + 4] = 100.;
-      block->phydro->filter_acoustic_increment(state[i].at("hydro_w"), du);
+      torch::Tensor ds;
+      if (block->pscalar->nvar()) {
+        ds = torch::zeros_like(state[i].at("scalar_s"));
+        impulse[i]["scalar_s"] = ds;
+      }
+      block->phydro->filter_acoustic_increment(state[i].at("hydro_w"), du,
+                                               state[i], ds);
       impulse[i]["hydro_u"] = du;
     }));
   }
   for (auto &task : tasks) task.get();
-  auto edge = gather(mesh, impulse, false)[IPR][5].select(1, 7).abs().amax(1);
+  auto pulse = gather(mesh, impulse, false);
+  auto edge = pulse[IPR][5].select(1, 7).abs().amax(1);
   TORCH_CHECK(edge[5].item<double>() > 0. && edge.argmax().item<int64_t>() == 5,
               "expected a reversed pulse on panel 5, found ", edge);
+  if (pulse.size(0) > ICY + 2) {
+    auto tracer = pulse[ICY + 2];
+    TORCH_CHECK(tracer[5][5][7][4].item<double>() > 0.);
+    auto integral = tracer * gather(mesh, state, true)[0];
+    TORCH_CHECK(integral.sum().abs().item<double>() <
+                2.e-5 * integral.abs().sum().item<double>());
+  }
 }
 
 Step advance(Mesh mesh) {
@@ -273,7 +303,8 @@ void test(Case const &c) {
                   : c.grid == Grid::column ? "column"
                                            : "plane")
               << " " << c.solver << " " << c.recon << " blocks=" << nblocks
-              << " ranks=" << get_world_size() << std::endl;
+              << " ranks=" << get_world_size() << " coupled=" << c.coupled
+              << std::endl;
 }
 }  // namespace
 
@@ -284,4 +315,8 @@ int main() {
   for (auto grid : {Grid::plane, Grid::column, Grid::box, Grid::sphere})
     for (auto solver : {"hllc", "lmars"})
       for (auto recon : {"weno5", "wenoz"}) test({grid, solver, recon});
+  // Full vertical columns on each block. Exercise donor ratios across a
+  // slab cut, a Cartesian corner, and a reversed panel seam.
+  for (auto grid : {Grid::plane, Grid::box, Grid::sphere})
+    test({grid, "hllc", "wenoz", true});
 }

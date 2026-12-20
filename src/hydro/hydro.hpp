@@ -228,8 +228,10 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! Cartesian, a spherical-polar or a gnomonic-equiangle grid, grav1 != 0.
   //! E+P is then the conserved invariant: E+PE_d checks measure the wrong one
   bool radial_exact_work() const;
-  //! Conservative pressure correction to a completed explicit stage.
-  void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du);
+  //! Conservative pressure correction after the hydro and tracer transfers.
+  void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du,
+                                 Variables const& vars = {},
+                                 torch::Tensor ds = {});
   //! the x1 neighbour blocks {below, above} across a split, non-periodic x1
   //! column, -1 where there is none (as the W reference relay pairs them)
   std::pair<int, int> x1_neighbors() const;

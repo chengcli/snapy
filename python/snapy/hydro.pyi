@@ -109,9 +109,9 @@ class HydroOptions:
 
     @overload
     def acoustic_filter(self) -> bool:
-        """Apply a conservative acoustic correction to the explicit FP32 ideal-
-        moist perturbation increment at each RK3 stage. Deck key
-        `dynamics/acoustic-filter`."""
+        """Apply a conservative acoustic correction to FP32 ideal-moist
+        perturbations at each RK3 stage. With vertical implicit correction
+        the filter acts horizontally. Deck key `dynamics/acoustic-filter`."""
         ...
 
     @overload

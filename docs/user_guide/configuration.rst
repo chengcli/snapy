@@ -109,7 +109,8 @@ Either direction can also use ``wenoz``. Leave ``anomaly`` and
 ``perturbation-flux`` unset when using ``perturbation: true``.
 The separate ``anomaly: true`` and ``perturbation-flux: true`` combination
 requires HLLC.
-See :ref:`acoustic-filter` for the optional explicit RK3 correction.
+See :ref:`acoustic-filter` for the optional RK3 correction and its use
+with vertical implicit integration, diffusion, sedimentation and tracers.
 
 Physical Forcing
 ----------------

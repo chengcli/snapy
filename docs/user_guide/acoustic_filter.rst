@@ -3,7 +3,7 @@
 Conservative acoustic filtering in FP32
 =======================================
 
-Use this option to take longer explicit RK3 steps in low-Mach atmospheric
+Use this option to take longer RK3 steps in low-Mach atmospheric
 flows when grid-scale sound limits the step. It reduces the pressure response
 to short waves by moving mass, momentum and energy between cells. Long waves
 still propagate. If the result depends on acoustic arrival times, shocks or
@@ -11,7 +11,8 @@ small-scale symmetry, check the error against an unfiltered run.
 
 The filter is **off by default**. In two dimensions, a configured CFL of
 0.9 or less bypasses the correction. At 1.8 the correction has full strength.
-This doubles the requested step relative to a run at 0.9 for the same state.
+This doubles the requested acoustic step relative to a run at 0.9 for the
+same state. Explicit diffusion and particle transport retain their own limits.
 The linear stability limit, the number of accepted steps and elapsed
 time are separate measurements.
 
@@ -59,10 +60,51 @@ boundary conditions. The benchmark commands below generate complete decks.
   ``gnomonic-equiangle`` with the ``cubed-sphere`` layout. On the sphere
   leave axial momentum conservation off.
 * Use full gravity along negative :math:`x_1` and all active flux directions.
-  Omit the separate ``anomaly`` and ``perturbation-flux`` options. The filter
-  excludes implicit correction, sedimentation, diffusion, passive scalars
-  and embedded boundaries. Use eager execution. Automatic selection falls
-  back to eager because the intermediate exchanges occur inside the stage.
+  Omit the separate ``anomaly`` and ``perturbation-flux`` options. Embedded
+  boundaries are unsupported. Use eager execution. Automatic selection
+  falls back to eager because the intermediate exchanges occur inside the stage.
+
+Vertical implicit correction, diffusion, settling and tracers
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These options can be enabled separately or together. For a moist deck
+with dry air, water vapor, liquid water and the corresponding reaction,
+merge the following settings with the configuration above. See
+``tests/test_reference_column.yaml`` and ``tests/test_acoustic_coupling.py``
+for a complete example with a nonuniform reference profile.
+
+.. code-block:: yaml
+
+   integration:
+     type: rk3
+     cfl: 1.2
+     implicit-scheme: 9
+     implicit-precision: auto
+     execution: eager
+     redo: true
+   forcing:
+     const-gravity: {grav1: -9.8}
+     diffusion: {nu_iso: 100.0, kappa_iso: 100.0}
+   sedimentation:
+     radius: {}
+     density: {}
+     const-vsed: {H2O(l): -2.0}
+   scalar: {nvar: 2, names: [uniform, dye]}
+
+* Use ``implicit-scheme: 1`` for partial or ``9`` for full vertical
+  implicit correction (VIC). Each block must own a complete column
+  (``nb1: 1``). Horizontal blocks can be local or distributed. With
+  ``implicit-precision: auto``, the cubed sphere uses a double-precision
+  column solve. Prognostic departures and tracers remain in FP32.
+* ``nu_iso`` and ``kappa_iso`` control explicit viscosity and thermal
+  diffusion. VIC treats vertical acoustics. The separate radial diffusion
+  solve (``implicit_radial``) requires the dry ideal-gas EOS on a cubed
+  sphere and is outside this ideal-moist configuration.
+* A negative fall speed moves liquid toward the lower wall. The native
+  Stokes law can also supply the velocity from particle radius and density.
+  Supply passive tracer mixing ratios per unit dry air as ``scalar_r``
+  at initialization. Advance the coupled state through ``Mesh`` or
+  ``MeshBlock`` so that hydro and tracer transfers share an RK stage.
 
 From the conservative stage to a pressure increment
 ---------------------------------------------------
@@ -80,8 +122,11 @@ and source terms, including the balanced pressure force and gravity work,
        \sum_{f\in\partial i} A_f F_{if} + \Delta t\,S_i .
 
 Here :math:`F_{if}` is outward and includes the usual face corrections.
-The filter reads the resulting increment after flux limiting and before
-the RK combination. Each RK stage uses its own current primitive state.
+The filter reads the completed native increment after flux limiting,
+diffusion, sedimentation and any vertical implicit correction. With
+tracers it waits for the matching scalar increment. User stage forcings,
+RK combination and final saturation adjustment follow the filter.
+Each RK stage uses its own current primitive state.
 The stage's Euler candidate becomes :math:`U'_i+\delta U_i+\Delta U_i`,
 with the additional exchange :math:`\Delta U_i` defined below. The method
 uses no elliptic solve. It leaves registered face fluxes unchanged, so a
@@ -240,6 +285,40 @@ exchange. A panel corner needs no choice of diagonal neighbor.
    the linear system and differs from a wave-speed ratio.
 
 
+Horizontal filtering with VIC
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The column solve already treats the vertical pressure response. Let
+:math:`J_1` be its vertical flux Jacobian in divergence form.
+For an RK3 stage with weight :math:`b\in\{1,1/4,2/3\}`, the
+linearized column update is
+
+.. math::
+
+   \delta U_{\rm VIC} =
+     (I+b\Delta t\,J_1)^{-1}\delta U_{\rm explicit}.
+
+Only the matrix uses the weighted time step. The filter projects the
+completed increment, including the column update and subsequent native
+sources, and exchanges mass **at fixed height**. The RK combination
+then weights the result. This ordering preserves the native vertical
+transport, its work and its tracer correction.
+
+In a vertical plane, sum the coefficients over the vertical offsets.
+Writing :math:`L` for a shift by one horizontal cell gives
+
+.. math::
+
+   \mathcal T_{2,h} =
+    \frac{314 I+82(L+L^{-1})+47(L^2+L^{-2})-30(L^3+L^{-3})}{512}.
+
+In 3D, restrict :math:`Q` and the final pair transfers to the four
+horizontal face neighbors. The original strength ramp still applies.
+The response to any purely vertical wave is unity, and a single
+column bypasses the filter. No vertical packet exchange or additional
+vertical gravity work is needed in this mode.
+
+
 Pairwise transfer and energy balance
 -------------------------------------
 
@@ -288,7 +367,8 @@ ends. In exact arithmetic :math:`M_{ji}=-M_{ij}`. The two gas-energy changes
 sum to :math:`M_{ij}(\Phi_j-\Phi_i)`, exactly the negative of the change in
 cell-center potential energy.
 
-SNAPy also accounts for the variation of density inside a vertical cell.
+When the filter includes vertical transfers, SNAPy also accounts for
+the variation of density inside a vertical cell.
 For the extra density :math:`\Delta\rho_i=\sum_j M_{ij}/V_i`, add the same
 moment correction used by gravity,
 
@@ -307,6 +387,56 @@ gravitational energy. Pairwise conservation alone says little about the
 accuracy of buoyancy, phase changes or the resolved wave spectrum.
 
 
+Passive transport and limits on the step
+----------------------------------------
+
+The scalar solver first transports tracer density :math:`s_\ell` on
+the limited dry-air flux. It then applies the implicit dry transfer
+and the native dry source carry, if present. Use the **provisional**
+mixing ratio per unit dry air for the extra acoustic exchange,
+
+.. math::
+
+   R_{\ell,i}^* =
+   \frac{s_{\ell,i}+\delta s_{\ell,i}}
+        {\rho_{{\rm dry},i}+\delta\rho_{{\rm dry},i}},\qquad
+   V_i\Delta s_{\ell,i} =
+     \sum_j M_{ij}\left(1-\sum_{s\ne{\rm dry}}Y_{s,d}\right)R_{\ell,d}^* .
+
+Here the denominator uses total dry density including its reference.
+Set the ratio to zero for a nonpositive carrier. Both ends use the same
+donor and signed residual dry mass. Consequently a uniform mixing ratio
+is preserved by the correction, and every transfer conserves tracer mass
+even across a panel seam. If the provisional ratio lies within bounds,
+the dry donor limit also bounds the amount of tracer removed. The passive
+tracer contributes no pressure, momentum or energy. At reflecting vertical
+walls the FP32 perturbation path mirrors the mixing ratio and multiplies
+by the local ghost dry density. The reference varies through the ghost
+layers, so copying total tracer density would introduce a spurious gradient.
+
+The native viscous stress, conductive heat flux and particle fluxes of
+species, momentum and energy enter the original hydro update once. The
+filter acts on their contribution to the pressure increment. It cannot
+relax their explicit stability limits. With the option enabled, the
+automatic step additionally satisfies
+
+.. math::
+
+   \Delta t \le \min(C,C_0)\min\left[
+     \Delta t_{\rm sources},
+     \min_i\frac{\Delta x_{1,i}}
+      {|u_{1,i}|+\max_s |v_{{\rm sed},s,i}|}\right].
+
+The source bound is the native limit before applying the CFL, including
+the geometry correction for diffusion. Omit the second term without
+settling. For Stokes settling the bound uses the same slip correction
+and speed cap as the face flux, evaluated before upwinding. The particle
+limit applies even at a bypass CFL. At fixed step the bypass leaves both
+increments unchanged. The usual advective, shear and retry checks still
+apply. Drivers supplying a fixed step should check it against
+``max_time_step``.
+
+
 Communication and panel geometry
 ---------------------------------
 
@@ -317,7 +447,8 @@ In particular the existing JW06 mixed-precision anomaly configuration and
 its CUDA graph eligibility are independent of this option.
 
 #. Each block projects owned cells and packs :math:`r`, velocity, enthalpy,
-   mass fractions, available density, volume and potential. In 2D the
+   mass fractions, available density, volume, potential and any tracer
+   ratios. In 2D with explicit vertical transport the
    vertical exchange precedes the horizontal one. The latter carries the
    newly filled vertical ghosts, including diagonal partners in a different
    block. Local periodic faces wrap. Physical faces extend the **partner
@@ -428,6 +559,14 @@ periodic estimates omit gravity, unequal spacing, panel geometry, nonlinear
 weights, clipping and phase changes. They give no universal stability bound
 for realistic meshes.
 
+With VIC, the three stage matrices differ. The script evaluates their
+RK combination directly for a dry resting fluid. It samples 44,928
+combinations of wave angles, horizontal CFL and grid aspect ratio in
+2D and 3D. For horizontal to vertical cell-width ratios from 0.1 to 100
+and CFL values of :math:`C_0`, 1.2 and 1.8, the maximum spectral radius
+was one to within :math:`10^{-11}`. This separate calculation omits
+wind, explicit diffusion, particle transport and passive tracers.
+
 
 Benchmarks against main
 -----------------------
@@ -537,8 +676,25 @@ Mesh and solver verification
   compares owned states after stage one and a complete step. It checks dry
   mass, total water and gas plus corrected potential energy. A pulse on
   panel 1 at edge index 2 must appear on panel 5 at index 5 of eight.
+* Three additional configurations use full VIC, diffusion, settling
+  and a dye tracer together with HLLC and WENO-Z. The horizontal strip,
+  Cartesian box and six-panel sphere passed on local blocks and two
+  Gloo ranks. The reversed panel impulse tests tracer transfer directly.
+* The coupled moist strip test uses 16 horizontal and 32 vertical cells,
+  two tracers, viscosity and thermal diffusivity of 100 m²/s and a
+  2 m/s fall speed. It advances 20 adaptive steps with partial and full
+  VIC at CFL 1.2 and 1.8 on CPU and CUDA. All eight runs completed
+  without a retry. The largest relative drift in integrated dry air,
+  total water or either tracer was :math:`2.97\times10^{-8}`. The largest
+  relative deviation of the uniform mixing ratio was
+  :math:`6.59\times10^{-7}`. Separate tests make diffusion, constant
+  terminal speed and Stokes settling each control the step.
 * The filtered six-panel rest and edge-pulse tests passed on CPU and CUDA
-  with all four solver combinations. The two-block CUDA Straka and Bryan
+  with all four explicit solver combinations, partial VIC with LMARS and
+  WENO5, and full VIC with HLLC and WENO-Z. A moist six-panel test with
+  LMARS, WENO5, full VIC, diffusion and settling also conserved dry air,
+  water and two tracers within a relative tolerance of :math:`2\times10^{-6}`
+  over three 1 s steps on both devices. The two-block CUDA Straka and Bryan
   runs also passed all combinations through 8 s at CFL 1.8. These are
   short integration checks. Only HLLC with WENO-Z has full-duration
   field comparisons here. The distributed checks used Gloo. Multi-node
@@ -621,6 +777,7 @@ the panel regressions and default speed gate.
 
    ctest --test-dir build --output-on-failure \
        -R '^(test_acoustic_filter|test_acoustic_mesh.*|test_riemann.release|test_options_pyi)$'
+   python tests/test_acoustic_coupling.py
    python tests/test_acoustic_sphere.py
    python tests/test_pert_sphere.py --case rest
    python tests/bench_jw06.py --device cuda --resolution 48
@@ -632,9 +789,13 @@ above intentionally exercise local CUDA and distributed CPU separately.
 Implementation map
 ------------------
 
-* ``src/hydro/hydro_forward.cpp`` applies the opt-in correction once at the
-  end of the hydro stage. ``src/hydro/acoustic_filter.cpp`` selects the
+* ``src/hydro/hydro_forward.cpp`` applies the correction at the end of
+  the hydro stage for tracer-free runs. With tracers,
+  ``src/mesh/meshblock_advance.cpp`` applies it once both increments
+  are complete. ``src/hydro/acoustic_filter.cpp`` selects the
   operator, exchanges fields, transforms velocities and adds gravity work.
+* ``src/hydro/hydro.cpp`` combines the acoustic and source step limits.
+  ``src/sedimentation/sed_hydro.cpp`` supplies the terminal speed bound.
 * ``src/hydro/acoustic_filter.h`` implements the shared CPU and CUDA arithmetic.
   ``src/hydro/acoustic_filter.cu`` launches it on the current device stream.
 * ``src/eos/ideal_moist.cpp`` supplies the species coefficients.
@@ -642,4 +803,5 @@ Implementation map
   pressure departures and reference energy transport.
 * ``tests/test_acoustic_filter.cpp`` checks the local algebra.
   ``tests/test_acoustic_mesh.cpp`` compares partitions and conserved budgets.
+  ``tests/test_acoustic_coupling.py`` checks coupled transport and step limits.
   ``tests/test_acoustic_sphere.py`` exercises the active six-panel path.
