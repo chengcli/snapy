@@ -12,7 +12,7 @@ capture that did talk would leave the ranks waiting on each other at their
 exchanges, so every arm runs under a timeout.
 
 Arms, each two ranks under torchrun unless it says otherwise (UCX, the ranks
-spread over the CUDA devices), graph against eager, FP64, bitwise on every
+spread over the CUDA devices), graph against eager, FP64 unless noted, bitwise on every
 rank after NSTEPS steps with dt changing every step:
 
   plume     a periodic Cartesian slab split along x2, one block per rank, with
@@ -26,6 +26,9 @@ rank after NSTEPS steps with dt changing every step:
   sphere    a six-panel cubed sphere, three panels per rank, strict: the panel
             seam exchanges of the stage across the ranks, with diffusion (its
             seam fluxes) and with rank 0 alone recapturing
+  sphere-overlap
+            grouped FP32 perturbations with the vertical sweep between
+            panel posts and waits, compared to eager without overlap
   sphere4   the sphere with every panel split in four, on four ranks of six
             blocks: two ranks each hold half of one panel, so each waits at
             its x2 seams for what the other sends from its x3 launch. The
@@ -171,6 +174,12 @@ def build(a, execution):
         cfg["distribute"].update(blocks_per_process=a.bpp, nb2=a.split, nb3=a.split)
         if a.case == "sphere-diffusion":
             cfg["forcing"]["diffusion"] = {"nu_iso": 1.0e5, "kappa_iso": 2.0e5}
+        if a.case == "sphere-overlap":
+            cfg["dynamics"].update(precision="float32", perturbation=True)
+            cfg["dynamics"]["reference-column"] = {
+                "pressure": 1.0e5, "temperature": [280.0]}
+            cfg["distribute"].update(group_adjacent_faces=True,
+                                     overlap_panel_exchange=execution == "cuda-graph")
     else:
         cfg = cartesian_deck(a.case, execution, a.strict,
                              a.nranks * a.bpp // a.nb1, a.nb1)
@@ -224,6 +233,12 @@ def worker(a):
     a.rank = int(os.environ.get("RANK", "0"))
     execution = "eager" if a.rank == a.eager_rank else a.execution
     mesh, mvars = build(a, execution)
+    if a.case == "sphere-overlap":
+        assert all(v["hydro_u"].dtype == torch.float32 for v in mvars)
+        for block in mesh.blocks:
+            opts = block.get_layout().options
+            assert opts.group_adjacent_faces()
+            assert opts.overlap_panel_exchange() == (execution == "cuda-graph")
     nstage = len(mesh.blocks[0].module("intg").stages)
     dt0 = mesh.max_time_step(mvars)  # one allreduce: the same on every rank
     for n in range(NSTEPS):
@@ -319,6 +334,20 @@ def assert_bitwise(graph, eager, tag):
                                        (g - e).abs().max().item())
 
 
+def check_sphere_overlap(out):
+    # Only rank 0 recaptures. Its rehearsals must never post to rank 1.
+    eager = launch(out, "grouped", "sphere-overlap", "eager", bpp=3)
+    graph = launch(out, "overlap", "sphere-overlap", "cuda-graph", strict=True,
+                   bpp=3, bump_rank=0)
+    assert_bitwise(graph, eager, "sphere-overlap")
+    for rank, g in enumerate(graph):
+        rep = g["report"]
+        assert rep["eager"] == 0 and rep["cuts"] > 0, (rank, rep)
+        assert rep["captures"] == (18 if rank == 0 else 9), (rank, rep)
+        assert rep["replays"] == 9 * NSTEPS, (rank, rep)
+    print("sphere-overlap: grouped FP32 with one rank recapturing, bitwise", flush=True)
+
+
 def check_cuda(out):
     nstages = 3 * NSTEPS
 
@@ -365,6 +394,8 @@ def check_cuda(out):
         assert rep[r]["eager"] == 0 and rep[r]["cuts"] > 0, (r, rep[r])
     assert rep[1]["captures"] == 9 and rep[0]["captures"] == 18, rep
     print("sphere: a cubed sphere on two ranks, one recapturing, bitwise", flush=True)
+
+    check_sphere_overlap(out)
 
     # sphere-diffusion: the seam fluxes of the diffusion across the ranks
     eager = launch(out, "sphered_eager", "sphere-diffusion", "eager", bpp=3,

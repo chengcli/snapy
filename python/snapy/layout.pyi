@@ -219,6 +219,16 @@ class LayoutOptions:
         ...
 
     @overload
+    def overlap_panel_exchange(self) -> bool:
+        """Whether to overlap distributed cubed-sphere exchanges with computation."""
+        ...
+
+    @overload
+    def overlap_panel_exchange(self, value: bool) -> "LayoutOptions":
+        """Request overlap for whole panels in distributed FP32 perturbation mode."""
+        ...
+
+    @overload
     def device_id(self) -> int:
         """Get explicit device id."""
         ...

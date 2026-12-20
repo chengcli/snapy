@@ -2,6 +2,7 @@
 
 // C/C++
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -143,7 +144,10 @@ class Exchange {
   //! process group, tag + the peer's side), then take every receive (tag +
   //! this side); all posts before any take, so a cross-direction panel seam
   //! completes in one call
-  void seam_exchange(std::vector<SeamSide>& sides, int tag) const;
+  //! An optional eager callback runs once after the remote requests have
+  //! been posted. It must not touch the sends or the outstanding receives.
+  void seam_exchange(std::vector<SeamSide>& sides, int tag,
+                     std::function<void()> const& independent = {}) const;
 
   //! the x1 reference anchor relay down the column (row 6): the running
   //! face value from the block above; undefined when the column is not

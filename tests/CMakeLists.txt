@@ -6,7 +6,7 @@ enable_testing()
 
 add_executable(test_acoustic_filter test_acoustic_filter.cpp)
 target_include_directories(test_acoustic_filter PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
-foreach(case jacobian conservation cloud_edge tracer_pair cosine)
+foreach(case jacobian conservation cloud_edge tracer_pair cosine panel_regions)
   add_test(NAME test_acoustic_filter_${case} COMMAND test_acoustic_filter --case ${case})
 endforeach()
 # The mesh executable defaults to the partition comparison.

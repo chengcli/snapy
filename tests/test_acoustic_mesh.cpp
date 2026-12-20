@@ -30,7 +30,7 @@ struct Case {
 };
 
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl,
-           bool grouped = false) {
+           bool grouped = false, bool overlap = false) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -100,6 +100,7 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   bool late_count = grouped && c.vic;
   if (!late_count) cfg["distribute"]["blocks_per_process"] = blocks / processes;
   if (grouped) cfg["distribute"]["group_adjacent_faces"] = true;
+  if (overlap) cfg["distribute"]["overlap_panel_exchange"] = true;
 
   char path[] = "/tmp/snapy-acoustic-XXXXXX";
   int fd = mkstemp(path);
@@ -118,6 +119,9 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   auto mesh = Mesh(op);
   auto layout = mesh->blocks.front()->get_layout();
   TORCH_CHECK(layout->has_process_group() == (processes > 1));
+  TORCH_CHECK(layout->options->overlap_panel_exchange() == overlap);
+  TORCH_CHECK(layout->can_overlap_panels() ==
+              (overlap && c.grid == Grid::sphere && processes > 1));
   // Keep Gloo's session alive between configurations on the same rendezvous.
   static std::shared_ptr<ProcessGroupContext> session;
   if (processes > 1) session = layout->comm;
@@ -369,8 +373,14 @@ void test(Case const &c, std::string const &name) {
     } else {
       compare(filtered,
               advance(build(c, nblocks, get_world_size(), true, 1.2)));
-      if (sphere && get_world_size() == 2)
-        compare(filtered, advance(build(c, nblocks, 2, true, 1.2, true)));
+      if (sphere && get_world_size() == 2) {
+        auto grouped = advance(build(c, nblocks, 2, true, 1.2, true));
+        compare(filtered, grouped);
+        auto overlap = advance(build(c, nblocks, 2, true, 1.2, true, true));
+        TORCH_CHECK(torch::equal(grouped.first, overlap.first) &&
+                        torch::equal(grouped.final, overlap.final),
+                    "overlapping panel exchanges changed the RK3 update");
+      }
     }
   }
   if (!get_rank())

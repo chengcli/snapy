@@ -41,6 +41,14 @@ LayoutOptions
       Set this on both processes before constructing the mesh. It requires
       ``layout: cubed-sphere``, three blocks per process and no subdivision.
 
+   .. method:: overlap_panel_exchange() -> bool
+               overlap_panel_exchange(value: bool) -> LayoutOptions
+
+      Request computation during panel exchanges. The default is false.
+      The optimized schedule applies to distributed FP32 perturbation
+      runs with one block per cubed-sphere face. Other configurations
+      retain their existing schedule. This option leaves ownership unchanged.
+
 SlabLayout
 ~~~~~~~~~~
 

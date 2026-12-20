@@ -530,6 +530,47 @@ its physical face when initializing fields or assembling results.
        layout = block.get_layout()
        face = layout.loc_of(layout.options.rank())[2]
 
+Overlapping communication and computation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To run independent calculations while messages travel, set
+``overlap_panel_exchange: true`` under ``distribute`` on every process.
+It defaults to false and works with either panel assignment. For example,
+the following configuration combines it with adjacent-face grouping.
+
+.. code-block:: yaml
+
+   distribute:
+     layout: cubed-sphere
+     nb2: 1
+     nb3: 1
+     blocks_per_process: 3
+     group_adjacent_faces: true
+     overlap_panel_exchange: true
+
+The optimized schedule requires distributed FP32 perturbations and one
+whole block per panel. Local meshes, subdivided panels and other precision
+modes retain their usual schedule.
+
+* Each stage reconstructs and packs both horizontal face directions
+  before posting either exchange. This matters because a panel's x2 edge
+  can meet its neighbor's x3 edge. While both exchanges are outstanding,
+  the solver computes the vertical flux from the same stage primitives.
+  The vertical reconstruction has its own scratch space and needs no
+  remote column. Both exchanges finish before the horizontal flux solves.
+* In the three-dimensional acoustic filter, each smoothing pass and the
+  final transfer need only the nearest horizontal neighbors. After
+  filling the radial ghosts and posting the outgoing and incoming panel
+  data, the solver evaluates the interior columns. It unpacks the halos
+  before processing the one-cell perimeter, counting corners once.
+  Each pass finishes before the next pass uses its output.
+
+The stencil, message payloads and RK3 timestep rule stay the same.
+The horizontal face states remain live during the vertical sweep, which
+can raise peak memory. Measure wall time on the target interconnect.
+Distributed filtering still requires eager execution. With the filter
+off, the vertical sweep can run between the existing CUDA graph exchanges.
+
 Linear RK3 stability and long waves
 ------------------------------------
 
@@ -754,8 +795,8 @@ Mesh and solver verification
   short integration checks. Only HLLC with WENO-Z has full-duration
   field comparisons here. The distributed mesh tests used Gloo. At commit
   ``a49593d4`` a reviewer also verified the eager Straka and Bryan runs on
-  two GPU ranks over UCX against one rank. Multi-node performance remains
-  unmeasured.
+  two GPU ranks over UCX against one rank. The two-host timings below
+  cover JW06 only.
 
 
 CUDA graphs with the filter enabled
@@ -817,11 +858,44 @@ in lowest-level pressure was 0.258 Pa at C48 and 0.079 Pa at C96. These
 short runs do not establish long-time accuracy.
 
 
+Two-host JW06 timings with panel overlap
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each rank used one Quadro RTX 4000 GPU and three adjacent panels, with
+UCX over 1 Gb/s Ethernet between dart10 and dart11. The disturbed JW06
+case used 26 levels, FP32 perturbations, HLLC, WENO5 and the acoustic
+filter in eager mode at CFL 1.8. Each run warmed up for 60 simulated
+seconds, then timed 41 RK3 steps over the next 240 simulated seconds.
+The table gives the median of three runs, using the slower rank's time.
+The order of the three two-host schedules rotated between trials.
+
+.. csv-table:: Wall seconds and reduction relative to grouped exchange without overlap
+   :header: "Grid", "One GPU", "Overlap off", "Vertical only", "Full overlap", "Time saved"
+
+   C48, 2.409, 2.959, 2.848, 2.845, 3.8%
+   C96, 6.066, 5.277, 5.124, 5.013, 5.0%
+   C192, 21.444, 14.396, 14.043, 13.902, 3.4%
+
+The vertical-only column uses an intermediate build to isolate the
+effect of overlapping the vertical flux. The full and off columns use
+the same binary with ``overlap_panel_exchange`` enabled and disabled.
+Every run reproduced the one-GPU timestep sequence and the initial
+and final owned conserved fields on each physical face bit for bit.
+
+At C96 the two hosts reached 1.21× the throughput of one GPU, with
+about 7.32 MB sent per host per step in both schedules. At C48, the
+vertical sweep accounted for nearly all of the improvement and one
+GPU still finished first. With the filter off and strict CUDA graph
+execution at CFL 0.9, overlapping the vertical sweep reduced wall time
+by 4.5% at C48 and 3.1% at C96. Timings depend on the interconnect and
+the work available between posting an exchange and waiting for it.
+
+
 Default cubed-sphere safeguards
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The existing panel flux reconciliation, panel geometry, rotation kernels
-and exchange implementation are unchanged. The unfiltered sphere tests
+The default panel ownership and exchange order, panel flux reconciliation,
+geometry and rotation kernels are unchanged. The unfiltered sphere tests
 passed all nine cases, including exact rest for 100 steps with HLLC and
 LMARS on CPU and CUDA at both panel interpolation orders. The existing
 JW06 C48/L26 speed gate passed all nine pairs in strict CUDA graph mode

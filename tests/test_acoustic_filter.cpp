@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 namespace {
 using namespace snap;
@@ -266,6 +267,36 @@ void cosine_response() {
   }
 }
 
+// The incoming halo is only required by the one-cell perimeter. Every
+// column, including a corner and the 3x3 panel's single interior column,
+// must be visited exactly once in the two launches.
+void panel_regions() {
+  for (int width : {3, 4, 13, 48})
+    for (int height : {3, 5, 16, 48}) {
+      AcousticFilter op{};
+      op.nx = width;
+      op.ny = height;
+      op.nz = nz;
+      op.ng = 3;
+      op.pitch = pitch;
+      op.layer = (width + 6) * pitch;
+      std::vector<int> visits((height + 6) * op.layer);
+      for (auto region : {AcousticFilter::interior, AcousticFilter::boundary}) {
+        op.region = region;
+        for (int k = 0; k < op.count(); ++k) {
+          int i = op.index(k);
+          int x = i % op.layer / pitch - 3, y = i / op.layer - 3;
+          bool inner = x > 0 && x < width - 1 && y > 0 && y < height - 1;
+          check("interior", inner, region == AcousticFilter::interior, 0.);
+          ++visits.at(i);
+        }
+      }
+      op.region = AcousticFilter::whole;
+      for (int k = 0; k < op.count(); ++k)
+        check("panel coverage", visits.at(op.index(k)), 1., 0.);
+    }
+}
+
 void dry_and_moist(void (*test)(int, bool)) {
   for (int count : {int(ICY), rows}) {
     test(count, true);
@@ -285,6 +316,7 @@ int main(int argc, char **argv) {
       {"cloud_edge", cloud_edge},
       {"tracer_pair", tracer_pair},
       {"cosine", cosine_response},
+      {"panel_regions", panel_regions},
   };
   if (argc == 1 || (argc == 3 && std::string_view(argv[1]) == "--case")) {
     for (const auto &test : cases) {

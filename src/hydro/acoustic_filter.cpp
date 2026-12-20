@@ -16,7 +16,7 @@ using torch::Tensor;
 
 void acoustic_cpu(const at::Tensor &, AcousticFilter op,
                   AcousticFilter::Pass pass) {
-  for (int k = 0; k < op.nx * op.ny * op.nz; ++k) op(k, pass);
+  for (int k = 0; k < op.count(); ++k) op(k, pass);
 }
 
 // A physical boundary mirrors the partner index, including for velocity,
@@ -33,7 +33,8 @@ void physical_halo(Tensor f, int dim, int ng, int n, int depth, int side,
 // orders the along-edge index even when one panel's x2 joins another's x3.
 // Exchange x1 first so a 2-D diagonal crossing two block faces is available.
 void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
-                bool horizontal_only) {
+                bool horizontal_only,
+                std::function<void()> const &interior = {}) {
   using namespace snap;
   auto co = block->pcoord->options;
   int ng = co->nghost();
@@ -78,11 +79,18 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
       }
     }
   }
-  if (sides->empty()) return;
+  if (sides->empty()) {
+    if (interior) interior();
+    return;
+  }
   // Capture the pack and unpack on device. The host rendezvous replays
   // between them. Its closure retains this pass's distinct send buffers
   // and the local peers' matching tensors for the lifetime of the graph.
-  exchange_cut([ex, sides]() { ex.seam_exchange(*sides, kTagAcousticSides); });
+  if (interior)
+    ex.seam_exchange(*sides, kTagAcousticSides, interior);
+  else
+    exchange_cut(
+        [ex, sides]() { ex.seam_exchange(*sides, kTagAcousticSides); });
   for (auto const &s : *sides) {
     auto slab = s.dim == 2 ? f.transpose(1, 2) : f;
     int n = s.dim == 2 ? co->nx2() : co->nx3();
@@ -205,23 +213,38 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
                     horizontal_only,
                     nt,
                     nt ? tracer_change.data_ptr<float>() : nullptr};
-  auto launch = [&](AcousticFilter::Pass pass) {
+  auto launch = [&](AcousticFilter::Pass pass,
+                    AcousticFilter::Region region = AcousticFilter::whole) {
+    op.region = region;
     at::native::call_acoustic_filter(w.device().type(), w, op, pass);
   };
   launch(AcousticFilter::project);
-  fill_halos(pmb, packet, box ? 1 : 3, horizontal_only);
+  bool overlap = box && sphere && pmb->get_layout()->can_overlap_panels() &&
+                 !in_capture_rehearsal() && !in_segment_capture();
+  if (!overlap) fill_halos(pmb, packet, box ? 1 : 3, horizontal_only);
   if (box) {
+    // Only owned entries of the fixed Horner input are read. Each pass
+    // writes a separate destination, including the final transfer.
     auto field = packet.narrow(0, IDN, 1);
     auto initial = field.clone(), next = torch::zeros_like(field);
     op.base = initial.data_ptr<float>();
     op.next = next.data_ptr<float>();
+    auto overlapped = [&](Tensor payload, AcousticFilter::Pass pass) {
+      fill_halos(pmb, payload, 1, horizontal_only,
+                 [&]() { launch(pass, AcousticFilter::interior); });
+      launch(pass, AcousticFilter::boundary);
+    };
     for (int pass = 0; pass < 3; ++pass) {
-      launch(AcousticFilter::smooth);
+      if (overlap)
+        overlapped(pass == 0 ? packet : field, AcousticFilter::smooth);
+      else
+        launch(AcousticFilter::smooth);
       field.copy_(next);
-      fill_halos(pmb, field, 1, horizontal_only);
+      if (!overlap) fill_halos(pmb, field, 1, horizontal_only);
     }
+    if (overlap) overlapped(field, AcousticFilter::transfer);
   }
-  launch(AcousticFilter::transfer);
+  if (!overlap) launch(AcousticFilter::transfer);
   if (nt) ds.add_(tracer_change);
   if (sphere) {
     PanelRotation().cart_to_face_rows_(change.narrow(0, IVX, 3), panel, alpha,

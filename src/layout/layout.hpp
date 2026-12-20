@@ -90,7 +90,8 @@ struct LayoutOptionsImpl {
   int process_root_rank() const { return owner_process_rank(root_rank()); }
 
   // the rows of src/options/layout.yaml: type, px, py, pz,
-  // blocks_per_process, verbose, group_adjacent_faces, backend, device
+  // blocks_per_process, verbose, group_adjacent_faces, overlap_panel_exchange,
+  // backend, device
 #include <snap_options/layout_members.inc>
 
  public:
@@ -223,6 +224,13 @@ class LayoutImpl {
   }
   bool has_process_group() const {
     return comm != nullptr && comm->initialized();
+  }
+
+  // An unsplit panel has no x1 relay or intra-panel halo dependency.
+  bool can_overlap_panels() const {
+    return options->overlap_panel_exchange() && has_process_group() &&
+           options->is_cubed_sphere() && options->px() == 1 &&
+           options->py() == 1 && options->pz() == 1;
   }
 
   virtual ~LayoutImpl();

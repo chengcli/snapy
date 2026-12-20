@@ -9,13 +9,13 @@ using snap::AcousticFilter;
 
 __global__ void acoustic_kernel(AcousticFilter op, AcousticFilter::Pass pass) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k < op.nx * op.ny * op.nz) op(k, pass);
+  if (k < op.count()) op(k, pass);
 }
 
 void acoustic_cuda(const at::Tensor& state, AcousticFilter op,
                    AcousticFilter::Pass pass) {
   c10::cuda::CUDAGuard guard(state.device());
-  int blocks = (op.nx * op.ny * op.nz + 127) / 128;
+  int blocks = (op.count() + 127) / 128;
   acoustic_kernel<<<blocks, 128, 0, at::cuda::getCurrentCUDAStream()>>>(op,
                                                                         pass);
   C10_CUDA_KERNEL_LAUNCH_CHECK();

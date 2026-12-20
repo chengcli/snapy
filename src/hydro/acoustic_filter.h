@@ -16,9 +16,30 @@ struct AcousticFilter {
   bool horizontal_only = false;
   int ntracer = 0;
   float *ds = nullptr;
+  enum Region { whole, interior, boundary };
+  Region region = whole;
+
+  // The box stencil needs one horizontal neighbor on each side. The
+  // interior can run while halo messages travel. Enumerate the two full
+  // edge rows first, then the two side columns without their corners.
+  DISPATCH_MACRO int count() const {
+    if (region == whole) return nx * ny * nz;
+    int inner = (nx - 2) * (ny - 2);
+    return (region == interior ? inner : nx * ny - inner) * nz;
+  }
+
+  DISPATCH_MACRO int column(int col) const {
+    if (region == whole) return col;
+    if (region == interior)
+      return (1 + col / (nx - 2)) * nx + 1 + col % (nx - 2);
+    if (col < nx) return col;
+    if (col < 2 * nx) return (ny - 2) * nx + col;
+    col -= 2 * nx;
+    return (1 + col / 2) * nx + (col % 2) * (nx - 1);
+  }
 
   DISPATCH_MACRO int index(int k) const {
-    int col = k / nz;
+    int col = column(k / nz);
     return (col / nx + (ny > 1 ? ng : 0)) * layer +
            (col % nx + (nx > 1 ? ng : 0)) * pitch + ng + k % nz;
   }

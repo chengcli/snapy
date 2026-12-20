@@ -541,6 +541,62 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
       freg.slot(d, "riemann").zero_();
       freg.post_slot(d, "riemann");
     }
+  // Horizontal reconstruction reads the same stage primitives as the
+  // vertical sweep. The static-column reconstruction clones its input in
+  // each direction and uses separate x1 and x2/x3 reconstructors.
+  torch::Tensor wtmp2, wtmp3;
+  SyncOptions sync_opts;
+  sync_opts.cross_panel_only(true).interpolate(false).type(kPrimitive);
+  std::vector<CommWorkPtr> works2, works3;
+  Variables send_vars2, send_vars3;
+  FaceDir const dir2{DIM2, kTagFaceX2, options->disable_flux_x2()};
+  FaceDir const dir3{DIM3, kTagFaceX3, options->disable_flux_x3()};
+
+  torch::Tensor face_p2, face_p3;
+  bool const panel_faces = playout->options->is_cubed_sphere();
+  auto reconstruct_horizontal = [&](FaceDir const& dir, torch::Tensor& base,
+                                    torch::Tensor& pressure, Variables& send) {
+    auto faces =
+        reconstruct_faces(*this, dir, face_w, split, base,
+                          fp32() && split && panel_faces ? &pressure : nullptr);
+    if (sphere_eb)
+      faces =
+          cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1);
+    if (panel_faces) {
+      send["hydro_wl:+"] = faces[ILT];
+      send["hydro_wr:-"] = faces[IRT];
+      if (pressure.defined()) {
+        send["pressure_l:+"] = pressure[ILT].unsqueeze(0);
+        send["pressure_r:-"] = pressure[IRT].unsqueeze(0);
+      }
+      pmb->begin_exchange(send, sync_opts.dim(dir.dim));
+    }
+    return faces;
+  };
+  bool const exchange_dim2 = u.size(DIM2) > 1;
+  bool const exchange_dim3 = u.size(DIM3) > 1;
+  auto post_horizontal = [&]() {
+    if (exchange_dim2)
+      wtmp2 = reconstruct_horizontal(dir2, pressure_base2, face_p2, send_vars2);
+    if (exchange_dim3)
+      wtmp3 = reconstruct_horizontal(dir3, pressure_base3, face_p3, send_vars3);
+
+    if (panel_faces) {
+      if (exchange_dim2) {
+        pmb->launch_exchange(sync_opts.dim(DIM2), works2);
+      }
+      if (exchange_dim3) {
+        pmb->launch_exchange(sync_opts.dim(DIM3), works3);
+      }
+    }
+  };
+  // An x2 edge can meet an x3 edge. Post both directions before computing
+  // the column flux, and keep their buffers live until both waits below.
+  bool const overlap = playout->can_overlap_panels() && fp32_perturbation() &&
+                       !eb && u.size(DIM1) > 1 && exchange_dim2 &&
+                       exchange_dim3;
+  if (overlap) post_horizontal();
+
   //// ------------ (2) Calculate dimension 1 flux ------------ ////
   if (u.size(DIM1) > 1) {
     // Hydrostatic wall revision is a PHYSICAL-boundary operation: it copies
@@ -856,54 +912,9 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     }
   }
 
-  //// ------------ (3.A) Calculate dimension 2 LR states ------------ ////
-  // conserve-axial-momentum: exact: lane A reads the solver's dissipative
-  // x2/x3 mass flux M - M_central; the solve writes M_central = 1/2 (F(wL) +
-  // F(wR)), riemann.central, in the kernel (C5)
-  bool const c2 = paam->mode() == AxialMode::exact;
-  torch::Tensor wtmp2, wtmp3;
-  SyncOptions sync_opts;
-  sync_opts.cross_panel_only(true).interpolate(false).type(kPrimitive);
-  std::vector<CommWorkPtr> works2, works3;
-  Variables send_vars2, send_vars3;
-  FaceDir const dir2{DIM2, kTagFaceX2, options->disable_flux_x2()};
-  FaceDir const dir3{DIM3, kTagFaceX3, options->disable_flux_x3()};
-
-  torch::Tensor face_p2, face_p3;
-  bool const panel_faces = playout->options->is_cubed_sphere();
-  auto reconstruct_horizontal = [&](FaceDir const& dir, torch::Tensor& base,
-                                    torch::Tensor& pressure, Variables& send) {
-    auto faces =
-        reconstruct_faces(*this, dir, face_w, split, base,
-                          fp32() && split && panel_faces ? &pressure : nullptr);
-    if (sphere_eb)
-      faces =
-          cut->faces(faces, dir.dim, precon23->pinterp1->stencils() / 2 + 1);
-    if (panel_faces) {
-      send["hydro_wl:+"] = faces[ILT];
-      send["hydro_wr:-"] = faces[IRT];
-      if (pressure.defined()) {
-        send["pressure_l:+"] = pressure[ILT].unsqueeze(0);
-        send["pressure_r:-"] = pressure[IRT].unsqueeze(0);
-      }
-      pmb->begin_exchange(send, sync_opts.dim(dir.dim));
-    }
-    return faces;
-  };
-  if (u.size(DIM2) > 1)
-    wtmp2 = reconstruct_horizontal(dir2, pressure_base2, face_p2, send_vars2);
-  if (u.size(DIM3) > 1)
-    wtmp3 = reconstruct_horizontal(dir3, pressure_base3, face_p3, send_vars3);
-
+  //// ------------ (3) Complete horizontal face states ------------ ////
+  if (!overlap) post_horizontal();
   if (panel_faces) {
-    bool exchange_dim2 = u.size(DIM2) > 1;
-    bool exchange_dim3 = u.size(DIM3) > 1;
-    if (exchange_dim2) {
-      pmb->launch_exchange(sync_opts.dim(DIM2), works2);
-    }
-    if (exchange_dim3) {
-      pmb->launch_exchange(sync_opts.dim(DIM3), works3);
-    }
     if (exchange_dim2) {
       pmb->finalize_exchange(send_vars2, sync_opts.dim(DIM2), works2);
     }
@@ -912,6 +923,10 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     }
   }
 
+  // conserve-axial-momentum: exact: lane A reads the solver's dissipative
+  // x2/x3 mass flux M - M_central; the solve writes M_central = 1/2 (F(wL) +
+  // F(wR)), riemann.central, in the kernel (C5)
+  bool const c2 = paam->mode() == AxialMode::exact;
   //// ------------ (4.A) Calculate dimension 2 flux ------------ ////
   // #289: whether the x2 / x3 face fluxes carry the covariance correction; the
   // geometric pressure source then takes the same shifted pressure (step 5)

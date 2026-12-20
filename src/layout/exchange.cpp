@@ -171,7 +171,8 @@ bool Exchange::resolve_seam(SeamSide& s, bool process_only) const {
   return true;
 }
 
-void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
+void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag,
+                             std::function<void()> const& independent) const {
   auto layout = pmb_->get_layout();
   int me = layout->options->rank();
   // a same-process peer goes through a board, a remote one through the
@@ -181,7 +182,7 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
   // is this side's own slab, or zeros where the side sends none (a caller
   // that needs better fills the buffer itself, as reconcile_panel_seams)
   bool rehearsal = in_capture_rehearsal();
-  std::vector<CommWorkPtr> sends;
+  std::vector<CommWorkPtr> pending;
   std::vector<std::vector<torch::Tensor>> sbufs;
   sbufs.reserve(sides.size());
   for (auto const& s : sides) {
@@ -194,7 +195,7 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
       refuse_in_segment_capture("a seam exchange with another rank");
     } else {
       sbufs.push_back({s.send.contiguous()});
-      sends.push_back(layout->send_to_block(sbufs.back(), s.peer, t));
+      pending.push_back(layout->send_to_block(sbufs.back(), s.peer, t));
     }
   }
   for (auto& s : sides) {
@@ -223,10 +224,25 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag) const {
         continue;
       }
       std::vector<torch::Tensor> rbuf = {s.recv};
-      layout->recv_from_block(rbuf, s.peer, tag + s.side)->wait();
+      auto recv = layout->recv_from_block(rbuf, s.peer, tag + s.side);
+      if (independent)
+        pending.push_back(std::move(recv));
+      else
+        recv->wait();
     }
   }
-  for (auto& sw : sends) sw->wait();
+  auto finish = [&]() {
+    for (auto& work : pending) work->wait();
+  };
+  if (independent) {
+    try {
+      independent();
+    } catch (...) {
+      finish();
+      throw;
+    }
+  }
+  finish();
 }
 
 std::pair<torch::Tensor, torch::Tensor> Exchange::seam_slab(
