@@ -1019,6 +1019,14 @@ torch::Tensor LayoutImpl::take_from_local_block(int block_rank, int tag) {
 }
 
 void LayoutImpl::_init_process_group() {
+  if (options->group_adjacent_faces()) {
+    TORCH_CHECK(options->is_cubed_sphere() && options->px() == 1 &&
+                    options->py() == 1 && options->pz() == 1 &&
+                    options->process_world_size() == 2 &&
+                    options->blocks_per_process() == 3,
+                "group_adjacent_faces requires a cubed sphere with one block "
+                "per face, two processes and three blocks per process");
+  }
   if (!use_process_group()) return;
   comm = ProcessGroupContext::create(options);
 }

@@ -64,22 +64,33 @@ struct LayoutOptionsImpl {
 
   LayoutOptionsImpl();
 
+ private:
+  // For two groups of three whole faces, exchanging 2 and 3 makes each
+  // group meet at a cube vertex. The same swap maps process-major slots
+  // to global block ranks and back. Physical face IDs never change.
+  int placement_rank(int rank) const {
+    if (!group_adjacent_faces()) return rank;
+    return rank == 2 ? 3 : rank == 3 ? 2 : rank;
+  }
+
+ public:
   int owner_process_rank(int block_rank) const {
-    return block_rank / std::max(1, blocks_per_process());
+    return placement_rank(block_rank) / std::max(1, blocks_per_process());
   }
 
   int local_block_index(int block_rank) const {
-    return block_rank % std::max(1, blocks_per_process());
+    return placement_rank(block_rank) % std::max(1, blocks_per_process());
   }
 
   int global_block_rank(int proc_rank, int local_block) const {
-    return proc_rank * std::max(1, blocks_per_process()) + local_block;
+    return placement_rank(proc_rank * std::max(1, blocks_per_process()) +
+                          local_block);
   }
 
   int process_root_rank() const { return owner_process_rank(root_rank()); }
 
   // the rows of src/options/layout.yaml: type, px, py, pz,
-  // blocks_per_process, verbose, backend, device
+  // blocks_per_process, verbose, group_adjacent_faces, backend, device
 #include <snap_options/layout_members.inc>
 
  public:

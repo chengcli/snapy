@@ -209,6 +209,16 @@ class LayoutOptions:
         ...
 
     @overload
+    def group_adjacent_faces(self) -> bool:
+        """Whether two processes own mutually adjacent triples of sphere faces."""
+        ...
+
+    @overload
+    def group_adjacent_faces(self, value: bool) -> "LayoutOptions":
+        """Assign whole faces (0, 1, 3) and (2, 4, 5) to the two processes."""
+        ...
+
+    @overload
     def device_id(self) -> int:
         """Get explicit device id."""
         ...

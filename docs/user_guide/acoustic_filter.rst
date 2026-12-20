@@ -502,6 +502,34 @@ process for a single process.
 
    distribute: {layout: cubed-sphere, nb2: 1, nb3: 1, blocks_per_process: 3}
 
+On two processes, the default assigns faces 0, 1, 2 to process 0 and
+3, 4, 5 to process 1. To reduce communication between hosts, give each
+process the three faces that meet at a cube vertex.
+
+.. code-block:: yaml
+
+   distribute:
+     layout: cubed-sphere
+     nb2: 1
+     nb3: 1
+     blocks_per_process: 3
+     group_adjacent_faces: true
+
+Use the same setting on both processes. The groups become (0, 1, 3)
+and (2, 4, 5), so six of the twelve panel edges cross processes instead
+of eight. Each face has two local and two remote neighbors. This option
+requires two processes and one block per face. Omit it for a single
+process or subdivided panels. It works independently of the filter.
+
+The global face numbers stay fixed. In Python, identify each block by
+its physical face when initializing fields or assembling results.
+
+.. code-block:: python
+
+   for block in mesh.blocks:
+       layout = block.get_layout()
+       face = layout.loc_of(layout.options.rank())[2]
+
 Linear RK3 stability and long waves
 ------------------------------------
 

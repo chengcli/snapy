@@ -29,7 +29,8 @@ struct Case {
   int vic = 0;  // nonzero also enables diffusion, settling and a dye
 };
 
-Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl) {
+Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl,
+           bool grouped = false) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -95,7 +96,10 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
       if (blocks > 1) cfg["distribute"]["nb3"] = 2;
     }
   }
-  cfg["distribute"]["blocks_per_process"] = blocks / processes;
+  // Also exercise assigning the local block count after reading the deck.
+  bool late_count = grouped && c.vic;
+  if (!late_count) cfg["distribute"]["blocks_per_process"] = blocks / processes;
+  if (grouped) cfg["distribute"]["group_adjacent_faces"] = true;
 
   char path[] = "/tmp/snapy-acoustic-XXXXXX";
   int fd = mkstemp(path);
@@ -104,8 +108,11 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   std::ofstream(path) << cfg;
   auto op = MeshOptionsImpl::from_yaml(path);
   std::remove(path);
+  if (late_count) op->blocks_per_process(blocks / processes);
   // Each process independently computes the in-process reference.
   auto lo = op->block()->layout();
+  TORCH_CHECK(lo->group_adjacent_faces() == grouped,
+              "unexpected cubed-sphere face grouping");
   if (processes == 1) lo->process_rank(0).process_world_size(1);
   lo->device("cpu").backend("gloo");
   auto mesh = Mesh(op);
@@ -362,6 +369,8 @@ void test(Case const &c, std::string const &name) {
     } else {
       compare(filtered,
               advance(build(c, nblocks, get_world_size(), true, 1.2)));
+      if (sphere && get_world_size() == 2)
+        compare(filtered, advance(build(c, nblocks, 2, true, 1.2, true)));
     }
   }
   if (!get_rank())

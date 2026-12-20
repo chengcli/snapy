@@ -32,6 +32,15 @@ LayoutOptions
       :return: Layout type (e.g., "slab", "cubed", "cubed_sphere")
       :rtype: str
 
+   .. method:: group_adjacent_faces() -> bool
+               group_adjacent_faces(value: bool) -> LayoutOptions
+
+      Group the six whole faces of a cubed sphere into two sets of three
+      mutually adjacent faces. Process 0 owns faces 0, 1, 3 and process 1
+      owns 2, 4, 5. The default is false for contiguous ownership.
+      Set this on both processes before constructing the mesh. It requires
+      ``layout: cubed-sphere``, three blocks per process and no subdivision.
+
 SlabLayout
 ~~~~~~~~~~
 

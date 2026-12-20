@@ -135,6 +135,9 @@ CoordinateOptions CoordinateOptionsImpl::from_yaml(
   }
 
   auto layout = LayoutOptionsImpl::from_yaml(filename);
+  // This temporary layout only computes geometry. MeshOptions may still
+  // override the number of local blocks before assigning faces to processes.
+  layout->group_adjacent_faces(false);
   auto playout =
       LayoutImpl::create(std::make_shared<LayoutOptionsImpl>(*layout));
   int rank = playout->options->rank();
