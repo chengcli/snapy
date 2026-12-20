@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <string_view>
 
 namespace {
 using namespace snap;
@@ -70,19 +71,42 @@ double pressure(const double *u, int count) {
   return (thermal - .5 * m2 / rho) * R / C;
 }
 
-void conservation(int count, bool rest) {
-  Box b;
-  constexpr float gdz = -980.f;
-  auto op = b.kernel(count, gdz, 1.f);
+void prepare(Box &b, AcousticFilter &op, bool rest) {
   cells([&](int x, int z, int i) {
-    double rho = b.w[i] = 1.2f - .025f * z;
-    double p = b.w[IPR * plane + i] = 1.e5f - 1000.f * z;
+    b.w[i] = 1.2f - .025f * z;
+    b.w[IPR * plane + i] = 1.e5f - 1000.f * z;
+    for (int k = ICY; k < op.nvar; ++k) {
+      int s = k - ICY + 1;
+      b.w[k * plane + i] = .016f / s + .002f * std::sin(i * s);
+    }
+    for (int k = IVX; k <= IVZ; ++k) {
+      b.w[k * plane + i] = 5 * k + std::cos(.31 * i * k);
+      op.field(k, i) = b.w[k * plane + i];
+    }
+    if (!rest) {
+      b.du[i] = .001 * std::sin(.37 * i);
+      b.du[IPR * plane + i] = 50 * z - 20 * x + 250 * std::cos(.52 * i);
+      for (int k = IVX; k <= IVZ; ++k)
+        b.du[k * plane + i] = .25 * std::sin(.43 * i * k);
+      for (int k = ICY; k < op.nvar; ++k)
+        b.du[k * plane + i] = .00012 * std::cos(.21 * i * k);
+    }
+    op.prepare(i);
+  });
+}
+
+void jacobian(int count, bool rest) {
+  Box b;
+  auto op = b.kernel(count, 0.f, 1.f);
+  prepare(b, op, rest);
+  cells([&](int, int, int i) {
+    double rho = b.w[i], p = b.w[IPR * plane + i];
     double u[rows]{};
     u[IDN] = rho;
     double cvd = cv[0], rd = gas[0];
     for (int k = ICY; k < count; ++k) {
       int s = k - ICY + 1;
-      double y = b.w[k * plane + i] = .016f / s + .002f * std::sin(i * s);
+      double y = b.w[k * plane + i];
       u[k] = y * rho;
       u[IDN] -= u[k];
       cvd += (cv[s] - cv[0]) * y;
@@ -91,20 +115,10 @@ void conservation(int count, bool rest) {
     }
     u[IPR] += p * cvd / rd;
     for (int k = IVX; k <= IVZ; ++k) {
-      double v = b.w[k * plane + i] = 5 * k + std::cos(.31 * i * k);
-      op.field(k, i) = v;
+      double v = b.w[k * plane + i];
       u[k] = rho * v;
       u[IPR] += .5 * u[k] * v;
     }
-    if (!rest) {
-      b.du[i] = .001 * std::sin(.37 * i);
-      b.du[IPR * plane + i] = 50 * z - 20 * x + 250 * std::cos(.52 * i);
-      for (int k = IVX; k <= IVZ; ++k)
-        b.du[k * plane + i] = .25 * std::sin(.43 * i * k);
-      for (int k = ICY; k < count; ++k)
-        b.du[k * plane + i] = .00012 * std::cos(.21 * i * k);
-    }
-    op.prepare(i);
     auto perturbed = [&](double t) {
       double state[rows]{};
       for (int k = 0; k < count; ++k) state[k] = u[k] + t * b.du[k * plane + i];
@@ -115,7 +129,13 @@ void conservation(int count, bool rest) {
     check("pressure Jacobian", op.field(IDN, i) * c2, dp, 2.e-4);
     check("total enthalpy", op.field(IPR, i), (u[IPR] + p) / rho, .15);
   });
+}
 
+void conservation(int count, bool rest) {
+  Box b;
+  constexpr float gdz = -980.f;
+  auto op = b.kernel(count, gdz, 1.f);
+  prepare(b, op, rest);
   auto before = b.du;
   b.apply(op);
   double sum[rows]{}, scale[rows]{}, exchange = 0;
@@ -164,9 +184,13 @@ void cloud_edge() {
     op.prepare(i);
   });
   b.apply(op);
-  cells([&](int x, int, int i) {
-    if (!((b.w[liquid + i] + b.du[liquid + i]) >= 0.f)) std::exit(1);
-    if (x % 3 == 1 && b.w[liquid + i] + b.du[liquid + i] == 0.f) std::exit(1);
+  cells([&](int x, int z, int i) {
+    float remaining = b.w[liquid + i] + b.du[liquid + i];
+    if (!(x % 3 == 1 ? remaining > 0.f : remaining >= 0.f)) {
+      std::cerr << "Cloud edge liquid at (" << x << ", " << z << ") is "
+                << remaining << '\n';
+      std::exit(1);
+    }
   });
 }
 
@@ -229,15 +253,8 @@ void cosine(int mx, int mz, float a, bool vic = false) {
     check("isentropic mass", b.du[i], .001 * wave(x, z) * (gain - 1), 1.e-9);
   });
 }
-}  // namespace
 
-int main() {
-  cloud_edge();
-  tracer_pair();
-  for (int count : {int(ICY), rows}) {
-    conservation(count, true);
-    conservation(count, false);
-  }
+void cosine_response() {
   for (float a : {0.f, .5f, 1.f}) {
     cosine(0, 0, a);
     cosine(3, 0, a);
@@ -247,5 +264,40 @@ int main() {
     cosine(0, nz - 1, a, true);
     cosine(3, 4, a, true);
   }
-  std::cout << "Acoustic EOS, conservation, zero and cosine tests passed\n";
+}
+
+void dry_and_moist(void (*test)(int, bool)) {
+  for (int count : {int(ICY), rows}) {
+    test(count, true);
+    test(count, false);
+  }
+}
+}  // namespace
+
+int main(int argc, char **argv) {
+  struct Case {
+    std::string_view name;
+    void (*run)();
+  };
+  const Case cases[] = {
+      {"jacobian", [] { dry_and_moist(jacobian); }},
+      {"conservation", [] { dry_and_moist(conservation); }},
+      {"cloud_edge", cloud_edge},
+      {"tracer_pair", tracer_pair},
+      {"cosine", cosine_response},
+  };
+  if (argc == 1 || (argc == 3 && std::string_view(argv[1]) == "--case")) {
+    for (const auto &test : cases) {
+      if (argc == 3 && test.name != argv[2]) continue;
+      std::cout << "Running " << test.name << std::endl;
+      test.run();
+      std::cout << "PASS " << test.name << '\n';
+      if (argc == 3) return 0;
+    }
+    if (argc == 1) return 0;
+  }
+  std::cerr << "Usage: " << argv[0] << " [--case NAME]\nCases:";
+  for (const auto &test : cases) std::cerr << ' ' << test.name;
+  std::cerr << '\n';
+  return 2;
 }

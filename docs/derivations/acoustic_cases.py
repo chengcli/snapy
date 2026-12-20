@@ -2,8 +2,8 @@
 
 Examples (build the same Straka and Bryan example drivers in both trees)::
 
-    python tests/acoustic_cases.py --case straka --cfl 0.9 --output runs/main/straka/straka.yaml --build build-main
-    python tests/acoustic_cases.py --case straka --cfl 1.8 --acoustic-filter --output runs/filtered/straka/straka.yaml --build build
+    python docs/derivations/acoustic_cases.py --case straka --cfl 0.9 --output runs/main/straka/straka.yaml --build build-main
+    python docs/derivations/acoustic_cases.py --case straka --cfl 1.8 --acoustic-filter --output runs/filtered/straka/straka.yaml --build build
 """
 
 import argparse
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 def build_case(

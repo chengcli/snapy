@@ -4,7 +4,7 @@ Save the decks and outputs under <runs>/{main,filtered}/{straka,robert,bryan}/.
 Each case folder should contain one time-zero file and one final NetCDF file.
 Run from the repository root with NumPy, netCDF4 and Matplotlib installed::
 
-    python tests/plot_acoustic.py --runs runs --output docs/_static/acoustic
+    python docs/derivations/plot_acoustic.py --runs runs --output docs/_static/acoustic
 """
 
 import argparse

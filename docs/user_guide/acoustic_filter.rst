@@ -61,8 +61,9 @@ boundary conditions. The benchmark commands below generate complete decks.
   leave axial momentum conservation off.
 * Use full gravity along negative :math:`x_1` and all active flux directions.
   Omit the separate ``anomaly`` and ``perturbation-flux`` options. Embedded
-  boundaries are unsupported. Use eager execution. Automatic selection
-  falls back to eager because the intermediate exchanges occur inside the stage.
+  boundaries are unsupported. Use eager execution for Cartesian or
+  distributed meshes. A cubed sphere on one GPU can also use strict CUDA
+  graph replay as described below.
 
 Vertical implicit correction, diffusion, settling and tracers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -96,6 +97,9 @@ for a complete example with a nonuniform reference profile.
   (``nb1: 1``). Horizontal blocks can be local or distributed. With
   ``implicit-precision: auto``, the cubed sphere uses a double-precision
   column solve. Prognostic departures and tracers remain in FP32.
+  This precision selection also applies with the filter off. In a wide
+  solve, both the primitive input and the right-hand side use the solve
+  dtype. An explicit FP32 column solve still requires Cartesian ideal-moist.
 * ``nu_iso`` and ``kappa_iso`` control explicit viscosity and thermal
   diffusion. VIC treats vertical acoustics. The separate radial diffusion
   solve (``implicit_radial``) requires the dry ideal-gas EOS on a cubed
@@ -410,9 +414,19 @@ is preserved by the correction, and every transfer conserves tracer mass
 even across a panel seam. If the provisional ratio lies within bounds,
 the dry donor limit also bounds the amount of tracer removed. The passive
 tracer contributes no pressure, momentum or energy. At reflecting vertical
-walls the FP32 perturbation path mirrors the mixing ratio and multiplies
-by the local ghost dry density. The reference varies through the ghost
-layers, so copying total tracer density would introduce a spurious gradient.
+walls both FP32 and FP64 perturbation runs mirror the mixing ratio and
+multiply by the local ghost dry density. For a ghost cell :math:`g` and its
+reflected interior partner :math:`i` the boundary condition is
+
+.. math::
+
+   s_{\ell,g} = \rho_{{\rm dry},g}
+       \frac{s_{\ell,i}}{\rho_{{\rm dry},i}} .
+
+The dry density departure is reflected while the reference varies through
+the ghost layers. Copying total tracer density would therefore introduce
+an artificial gradient in the mixing ratio. This boundary condition
+applies independently of acoustic filtering.
 
 The native viscous stress, conductive heat flux and particle fluxes of
 species, momentum and energy enter the original hydro update once. The
@@ -676,6 +690,19 @@ Mesh and solver verification
   compares owned states after stage one and a complete step. It checks dry
   mass, total water and gas plus corrected potential energy. A pulse on
   panel 1 at edge index 2 must appear on panel 5 at index 5 of eight.
+  For the energy exchange :math:`q=\Delta E+\Delta E_{\rm potential}`,
+  the test bounds :math:`|\sum Vq|/\sum V|q|` by one FP32 epsilon
+  (:math:`1.19\times10^{-7}`) in explicit runs and four with VIC. The
+  explicit bound detects omission of either the pair potential difference
+  or the subcell moment correction. Dry air and water have separate
+  tolerances of eight and 32 epsilons because their increments are read
+  back from rounded states.
+* At fixed physical step a 3D box must match the unfiltered state
+  exactly at CFL 0.65 and 0.7, and differ at 0.8 and 1.2. Separate
+  checks use a purely vertical wave in a plane and a box. The explicit
+  filter changes the wave. With either VIC scheme the change stays within
+  four FP32 epsilons of each row's maximum magnitude. A horizontally
+  varying control must still respond with VIC enabled.
 * Three additional configurations use full VIC, diffusion, settling
   and a dye tracer together with HLLC and WENO-Z. The horizontal strip,
   Cartesian box and six-panel sphere passed on local blocks and two
@@ -697,8 +724,69 @@ Mesh and solver verification
   over three 1 s steps on both devices. The two-block CUDA Straka and Bryan
   runs also passed all combinations through 8 s at CFL 1.8. These are
   short integration checks. Only HLLC with WENO-Z has full-duration
-  field comparisons here. The distributed checks used Gloo. Multi-node
-  and GPU UCX performance and accuracy remain unmeasured.
+  field comparisons here. The distributed mesh tests used Gloo. At commit
+  ``a49593d4`` a reviewer also verified the eager Straka and Bryan runs on
+  two GPU ranks over UCX against one rank. Multi-node performance remains
+  unmeasured.
+
+
+CUDA graphs with the filter enabled
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use a local cubed sphere on one GPU with all panels in one process.
+For a deck meeting the other capture requirements, set the integration
+options as follows. The 3D filter is active above CFL 0.7.
+
+.. code-block:: yaml
+
+   integration:
+     type: rk3
+     implicit-scheme: 0
+     cfl: 1.2
+     execution: cuda-graph
+     execution-strict: true
+     redo: true
+
+The device graphs pack and unpack the panel edges. Each stage runs four
+host exchanges between graphs, one for the projected packet and one per
+smoothing pass. The executor retains distinct send and receive tensors for
+each exchange. A changing physical step uses the device time step. After
+changing the configured CFL or the filter switch, call
+``block.bump_config_generation()`` before advancing.
+
+The graph regression uses a pressure pulse crossing a panel seam and
+four different time steps. It compares every owned primitive and conserved
+value against eager execution after each step, checks that the filter
+changes the result, and counts the exchanges. Six blocks require 18 stage
+captures and 72 replays. A 24-block mesh requires 72 captures and 288
+replays. Both must report zero eager stages. The EOS limiter with passive
+tracers still requires eager execution.
+
+JW06 timings with the filter enabled
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The disturbed JW06 case used six panels, 26 levels, FP32 perturbations,
+HLLC and WENO5 on Quadro RTX 4000 GPUs. The two grids ran on different
+GPUs on the same host. Each mode ran three times in fresh processes,
+rotating the order within each trial. The table gives median wall seconds
+for model time 60 to 300 s. The first 60 s included graph capture and
+warm-up and were excluded from timing. All runs finished without retries.
+
+.. csv-table:: Time to advance 240 simulated seconds
+   :header: "Grid", "Main graph at 0.9 (s)", "Filtered eager at 1.8 (s)", "Filtered graph at 1.8 (s)", "Speedup over main"
+
+   C48, 3.163, 3.026, 2.042, 1.55×
+   C96, 10.661, 7.228, 6.257, 1.70×
+
+The filtered runs took 41 timed steps and main took 82. The last column
+therefore includes the effect of increasing the CFL. At the same filtered
+CFL, graph replay sped up eager execution by 1.48× at C48 and 1.16× at
+C96. Each filtered graph run recorded 18 captures, 936 replays including
+warm-up and zero eager stages. The first trial saved every owned conserved
+field at 300 s. Filtered eager and graph values were bitwise equal on
+both grids. Against main at ``0a080867``, the volume-weighted RMS difference
+in lowest-level pressure was 0.258 Pa at C48 and 0.079 Pa at C96. These
+short runs do not establish long-time accuracy.
 
 
 Default cubed-sphere safeguards
@@ -750,15 +838,15 @@ from the checkout containing the filter.
 .. code-block:: bash
 
    for c in straka robert bryan; do
-       python tests/acoustic_cases.py --case "$c" --build build-main \
+       python docs/derivations/acoustic_cases.py --case "$c" --build build-main \
            --cfl 0.9 --output "runs/main/$c/$c.yaml"
-       python tests/acoustic_cases.py --case "$c" --build build \
+       python docs/derivations/acoustic_cases.py --case "$c" --build build \
            --cfl 1.8 --acoustic-filter --output "runs/filtered/$c/$c.yaml"
-       python tests/compare_acoustic.py --case "$c" \
+       python docs/derivations/compare_acoustic.py --case "$c" \
            --reference runs/main/"$c"/*.00001.nc \
            --candidate runs/filtered/"$c"/*.00001.nc
    done
-   python tests/plot_acoustic.py --runs runs --output docs/_static/acoustic
+   python docs/derivations/plot_acoustic.py --runs runs --output docs/_static/acoustic
    python docs/derivations/check_acoustic_filter.py
    python docs/derivations/plot_acoustic_filter.py
 
@@ -776,13 +864,15 @@ the panel regressions and default speed gate.
 .. code-block:: bash
 
    ctest --test-dir build --output-on-failure \
-       -R '^(test_acoustic_filter|test_acoustic_mesh.*|test_riemann.release|test_options_pyi)$'
+       -R '^(test_acoustic_filter_.*|test_acoustic_mesh.*|test_riemann.release|test_options_pyi)$'
    python tests/test_acoustic_coupling.py
+   python tests/test_acoustic_coupling.py --case tracer_walls
    python tests/test_acoustic_sphere.py
+   python tests/test_acoustic_sphere.py --case graph
    python tests/test_pert_sphere.py --case rest
    python tests/bench_jw06.py --device cuda --resolution 48
 
-The two-process CTest launches ``torchrun`` with Gloo. A distributed CUDA
+The two-process CTests launch ``torchrun`` with Gloo. A distributed CUDA
 deployment needs a UCX-enabled build and environment. The example builds
 above intentionally exercise local CUDA and distributed CPU separately.
 

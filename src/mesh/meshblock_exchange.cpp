@@ -36,7 +36,7 @@ namespace {
 // would create a mixing-ratio jump even for a uniform passive tracer.
 void reflect_tracer_ratios(MeshBlockImpl const& block, torch::Tensor const& u,
                            torch::Tensor const& s) {
-  if (!block.phydro->fp32_perturbation() || u.size(-1) == 1) return;
+  if (!block.phydro->options->perturbation() || u.size(-1) == 1) return;
   auto const& faces = block.options->bfuncs();
   int ng = block.pcoord->options->nghost(), nc = u.size(-1);
   torch::Tensor dry;

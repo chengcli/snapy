@@ -1,7 +1,9 @@
-"""Conservative FP32 acoustic transfers with moist transport and passive tracers."""
+"""Check coupled acoustic transport or select a regression with --case NAME."""
 
+import argparse
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -25,13 +27,15 @@ def make_case(
     viscosity=100.0,
     particles=None,
     precision="auto",
+    hydro_precision="float32",
+    stratified_dye=False,
 ):
     os.environ.update(DEVICE=device, DEVICE_ID="0")
     cfg = yaml.safe_load((HERE / "test_reference_column.yaml").read_text())
     cfg["geometry"]["cells"]["nx2"] = 16
     cfg["dynamics"].update(
         {
-            "precision": "float32",
+            "precision": hydro_precision,
             "riemann-solver": {"type": "hllc"},
             "acoustic-filter": active,
         }
@@ -73,6 +77,8 @@ def make_case(
     w[kICY + 1] = 0.003 + 0.001 * wave
     r = torch.full_like(w[:2], R0)
     r[1] = 0.15 + 0.1 * phase.sin()
+    if stratified_dye:
+        r[1] += 0.05 * z / 6400.0
     state, _ = block.initialize({"hydro_w": w, "scalar_r": r})
     return block, state
 
@@ -120,7 +126,7 @@ def run(device, active, scheme, diffusion, sedimentation, *, steps=1, **options)
         block.inc_cycle()
     if steps > 1:
         print(
-            f"PASS {device} VIC={scheme} CFL={options['cfl']} {steps} steps "
+            f"{device} VIC={scheme} CFL={options['cfl']} {steps} steps "
             f"max relative drift={drift:.3g} uniform ratio error={ratio_error:.3g}",
             flush=True,
         )
@@ -129,9 +135,8 @@ def run(device, active, scheme, diffusion, sedimentation, *, steps=1, **options)
     return first
 
 
-def check_limits(device):
-    # dx=100 m, dz=200 m. Neither the explicit heat flux nor the
-    # terminal velocity receives the increase of the acoustic CFL.
+def diffusion_limit(device):
+    # dx=100 m. Raising the acoustic CFL must preserve the diffusive limit.
     for cfl in (0.9, 1.8):
         block, state = make_case(
             device,
@@ -144,61 +149,135 @@ def check_limits(device):
         )
         dt = block.max_time_step(state)
         assert abs(dt - 0.9 * 100**2 / (4 * 50000)) < 1.0e-6, dt
-        for sed in (
-            {"radius": {}, "density": {}, "const-vsed": {"H2O(l)": -1000.0}},
-            {
-                "radius": {"H2O(l)": 0.01},
-                "density": {"H2O(l)": 1000.0},
-                "const-vsed": {},
-                "upper-limit": 1000.0,
-            },
-        ):
-            block, state = make_case(
-                device, True, 1, False, True, cfl=cfl, particles=sed
-            )
-            dt = block.max_time_step(state)
-            # The maximum |w| in the test is at most 0.5 m/s.
-            assert 0.9 * 200 / 1000.51 <= dt <= 0.9 * 200 / 1000.0, dt
-    print(f"PASS {device} diffusion and terminal velocity bounds", flush=True)
 
 
-def check(device):
-    check_limits(device)
-    for scheme, diff, sed in (
-        (0, False, False),
-        (1, False, False),
-        (0, True, False),
-        (0, False, True),
-        (9, True, True),
-    ):
-        args = (scheme, diff, sed)
-        u, s = run(device, True, *args)
-        plain, tracer = run(device, False, *args)
-        if not any(args):
-            base = u
-        # The correction has to move both dry air and nonuniform tracer.
-        assert (u[kIDN] - plain[kIDN]).abs().max() > 1e-5, args
-        assert (s[1] - tracer[1]).abs().max() > 1e-7, args
-        # Check each physical operator before the final phase adjustment.
-        if scheme:
-            assert (u[kIV1] - base[kIV1]).abs().max() > 1e-5, args
-        if diff:
-            assert (u[kIV2] - base[kIV2]).abs().max() > 1e-5, args
-        if sed:
-            assert (u[kICY + 1] - base[kICY + 1]).abs().max() > 1e-7, args
-        print(f"PASS {device} VIC={scheme} diffusion={diff} settling={sed}", flush=True)
-    # The wide VIC needs both primitive fields and increments promoted.
-    run(device, True, 9, True, True, precision="float64")
+def settling_limit(device, *, stokes):
+    if stokes:
+        sed = {
+            "radius": {"H2O(l)": 0.01},
+            "density": {"H2O(l)": 1000.0},
+            "const-vsed": {},
+            "upper-limit": 1000.0,
+        }
+    else:
+        sed = {"radius": {}, "density": {}, "const-vsed": {"H2O(l)": -1000.0}}
+    for cfl in (0.9, 1.8):
+        block, state = make_case(device, True, 1, False, True, cfl=cfl, particles=sed)
+        dt = block.max_time_step(state)
+        # dz=200 m. The maximum |w| in the test is at most 0.5 m/s.
+        assert 0.9 * 200 / 1000.51 <= dt <= 0.9 * 200 / 1000.0, dt
+
+
+def stage_transfer(device, *, scheme=0, diffusion=False, sedimentation=False):
+    args = (scheme, diffusion, sedimentation)
+    u, s = run(device, True, *args)
+    plain, tracer = run(device, False, *args)
+    # The correction has to move both dry air and nonuniform tracer.
+    assert (u[kIDN] - plain[kIDN]).abs().max() > 1e-5, args
+    assert (s[1] - tracer[1]).abs().max() > 1e-7, args
+    if not any(args):
+        return
+    # Build the control in this case so it also runs independently.
+    base, _ = run(device, True, 0, False, False)
+    if scheme:
+        assert (u[kIV1] - base[kIV1]).abs().max() > 1e-5, args
+    if diffusion:
+        assert (u[kIV2] - base[kIV2]).abs().max() > 1e-5, args
+    if sedimentation:
+        assert (u[kICY + 1] - base[kICY + 1]).abs().max() > 1e-7, args
+
+
+def bypass_2d(device):
     # Bypassing the filter must leave both tracer and hydro fields unchanged.
-    off = run(device, False, 9, True, True, cfl=0.9)
-    bypass = run(device, True, 9, True, True, cfl=0.9)
-    assert all(torch.equal(a, b) for a, b in zip(off, bypass))
-    for scheme in (1, 9):
-        for cfl in (1.2, 1.8):
-            run(device, True, scheme, True, True, steps=20, cfl=cfl)
+    for cfl in (0.8, 0.9):
+        off = run(device, False, 9, True, True, cfl=cfl)
+        bypass = run(device, True, 9, True, True, cfl=cfl)
+        assert all(torch.equal(a, b) for a, b in zip(off, bypass)), cfl
+
+
+def tracer_walls(device, precision):
+    # The reference continues through the walls, so a mirrored dry departure
+    # and a mirrored total tracer mass would give different mixing ratios.
+    block, state = make_case(
+        device,
+        False,
+        0,
+        False,
+        False,
+        cfl=0.8,
+        hydro_precision=precision,
+        stratified_dye=True,
+    )
+    dtype = getattr(torch, precision)
+    assert state["scalar_s"].dtype == state["hydro_u"].dtype == dtype
+    eps = torch.finfo(dtype).eps
+
+    def check_walls():
+        dry = block.total_u(state)[kIDN][:, 3:-3, :]
+        ratio = state["scalar_s"][:, :, 3:-3, :] / dry
+        for dst, src in (
+            (slice(0, 3), slice(3, 6)),
+            (slice(-3, None), slice(-6, -3)),
+        ):
+            # Exercise all ghost layers at both walls with a varying dye.
+            assert (dry[..., dst] - dry[..., src].flip(-1)).abs().max() > 1e-3
+            torch.testing.assert_close(
+                ratio[..., dst], ratio[..., src].flip(-1), rtol=4 * eps, atol=0
+            )
+        torch.testing.assert_close(
+            ratio[0], torch.full_like(ratio[0], R0), rtol=20 * eps, atol=0
+        )
+
+    check_walls()
+    for _ in range(5):
+        for stage in range(3):
+            block.forward(state, 0.15, stage)
+            check_walls()
+        assert block.check_redo(state) == 0
+        block.inc_cycle()
+    print(f"PASS {device} {precision} reflecting walls with filtering off", flush=True)
+
+
+CASES = {
+    "diffusion_limit": diffusion_limit,
+    "constant_settling_limit": partial(settling_limit, stokes=False),
+    "stokes_limit": partial(settling_limit, stokes=True),
+    "tracer_transfer": stage_transfer,
+    "partial_vic": partial(stage_transfer, scheme=1),
+    "diffusion": partial(stage_transfer, diffusion=True),
+    "sedimentation": partial(stage_transfer, sedimentation=True),
+    "coupled_stage": partial(
+        stage_transfer, scheme=9, diffusion=True, sedimentation=True
+    ),
+    "wide_vic": lambda device: run(device, True, 9, True, True, precision="float64"),
+    "bypass_2d": bypass_2d,
+}
+for scheme in (1, 9):
+    for cfl in (1.2, 1.8):
+        CASES[f"adaptive_vic{scheme}_cfl{cfl}"] = partial(
+            run,
+            active=True,
+            scheme=scheme,
+            diffusion=True,
+            sedimentation=True,
+            steps=20,
+            cfl=cfl,
+        )
 
 
 if __name__ == "__main__":
-    check("cpu")
-    if build_has_cuda():
-        check("cuda")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=[*CASES, "tracer_walls"])
+    selected = parser.parse_args().case
+    for device in ["cpu"] + (["cuda"] if build_has_cuda() else []):
+        if selected == "tracer_walls":
+            for precision in ("float32", "float64"):
+                tracer_walls(device, precision)
+            continue
+        for name in [selected] if selected else CASES:
+            print(f"RUN {device} {name}", flush=True)
+            try:
+                CASES[name](device)
+            except Exception as exc:
+                raise RuntimeError(f"FAIL {device} {name}") from exc
+            print(f"PASS {device} {name}", flush=True)

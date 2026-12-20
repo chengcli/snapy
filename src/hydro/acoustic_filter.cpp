@@ -1,7 +1,9 @@
 #include <limits>
+#include <memory>
 #include <snap/coord/coord_rotation.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/layout/exchange.hpp>
+#include <snap/mesh/exchange_cut.hpp>
 #include <snap/mesh/meshblock.hpp>
 
 #include "acoustic_filter_dispatch.hpp"
@@ -49,7 +51,8 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
   // An x2 edge can meet an x3 edge. Post all horizontal faces before
   // waiting for any peer, including when a panel spans several ranks.
   auto layout = block->get_layout();
-  std::vector<Exchange::SeamSide> sides;
+  auto sides = std::make_shared<std::vector<Exchange::SeamSide>>();
+  sides->reserve(4);
   for (int axis : {2, 3}) {
     int n = axis == 2 ? co->nx2() : co->nx3();
     if (n == 1) continue;
@@ -68,16 +71,19 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
       Exchange::SeamSide s{axis, edge, {}, {}};
       if (split && ex.resolve_seam(s, false)) {
         s.send = pack(side ? ng + n - depth : ng, side).contiguous();
-        sides.push_back(std::move(s));
+        sides->push_back(std::move(s));
       } else {
         physical_halo(slab, 1, ng, n, depth, side,
                       ex.kind(edge + 2) == FaceKind::periodic);
       }
     }
   }
-  if (sides.empty()) return;
-  ex.seam_exchange(sides, kTagAcousticSides);
-  for (auto const &s : sides) {
+  if (sides->empty()) return;
+  // Capture the pack and unpack on device. The host rendezvous replays
+  // between them. Its closure retains this pass's distinct send buffers
+  // and the local peers' matching tensors for the lifetime of the graph.
+  exchange_cut([ex, sides]() { ex.seam_exchange(*sides, kTagAcousticSides); });
+  for (auto const &s : *sides) {
     auto slab = s.dim == 2 ? f.transpose(1, 2) : f;
     int n = s.dim == 2 ? co->nx2() : co->nx3();
     bool upper = s.side % 2;

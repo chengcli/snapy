@@ -11,6 +11,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <snap/hydro/gravity_work.hpp>
 #include <snap/mesh/mesh.hpp>
 #include <string>
@@ -25,7 +26,7 @@ enum class Grid { plane, column, box, sphere };
 struct Case {
   Grid grid;
   std::string solver, recon;
-  bool coupled = false;
+  int vic = 0;  // nonzero also enables diffusion, settling and a dye
 };
 
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl) {
@@ -61,9 +62,9 @@ forcing: {const-gravity: {grav1: -9.8}}
   cfg["dynamics"]["riemann-solver"]["type"] = c.solver;
   cfg["dynamics"]["acoustic-filter"] = filter;
   cfg["integration"]["cfl"] = cfl;
-  if (c.coupled) {
+  if (c.vic) {
     cfg["scalar"] = YAML::Load("{nvar: 1, names: [dye]}");
-    cfg["integration"]["implicit-scheme"] = 9;
+    cfg["integration"]["implicit-scheme"] = c.vic;
     cfg["forcing"]["diffusion"] = YAML::Load("{nu_iso: 2., kappa_iso: 1.}");
     cfg["sedimentation"] =
         YAML::Load("{radius: {}, density: {}, const-vsed: {H2O(l): -2.}}");
@@ -116,7 +117,7 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   return mesh;
 }
 
-MeshVariables initial(Mesh mesh) {
+MeshVariables initial(Mesh mesh, bool vertical_wave = false) {
   MeshVariables state(mesh->blocks.size());
   for (size_t i = 0; i < state.size(); ++i) {
     auto block = mesh->blocks[i];
@@ -136,12 +137,15 @@ MeshVariables initial(Mesh mesh) {
                      ? layout->panel_of(block->options->layout()->rank())
                      : 0;
     auto phase = 1.21 * x - .73 * y + .59 * panel + .007 * z;
+    if (vertical_wave) phase = (.007 * z).expand_as(phase);
     auto p = 1.e5 * torch::exp(gravity * z / (289. * 300.));
     w[IDN].copy_(p / (289. * 300.));
     w[IPR].copy_(p + 100. * phase.sin());
     w[IVX].copy_(.4 * phase.cos());
-    w[IVY].copy_(.5 * (.8 * phase).sin());
-    w[IVZ].copy_(.3 * (.5 * phase).cos());
+    if (!vertical_wave) {
+      w[IVY].copy_(.5 * (.8 * phase).sin());
+      w[IVZ].copy_(.3 * (.5 * phase).cos());
+    }
     w[ICY].copy_(.01 + .0002 * phase.cos());
     if (block->pscalar->nvar()) {
       w[ICY + 1].copy_(.001 + .0001 * phase.sin());
@@ -242,11 +246,57 @@ Step advance(Mesh mesh) {
   auto first = gather(mesh, state, false);
   for (int s = 1; s < 3; ++s) mesh->forward(state, dt, s);
   TORCH_CHECK(mesh->check_redo(state) == 0, "unexpected RK3 retry");
-  auto block = mesh->blocks.front();
-  if (block->get_layout()->options->is_cubed_sphere() &&
-      block->phydro->options->acoustic_filter())
-    check_panel_exchange(mesh, state);
   return {first, gather(mesh, state, false), gather(mesh, state, true)[0]};
+}
+
+// Exercise the full RK stage, including the filter call site. Hold the
+// physical step fixed while changing the configured CFL and VIC.
+torch::Tensor first_stage(Case const &c, bool filter, double cfl,
+                          bool vertical_wave = false) {
+  auto mesh = build(c, 1, 1, filter, cfl);
+  auto state = initial(mesh, vertical_wave);
+  mesh->set_cycle(1);
+  mesh->forward(state, .15, 0);
+  return gather(mesh, state, false);
+}
+
+void bypass_3d() {
+  Case box{Grid::box, "hllc", "wenoz"};
+  // A strict subthreshold step catches deletion of the early return.
+  // The point between .7 and .9 distinguishes box and plane thresholds.
+  for (double cfl : {.65, .7, .8, 1.2}) {
+    auto off = first_stage(box, false, cfl);
+    auto on = first_stage(box, true, cfl);
+    TORCH_CHECK(torch::equal(off, on) == (cfl <= .7),
+                "3D bypass mismatch at CFL ", cfl);
+  }
+}
+
+void horizontal_vic() {
+  for (auto grid : {Grid::plane, Grid::box}) {
+    for (int scheme : {0, 1, 9}) {
+      Case c{grid, "hllc", "wenoz", scheme};
+      auto off = first_stage(c, false, 1.2, true);
+      auto on = first_stage(c, true, 1.2, true);
+      auto error = (off - on).abs().flatten(1).amax(1);
+      auto scale = off.abs().flatten(1).amax(1);
+      if (!scheme) {
+        TORCH_CHECK(error[IPR].item<double>() > .01 * scale[IPR].item<double>(),
+                    "vertical wave did not excite the explicit filter");
+        continue;
+      }
+      // The column solve can leave round-off variation across columns.
+      double tolerance = 4 * std::numeric_limits<float>::epsilon();
+      TORCH_CHECK((error <= tolerance * scale).all().item<bool>(),
+                  "unexpected response to a purely vertical wave, VIC ", scheme,
+                  " row errors ", error, " scales ", scale);
+      // A disabled filter also preserves a vertical wave. Require a
+      // response to horizontal structure with the very same solve.
+      TORCH_CHECK(!torch::equal(first_stage(c, false, 1.2)[IPR],
+                                first_stage(c, true, 1.2)[IPR]),
+                  "no response to horizontal variation, VIC ", scheme);
+    }
+  }
 }
 
 // The difference at stage zero isolates the conservative exchange. Volume
@@ -263,16 +313,21 @@ void budgets(Mesh mesh, torch::Tensor delta, torch::Tensor const &vol) {
   auto pe =
       -gravity * rho * z -
       corrected_pe_work(rho, x1f, x1v, is, ie, gravity, x1_measure(co->type()));
-  auto check = [&](torch::Tensor q, char const *name) {
+  auto check = [&](torch::Tensor q, char const *name, double factor) {
     auto integral = vol * q;
     double scale = integral.abs().sum().item<double>();
     double err = std::abs(integral.sum().item<double>());
-    TORCH_CHECK(scale > 0. && err < 2.e-5 * scale, name,
-                " conservation residual ", err, " on exchange scale ", scale);
+    double limit = factor * std::numeric_limits<float>::epsilon();
+    TORCH_CHECK(scale > 0. && err < limit * scale, name,
+                " relative exchange residual ", err / scale, " limit ", limit);
   };
-  check(delta[IDN], "dry mass");
-  check(water, "water");
-  check(delta[IPR] + pe, "gas plus potential energy");
+  // Differencing two rounded stage states costs more relative precision
+  // for the small water transfer and the horizontally filtered VIC update.
+  // The explicit energy budget must resolve both gravitational work terms.
+  check(delta[IDN], "dry mass", 8.);
+  check(water, "water", 32.);
+  check(delta[IPR] + pe, "gas plus potential energy",
+        b->phydro->picorr ? 4. : 1.);
 }
 
 void compare(Step const &a, Step const &b) {
@@ -286,37 +341,62 @@ void compare(Step const &a, Step const &b) {
   }
 }
 
-void test(Case const &c) {
+void test(Case const &c, std::string const &name) {
   bool sphere = c.grid == Grid::sphere;
   int nblocks = sphere ? 6 : c.grid == Grid::plane ? 2 : 4;
-  auto local = build(c, sphere ? 6 : 1, 1, true, 1.2);
-  auto filtered = advance(local);
-  auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, 1.2));
-  budgets(local, filtered.first - baseline.first, filtered.volume);
-  if (!sphere) compare(filtered, advance(build(c, nblocks, 1, true, 1.2)));
-  if (get_world_size() > 1)
-    compare(filtered, advance(build(c, nblocks, get_world_size(), true, 1.2)));
+  if (name == "seam") {
+    if (!sphere) return;
+    auto mesh = build(c, 6, get_world_size(), true, 1.2);
+    auto state = initial(mesh);
+    // The first native stage populates the EOS projection coefficients.
+    mesh->set_cycle(1);
+    mesh->forward(state, .15, 0);
+    check_panel_exchange(mesh, state);
+  } else {
+    if (name == "partition" && sphere && get_world_size() == 1) return;
+    auto local = build(c, sphere ? 6 : 1, 1, true, 1.2);
+    auto filtered = advance(local);
+    if (name == "conservation") {
+      auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, 1.2));
+      budgets(local, filtered.first - baseline.first, filtered.volume);
+    } else {
+      compare(filtered,
+              advance(build(c, nblocks, get_world_size(), true, 1.2)));
+    }
+  }
   if (!get_rank())
-    std::cout << "PASS "
+    std::cout << "PASS " << name << " "
               << (sphere                   ? "sphere"
                   : c.grid == Grid::box    ? "box"
                   : c.grid == Grid::column ? "column"
                                            : "plane")
               << " " << c.solver << " " << c.recon << " blocks=" << nblocks
-              << " ranks=" << get_world_size() << " coupled=" << c.coupled
-              << std::endl;
+              << " ranks=" << get_world_size() << " VIC=" << c.vic << std::endl;
 }
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
   torch::set_num_threads(1);
   torch::set_num_interop_threads(1);
   TORCH_CHECK(get_world_size() == 1 || get_world_size() == 2);
+  TORCH_CHECK(argc == 1 || (argc == 3 && std::string(argv[1]) == "--case"),
+              "expected --case NAME");
+  std::string name = argc == 1 ? "partition" : argv[2];
+  if (name == "bypass_3d") {
+    bypass_3d();
+    return 0;
+  }
+  if (name == "horizontal_vic") {
+    horizontal_vic();
+    return 0;
+  }
+  TORCH_CHECK(name == "partition" || name == "conservation" || name == "seam",
+              "unknown mesh test ", name);
   for (auto grid : {Grid::plane, Grid::column, Grid::box, Grid::sphere})
     for (auto solver : {"hllc", "lmars"})
-      for (auto recon : {"weno5", "wenoz"}) test({grid, solver, recon});
+      for (auto recon : {"weno5", "wenoz"}) test({grid, solver, recon}, name);
   // Full vertical columns on each block. Exercise donor ratios across a
   // slab cut, a Cartesian corner, and a reversed panel seam.
   for (auto grid : {Grid::plane, Grid::box, Grid::sphere})
-    test({grid, "hllc", "wenoz", true});
+    test({grid, "hllc", "wenoz", 9}, name);
 }

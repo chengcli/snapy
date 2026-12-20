@@ -26,9 +26,11 @@ The two key names are provisional until the V3 naming is confirmed.
   warning). With ``execution-strict: true`` such a case is refused before its
   first launch, and the error lists the reasons.
 - A ``Mesh`` can capture multiple blocks, including cubed-sphere panels.
-  Enabling ``dynamics.acoustic-filter`` requires eager execution because
-  intermediate increments are exchanged between blocks. Use ``auto`` or
-  ``eager`` with ``execution-strict: false`` for filtered runs.
+  With ``dynamics.acoustic-filter`` enabled, graph capture supports a
+  cubed sphere with all panels in one process on one GPU. Cartesian
+  and distributed filtered meshes still use eager execution. All other
+  capture conditions apply, including the exclusion of passive tracers
+  with the EOS limiter enabled.
 
 Capability matrix
 -----------------
@@ -41,8 +43,9 @@ Numerical support is the eager columns; graph support is separate.
    "Cartesian dry, 1 block", "yes", "yes", "yes (below)", "yes (below)"
    "Cartesian, N blocks, UCX ranks", "yes", "yes", "yes (ranks, below)", "yes (ranks, below)"
    "kintera moist", "yes", "partly", "no (G2)", "no (G2)"
-   "vertical implicit correction", "yes", "Cartesian ideal-moist", "yes (below)", "yes (below)"
+   "vertical implicit correction", "yes", "Cartesian or wide sphere solve", "yes (below)", "yes (below)"
    "cubed sphere", "yes", "yes", "yes (below)", "yes (below)"
+   "acoustic filter", "no", "yes", "no", "local cubed sphere"
    "user TorchScript forcing", "yes", "yes", "no", "no"
    "radiation (pyharp/pydisort)", "not on the step path", "no", "no", "no"
 
@@ -96,7 +99,8 @@ also includes ``dt`` in its capture key. The store's generation changes
 when its buffers move: ``to()``, a restart, or a variable that the caller
 replaced between steps (it is copied into the block's fixed storage).
 ``bump_config_generation()`` recaptures after a change the graph cannot see,
-such as ``implicit-fallback-fp64`` or a live forcing scalar (``type: 123``
+such as the acoustic filter switch, its configured CFL,
+``implicit-fallback-fp64`` or a live forcing scalar (``type: 123``
 Coriolis ``omega*``, heating ``flux``/``dTdt``, relaxation ``tau``, diffusion
 ``nu_iso``/``kappa_iso``
 and wall temperatures). These host options are baked into captures; after

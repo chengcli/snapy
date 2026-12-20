@@ -1,11 +1,12 @@
 """Exercise opt-in filtering separately from the default sphere regressions."""
 
+import argparse
 import itertools
 from pathlib import Path
 
 import torch
 import yaml
-from cuda_build import build_has_cuda
+from cuda_build import build_has_cuda, skip
 from snapy import kICY, kIDN, kIPR
 from test_pert_sphere import (
     analytic_state,
@@ -18,7 +19,17 @@ from test_pert_sphere import (
 )
 
 
-def evolve(device, solver, recon, active, pulse, scheme):
+def start(
+    device,
+    solver,
+    recon,
+    active,
+    pulse,
+    scheme,
+    precision="auto",
+    execution="eager",
+    split=1,
+):
     cfg = deck(
         **{
             "dynamics/precision": "float32",
@@ -26,11 +37,19 @@ def evolve(device, solver, recon, active, pulse, scheme):
             "dynamics/riemann-solver/type": solver,
             "dynamics/reconstruct/vertical/type": recon,
             "dynamics/reconstruct/horizontal/type": recon,
-            "integration/execution": "eager",
+            "integration/execution": execution,
+            "integration/execution-strict": execution == "cuda-graph",
+            "geometry/cells/nx2": 8 * split,
+            "geometry/cells/nx3": 8 * split,
+            "distribute/nb2": split,
+            "distribute/nb3": split,
+            "distribute/blocks_per_process": 6 * split**2,
             "integration/cfl": 1.2,
             "integration/implicit-scheme": scheme,
         }
     )
+    if scheme:
+        cfg["integration"]["implicit-precision"] = precision
     mesh = build_or_red(cfg, device)
 
     # rest_state visits the blocks in panel order.
@@ -40,14 +59,76 @@ def evolve(device, solver, recon, active, pulse, scheme):
         if next(panels) == 1:
             interior(block, w[kIPR])[0, 2, 4] += 100.0
 
-    state = rest_state(mesh, excite if pulse else None)
+    return mesh, rest_state(mesh, excite if pulse else None)
+
+
+def evolve(*args, **kwargs):
+    mesh, state = start(*args, **kwargs)
     # The same small physical dt isolates the effect of the configured filter.
     for cycle in range(1, 4):
         mesh.set_cycle(cycle)
         step(mesh, state, 1.0)
     u = torch.stack([interior(b, v["hydro_u"]) for b, v in zip(mesh.blocks, state)])
+    assert u.dtype == torch.float32
     assert torch.isfinite(u).all()
     return u
+
+
+def graph():
+    # Vary dt to distinguish a correct replay from a frozen capture. Compare
+    # every owned cell after every step, including a reversed panel seam.
+    timesteps = (1.0, 0.5, 1.25, 0.75)
+
+    def run(active, execution, solver, scheme, split):
+        mesh, state = start(
+            "cuda",
+            solver,
+            "wenoz",
+            active,
+            True,
+            scheme,
+            execution=execution,
+            split=split,
+        )
+        frames = []
+        for cycle, dt in enumerate(timesteps, 1):
+            mesh.set_cycle(cycle)
+            step(mesh, state, dt)
+            frames.append(
+                torch.stack(
+                    [
+                        interior(b, v[key])
+                        for b, v in zip(mesh.blocks, state)
+                        for key in ("hydro_u", "hydro_w")
+                    ]
+                )
+            )
+        report = dict(mesh.execution_report())
+        n = len(mesh.blocks) * 3
+        if execution == "cuda-graph":
+            assert report["eager"] == 0, report
+            assert report["captures"] == n, report
+            assert report["replays"] == n * len(timesteps), report
+        return torch.stack(frames), report
+
+    for solver, scheme, split in (
+        ("hllc", 0, 1),
+        ("lmars", 1, 1),
+        ("hllc", 9, 1),
+        ("hllc", 0, 2),
+    ):
+        reference, _ = run(True, "eager", solver, scheme, split)
+        replay, report = run(True, "cuda-graph", solver, scheme, split)
+        plain, off = run(False, "cuda-graph", solver, scheme, split)
+        assert torch.isfinite(replay).all()
+        torch.testing.assert_close(replay, reference, rtol=0, atol=0)
+        assert not torch.equal(replay, plain)
+        # Each stage exchanges one packet and three smoothing iterates.
+        assert report["cuts"] - off["cuts"] == 4 * report["captures"], (report, off)
+        print(
+            f"PASS filtered graph {solver} VIC={scheme} split={split} {report}",
+            flush=True,
+        )
 
 
 def coupled_sphere(device):
@@ -106,19 +187,50 @@ def coupled_sphere(device):
     print(f"PASS {device} coupled moist six-panel budgets", flush=True)
 
 
-if __name__ == "__main__":
-    devices = ["cpu"] + (["cuda"] if build_has_cuda() else [])
-    for device in devices:
+def check(device, case):
+    if case == "coupled":
         coupled_sphere(device)
+        return
+    if case == "vic_precision":
+        # Filter-independent regression for the automatic wide solve and
+        # conversion of the FP32 primitive input to the solve dtype.
+        for scheme in (1, 9):
+            args = (device, "hllc", "wenoz", False, True, scheme)
+            auto = evolve(*args)
+            wide = evolve(*args, precision="float64")
+            assert torch.count_nonzero(wide) > 0
+            assert torch.equal(auto, wide), (device, scheme)
+            print(
+                f"PASS {device} VIC={scheme} auto matches FP64 with filter off",
+                flush=True,
+            )
+        return
     cases = list(itertools.product(("hllc", "lmars"), ("weno5", "wenoz"), (0,)))
     cases.extend([("hllc", "wenoz", 9), ("lmars", "weno5", 1)])
-    for device, (solver, recon, scheme) in itertools.product(devices, cases):
-        rest = evolve(device, solver, recon, True, False, scheme)
-        assert torch.count_nonzero(rest) == 0
-        plain = evolve(device, solver, recon, False, True, scheme)
-        filtered = evolve(device, solver, recon, True, True, scheme)
-        assert (filtered[5] - plain[5]).abs().max() > 0
+    for solver, recon, scheme in cases:
+        if case == "rest":
+            rest = evolve(device, solver, recon, True, False, scheme)
+            assert torch.count_nonzero(rest) == 0
+        else:
+            plain = evolve(device, solver, recon, False, True, scheme)
+            filtered = evolve(device, solver, recon, True, True, scheme)
+            assert (filtered[5] - plain[5]).abs().max() > 0
         print(
-            f"PASS {device} {solver} {recon} VIC={scheme} rest and panel pulse",
+            f"PASS {device} {solver} {recon} VIC={scheme} {case}",
             flush=True,
         )
+
+
+if __name__ == "__main__":
+    names = ("rest", "pulse", "coupled", "vic_precision")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=(*names, "graph"))
+    selected = parser.parse_args().case
+    if selected == "graph":
+        if not build_has_cuda():
+            skip("filter capture requires a CUDA build and device")
+        graph()
+        raise SystemExit(0)
+    for device in ["cpu"] + (["cuda"] if build_has_cuda() else []):
+        for case in [selected] if selected else names:
+            check(device, case)
