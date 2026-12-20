@@ -894,8 +894,8 @@ torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
 
 // The coalescing window belongs to the process group. Hold the same lock
 // as send_to_block and recv_from_block through the posts only. UCX can
-// synchronize the panel's stream once for both pairs of requests. Keep
-// individual edge tags so panels never have to wait for a local gather.
+// synchronize the panel's stream once for both pairs of requests. Each
+// panel submits its own batch and retains the individual edge tags.
 void Exchange::grouped_acoustic_exchange(
     std::vector<SeamSide>& sides, std::function<void()> const& interior) const {
   auto layout = pmb_->get_layout();

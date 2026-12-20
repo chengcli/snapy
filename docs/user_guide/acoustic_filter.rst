@@ -582,13 +582,13 @@ filter must be active and the distributed run must use eager execution.
 The option leaves the exchange of reconstructed face states and the
 conserved state unchanged.
 
-Each panel has two local neighbors and two remote neighbors. A panel
-posts its two remote sends and two receives together. With UCX and
-``COMMUX_GROUP=1``, these requests share one CUDA stream synchronization.
+Each panel has two local neighbors and two remote neighbors. With UCX
+and ``COMMUX_GROUP=1``, each panel independently submits its two remote
+sends and two receives in one batch. The four requests share one CUDA
+stream synchronization.
 Each edge keeps its own message tag and the usual index reversal where
-the two panel axes differ. No panel waits for another block to gather
-its data. Local neighbors continue to exchange strips directly. Gloo
-uses the same compact strips with individual requests.
+the two panel axes differ. Local neighbors exchange strips directly.
+Gloo uses the same compact strips with individual requests.
 
 The box stencil moves along one coordinate at a time. A horizontal
 neighbor therefore has the same radial level and an owned position
@@ -926,8 +926,9 @@ Two-host JW06 timings with compact filter strips
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A separate test on dart10 and dart11 kept grouping and overlap on and
-varied only ``aggregate_panel_messages``. It used the same filtered JW06
-case and timing window as above. Each row reports three fresh pairs
+varied only ``aggregate_panel_messages``. This measures the combined effect
+of compact strips and per-panel batching. The test used the same filtered
+JW06 case and timing window as above. Each row reports three fresh pairs
 with alternating execution order. Time saved compares the two-host
 medians. Traffic is the mean of the two hosts' outgoing interface byte
 counts per step, reported as a median across runs in decimal MB. It
@@ -946,14 +947,6 @@ elapsed time in eight of nine pairs. C48 had overlapping ranges of
 2.819–2.907 s without batching and 2.755–2.836 s with batching. One
 GPU still finished first there. At C96 and C192 the two hosts delivered
 1.23× and 1.57× the throughput of one GPU.
-
-An earlier experiment gathered all six remote strips at one local block
-and sent a single message per rank per exchange. Despite a similar
-reduction in bytes, that schedule took 3.5–4.3% longer than its paired
-baseline. Keeping the panels independent avoids that extra gather.
-Sending compact strips alone also reduced time in that experiment.
-The table measures the combined effect of the smaller strips and
-per-panel batching.
 
 
 Default cubed-sphere safeguards
