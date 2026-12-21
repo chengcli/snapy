@@ -454,6 +454,22 @@ if(ADIOS2 AND BUILD_EXAMPLES)
     TIMEOUT 300
     SKIP_RETURN_CODE 125
   )
+  # a slice that spans blocks (straka, four blocks in x2, two processes, an
+  # x2_slice with planes in three of them): every plane is written once at
+  # its place in the requested list, the missed block writes nothing, and the
+  # assembled field and x2 equal the combined netcdf (same skips)
+  add_test(
+    NAME test_adios2_slice_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_adios2_slice_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_adios2_slice_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "adios2;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
 endif()
 
 # Every python ctest that imports snapy goes through this, so it is enrolled for

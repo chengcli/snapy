@@ -126,8 +126,9 @@ class Adios2Sink : public Sink {
                   BlockMeta& block);
   //! the block's cell-centre coordinates (and lon/lat on the sphere), once
   void write_coordinates(WriteContext const& ctx, Frame const& fr,
-                         int const nc[3], int const loc[3], int const nb[3],
-                         bool const sl[3], BlockMeta& block);
+                         int const nc[3], size_t const ext[3],
+                         size_t const off[3], bool const sl[3],
+                         BlockMeta& block);
   //! the stream-level, per-variable and per-block attributes, once, before
   //! the first EndStep (so a reader of step 0 sees them)
   void define_attributes();
@@ -394,8 +395,8 @@ void Adios2Sink::start_step() {
 }
 
 void Adios2Sink::write_coordinates(WriteContext const& ctx, Frame const& fr,
-                                   int const nc[3], int const loc[3],
-                                   int const nb[3], bool const sl[3],
+                                   int const nc[3], size_t const ext[3],
+                                   size_t const off[3], bool const sl[3],
                                    BlockMeta& block) {
   // the block's cell centres along each axis at their global offsets; their
   // type follows the stream precision, as the netcdf coordinates do. On the
@@ -411,8 +412,7 @@ void Adios2Sink::write_coordinates(WriteContext const& ctx, Frame const& fr,
     auto const* xp = x.data_ptr<double>();
     for (int i = lo[d]; i < lo[d] + nc[d]; ++i)
       v.push_back(xp[sl[d] ? fr.slice[d][i] : i]);
-    Region r{
-        {size_t(nc[d] * nb[d])}, {size_t(nc[d] * loc[d])}, {size_t(nc[d])}};
+    Region r{{ext[d]}, {off[d]}, {size_t(nc[d])}};
     put_region(name, r, torch::tensor(v, torch::kFloat64), block);
   }
   if (cs_) {
@@ -428,10 +428,9 @@ void Adios2Sink::write_coordinates(WriteContext const& ctx, Frame const& fr,
       kdx.push_back(sl[2] ? fr.slice[2][k] : k);
     auto ji = torch::tensor(jdx, torch::kLong);
     auto ki = torch::tensor(kdx, torch::kLong);
-    Region r{
-        {6, size_t(nc[2] * nb[2]), size_t(nc[1] * nb[1])},
-        {size_t(block.face), size_t(nc[2] * loc[2]), size_t(nc[1] * loc[1])},
-        {1, size_t(nc[2]), size_t(nc[1])}};
+    Region r{{6, ext[2], ext[1]},
+             {size_t(block.face), off[2], off[1]},
+             {1, size_t(nc[2]), size_t(nc[1])}};
     std::pair<std::string, std::string> const ll[2] = {{"lon", "longitude"},
                                                        {"lat", "latitude"}};
     for (auto const& [name, key] : ll) {
@@ -470,7 +469,22 @@ void Adios2Sink::write(WriteContext const& ctx, Frame const& fr,
     if (!sl[1]) nb[1] /= 3, loc[1] -= pcol * nb[1];
     if (!sl[2]) nb[2] /= 2, loc[2] -= prow * nb[2];
   }
-  if (!block.coords_written) write_coordinates(ctx, fr, nc, loc, nb, sl, block);
+  // the global extent of each axis and where this block's cells start on
+  // it. A sliced axis holds the requested planes in deck order, so its
+  // extent is the number of planes asked for and a block starts after the
+  // planes asked for below its lower edge (Frame::transform's slice_offset),
+  // as the netcdf domain_decomposition records them; a block the slice
+  // misses writes nothing (transform returned false). On the cubed sphere a
+  // sliced x2/x3 is panel-local, like the face axis it sits beside.
+  std::vector<double> const* want[3] = {&op.x1_slice(), &op.x2_slice(),
+                                        &op.x3_slice()};
+  size_t ext[3], off[3];
+  for (int d = 0; d < 3; ++d) {
+    ext[d] = sl[d] ? want[d]->size() : size_t(nc[d] * nb[d]);
+    off[d] = sl[d] ? size_t(fr.slice_offset[d]) : size_t(nc[d] * loc[d]);
+  }
+  if (!block.coords_written)
+    write_coordinates(ctx, fr, nc, ext, off, sl, block);
 
   // fields: cells ('c') as one global array [x1, x3, x2], or [x1, face, x3,
   // x2] on the cubed sphere; every other kind (face grids, columns, planes,
@@ -492,13 +506,15 @@ void Adios2Sink::write(WriteContext const& ctx, Frame const& fr,
           "' lives on an x" + std::string(1, k) +
           " face grid, which is not written on the cubed sphere: the "
           "per-panel face axis for x2/x3 face grids is not designed");
+    // a face axis holds one point more than its cells, except along a
+    // sliced axis, where pack writes the faces of the selected cells only
+    size_t const f1 = (k == '1' || k == 'f') && !sl[0];
+    size_t const f2 = k == '2' && !sl[1], f3 = k == '3' && !sl[2];
     std::array<size_t, 3> count;
     if (k == 'p')
       count = {1, size_t(nc[2]), size_t(nc[1])};
     else
-      count = {size_t(k == '1' || k == 'f' ? nc[0] + 1 : nc[0]),
-               size_t(k == '3' ? nc[2] + 1 : nc[2]),
-               size_t(k == '2' ? nc[1] + 1 : nc[1])};
+      count = {size_t(nc[0]) + f1, size_t(nc[2]) + f3, size_t(nc[1]) + f2};
     Region r;
     r.count = adios2::Dims(count.begin(), count.end());
     // cells and (off the sphere) face grids are one global array: a face
@@ -510,17 +526,12 @@ void Adios2Sink::write(WriteContext const& ctx, Frame const& fr,
     // included, and the x2/x3 face grids are refused above
     bool global = k == 'c' || k == '1' || (!cs_ && (k == '2' || k == '3'));
     if (global && cs_) {
-      r.shape = {size_t(nc[0] * nb[0] + (k == '1')), 6, size_t(nc[2] * nb[2]),
-                 size_t(nc[1] * nb[1])};
-      r.start = {size_t(nc[0] * loc[0]), size_t(face), size_t(nc[2] * loc[2]),
-                 size_t(nc[1] * loc[1])};
+      r.shape = {ext[0] + f1, 6, ext[2], ext[1]};
+      r.start = {off[0], size_t(face), off[2], off[1]};
       r.count = {count[0], 1, count[1], count[2]};
     } else if (global) {
-      r.shape = {size_t(nc[0] * nb[0] + (k == '1')),
-                 size_t(nc[2] * nb[2] + (k == '3')),
-                 size_t(nc[1] * nb[1] + (k == '2'))};
-      r.start = {size_t(nc[0] * loc[0]), size_t(nc[2] * loc[2]),
-                 size_t(nc[1] * loc[1])};
+      r.shape = {ext[0] + f1, ext[2] + f3, ext[1] + f2};
+      r.start = {off[0], off[2], off[1]};
     }
     int n = 0;
     for (auto const& raw_name : f.names())
