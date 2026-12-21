@@ -457,12 +457,12 @@ void compare_rows(Case const &c, torch::Tensor const &local,
                   torch::Tensor const &split, char const *what) {
   double tolerance = c.precision == "float32" ? 3.e-5 : 3.e-12;
   // Sphere runs keep the same tiling and stencil order. On macOS the
-  // FP32 results can still differ by a last bit (3.05e-5 at scale 441).
+  // results can still differ by a last bit in both FP32 and FP64.
   // Gather widens both inputs to double, so use the original precision.
   if (c.grid == Grid::sphere)
     tolerance = c.precision == "float32"
                     ? 4 * std::numeric_limits<float>::epsilon()
-                    : 0.;
+                    : 4 * std::numeric_limits<double>::epsilon();
   auto scale = local.flatten(1).abs().amax(1);
   auto err = (local - split).flatten(1).abs().amax(1);
   TORCH_CHECK((err <= tolerance * scale).all().item<bool>(), c, " ", what,
