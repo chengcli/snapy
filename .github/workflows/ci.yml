@@ -181,6 +181,7 @@ jobs:
                 -DCUDA=OFF \
                 -DNETCDF=ON \
                 -DADIOS2=ON \
+                -DUCX=OFF \
                 -DPNETCDF=OFF \
                 -DBUILD_TESTS=ON \
                 -DBUILD_EXAMPLES=ON \
