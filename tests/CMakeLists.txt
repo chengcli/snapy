@@ -252,6 +252,27 @@ set_tests_properties(test_budget_cuda.${buildl} PROPERTIES
 setup_test(test_user_output)
 # lane 1: one stream per output entry per process, and the key rules
 setup_test(test_output_stream)
+# lane 5 (adios2 output, CANOE-113): the SST engine, one test per promise, with
+# an in-process C++ reader; and the device Put ordered after torch's stream
+if(ADIOS2)
+  setup_test(test_adios2_sst)
+  set_tests_properties(test_adios2_sst.${buildl} PROPERTIES
+    LABELS "adios2;output" TIMEOUT 600)
+  # one ctest per promise, so the CI summary shows each (none may skip; the
+  # device case skips, by name, on a build without CUDA)
+  foreach(case
+      writes_and_closes_without_a_reader
+      a_rendezvous_reader_from_engine_params_gets_every_step_bitwise
+      a_late_reader_joins_at_the_next_step_and_follows
+      a_slow_reader_drops_steps_and_never_stalls_the_writer
+      the_writer_finishes_when_the_reader_is_killed
+      a_device_field_from_a_torch_stream_reaches_the_store_bitwise)
+    add_test(NAME test_adios2_sst_${case}.${buildl}
+      COMMAND test_adios2_sst.${buildl} --gtest_filter=Adios2Sst.${case})
+    set_tests_properties(test_adios2_sst_${case}.${buildl} PROPERTIES
+      LABELS "adios2;output;sst" TIMEOUT 300)
+  endforeach()
+endif()
 setup_test(test_process_group)
 setup_test(test_diffusion)
 setup_test(test_diffusion_cubed_sphere)
