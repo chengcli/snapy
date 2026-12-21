@@ -55,7 +55,13 @@
 #ifdef ADIOS2OUTPUT
 #include <adios2.h>
 #ifdef ADIOS2_HAVE_GPU_SUPPORT
+#ifdef USE_CUDA
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#else
 #include <torch/cuda.h>
+#endif
 #endif
 #endif
 
@@ -249,13 +255,38 @@ void Adios2Sink::write_index_file() {
                              " to " + path);
 }
 
+#if defined(ADIOS2_HAVE_GPU_SUPPORT) && defined(USE_CUDA)
+// ADIOS2 (2.10) copies a device buffer with a synchronous cudaMemcpy on the
+// legacy default stream, while torch runs its kernels on non-blocking streams
+// of its own. Order the copy after the kernels that produced the tensor by
+// making the legacy stream wait on an event recorded on torch's current
+// stream of that device; nothing on the host blocks and no other stream is
+// stalled (CANOE-113).
+void order_copy_after_torch(c10::DeviceIndex device) {
+  c10::cuda::CUDAGuard guard(device);
+  auto stream = c10::cuda::getCurrentCUDAStream(device);
+  cudaEvent_t ev;
+  if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
+      cudaEventRecord(ev, stream.stream()) != cudaSuccess ||
+      cudaStreamWaitEvent(cudaStreamLegacy, ev, 0) != cudaSuccess)
+    throw std::runtime_error(
+        "Output type 'adios2': cannot order the device copy after torch's "
+        "stream: " +
+        std::string(cudaGetErrorString(cudaGetLastError())));
+  cudaEventDestroy(ev);  // the wait keeps its own reference
+}
+#endif
+
 template <typename T>
 void Adios2Sink::put(adios2::Variable<T> var, torch::Tensor t) {
 #ifdef ADIOS2_HAVE_GPU_SUPPORT
   if (t.is_cuda()) {
-    // the kernels that produced t run on torch's current stream; ADIOS2
-    // copies on the default stream, so finish them first
+#ifdef USE_CUDA
+    order_copy_after_torch(t.device().index());
+#else
+    // a torch without a CUDA build of snapy: finish the device's work
     torch::cuda::synchronize(t.device().index());
+#endif
     // ADIOS2 (2.10) takes a GPU buffer for column-major and reverses the
     // dims of a variable whose layout is still Auto; a contiguous torch
     // tensor is row-major, so pin the layout before the memory space
