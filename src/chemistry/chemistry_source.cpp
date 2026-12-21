@@ -42,6 +42,10 @@ void ChemistrySource::forward(MeshBlockImpl& block, Variables& vars,
     if (ids.numel() == 0) return;
     w = w.flatten(1).index_select(1, ids).view({w.size(0), 1, 1, -1});
   }
+  // The phase thermo and kinetic rate tables use FP64 even when the
+  // stored departures and refreshed primitives are FP32. Promote the
+  // chemistry input once, leaving the block's hydro_w in its native dtype.
+  w = w.to(torch::kFloat64);
   auto temp = peos->compute("W->T", {w});
   auto pres = w[IPR];
   auto xfrac = thermo_y->compute("Y->X", {w.narrow(0, ICY, ny)});
