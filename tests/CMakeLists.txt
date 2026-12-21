@@ -253,8 +253,8 @@ setup_test(test_user_output)
 # lane 1: one stream per output entry per process, and the key rules
 setup_test(test_output_stream)
 # lane 5 (adios2 output, CANOE-113): the SST engine, one test per promise, with
-# a C++ reader in a child process; and the device Put ordered after torch's
-# stream. The whole binary (setup_test) keeps its own label, so `-L adios2`
+# a C++ reader in a child process; and the device Put ordering guarded on a
+# CUDA build. The whole binary (setup_test) keeps its own label, so `-L adios2`
 # runs each case once, through the per-case entries below
 if(ADIOS2)
   setup_test(test_adios2_sst)

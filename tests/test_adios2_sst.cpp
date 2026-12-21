@@ -12,7 +12,7 @@
 // the step that would overfill the queue. A reader killed mid-stream (SIGKILL,
 // no close) must not stop the writer. The last test is the CANOE-113 device
 // Put: a field produced on a non-default torch stream reaches the store
-// bitwise.
+// bitwise (the sink synchronizes the device before the Put).
 
 // external
 #include <gtest/gtest.h>
@@ -645,9 +645,10 @@ TEST(Adios2Sst, the_writer_finishes_when_the_reader_is_killed) {
 }
 
 // CANOE-113: a field produced on a non-default torch stream is copied by the
-// engine after the kernels that produced it (the sink orders the engine's
-// default-stream copy after torch's current stream with an event, without a
-// device synchronize). BP5, so the store can be read back after the fact.
+// engine after the kernels that produced it (the sink synchronizes the
+// device before each device Put; ADIOS2's copy runs on the default stream,
+// which does not wait for torch's streams on its own). BP5, so the store can
+// be read back after the fact. With no ordering at all the case fails.
 TEST(Adios2Sst, a_device_field_from_a_torch_stream_reaches_the_store_bitwise) {
 #if defined(USE_CUDA) && defined(ADIOS2_HAVE_GPU_SUPPORT)
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "no CUDA";
@@ -657,7 +658,7 @@ TEST(Adios2Sst, a_device_field_from_a_torch_stream_reaches_the_store_bitwise) {
   // no min/max statistics: ADIOS2 2.10 computes them on the device with
   // thrust, whose temporary storage is freed with cudaFree, a device-wide
   // synchronization that would order the copy by accident and hide a missing
-  // event wait
+  // synchronize in the sink
   opts->engine_params({{"StatsLevel", "0"}});
   opts->precision("float64");
   opts->variables({"d"});

@@ -133,11 +133,11 @@ Device-resident fields. The sink takes the fields where the model holds them:
 on a CUDA run with an ADIOS2 built with CUDA every field is Put from device
 memory (no host copy); with an ADIOS2 built without CUDA the sink copies the
 field to the host first. Nothing in the deck selects this. ADIOS2 copies a
-device buffer on the CUDA default stream when the step is committed, while
-the model's kernels run on torch's streams, so before the first device Put of
-a write the sink records an event on torch's current stream and makes the
-default stream wait on it: the copy follows the kernels that produced the
-field, and the host does not wait for the device.
+device buffer on the CUDA default stream, which does not wait for torch's
+streams, so the sink synchronizes the device before each device Put; a
+``StatsLevel: "0"`` case in ``tests/test_adios2_sst.cpp`` guards that
+ordering (with the default statistics ADIOS2's own min/max pass happens to
+synchronize the device as well, which would hide a missing wait).
 
 Restart. A BP5 stream appends on a restart. The writer numbers every record
 it emits (``file_number``) and the restart file restores that counter, so the
