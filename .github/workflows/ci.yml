@@ -198,6 +198,10 @@ jobs:
                 --target straka.release shallow_splash.release test_adios2_sst.release
 
       - name: Run the adios2 tests
+        # SST readers are local child processes. Some hosted runners advertise
+        # RDMA verbs but fail to allocate an endpoint when the writer opens.
+        env:
+          FI_PROVIDER: tcp
         run: |
           cd ${{ github.workspace }}/build/tests
           ctest -L adios2 --no-tests=error --output-on-failure 2>&1 | tee adios2_ctest.log
