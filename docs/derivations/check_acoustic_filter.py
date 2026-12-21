@@ -124,8 +124,11 @@ def vic_step(theta, aspect, cfl):
     r[0] *= aspect
     op = np.zeros((count, d + 1, d + 1), dtype=complex)
     op[:, 0, 0] = r.sum(axis=0)
+    # Only horizontal momentum sees the reduced velocity-jump stress.
+    # The Mach and pressure-jump guards are inactive at rest.
+    beta = min(1.0, 1.2 / cfl)
     for j in range(d):
-        op[:, j + 1, j + 1] = r[j]
+        op[:, j + 1, j + 1] = r[j] if j == 0 else beta * r[j]
         op[:, 0, j + 1] = op[:, j + 1, 0] = 1j * k[j]
 
     # First-order vertical Roe Jacobian in vic_assemble_impl.h. Retain
