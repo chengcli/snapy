@@ -206,7 +206,7 @@ def coupled_sphere(device, precision):
     print(f"PASS {device} {precision} coupled moist six-panel budgets", flush=True)
 
 
-def corner_momentum(device):
+def corner_momentum(device, cfl, steps):
     """Dry C24 control for the sign-alternating horizontal momentum mode."""
     torch.set_num_threads(1)
     n, levels = 24, 12
@@ -237,7 +237,7 @@ def corner_momentum(device):
             },
             "integration/execution": "eager",
             "integration/implicit-scheme": 9,
-            "integration/cfl": 1.5,
+            "integration/cfl": cfl,
         }
     )
     # The usual rest_state guess assumes Earth radii. Extract the exact
@@ -287,20 +287,23 @@ def corner_momentum(device):
 
     initial = corner_rms()
     assert initial > 0
-    for cycle in range(16):
+    for cycle in range(steps):
         mesh.set_cycle(cycle)
         dt = mesh.max_time_step(state)
-        # CFL 1.5 gives about 2757 s. A smaller timestep masks the instability.
-        assert 2700 < dt < 2800, (device, cycle, dt)
+        # A smaller step can mask the instability. The crossing time is
+        # about 1838 s, giving 2757 s at CFL 1.5 and 3308 s at CFL 1.8.
+        assert 1800 < dt / cfl < 1867, (device, cfl, cycle, dt)
         step(mesh, state, dt)
         rms = corner_rms()
-        assert rms < 2 * initial, (device, cycle, dt, initial, rms)
-    print(f"PASS {device} C24 corner momentum RMS {initial:.4g} -> {rms:.4g}")
+        assert rms < 2 * initial, (device, cfl, cycle, dt, initial, rms)
+    assert rms < initial, (device, cfl, steps, initial, rms)
+    print(f"PASS {device} C24 CFL {cfl} corner momentum RMS {initial:.4g} -> {rms:.4g}")
 
 
 def check(device, case):
     if case == "corner_momentum":
-        corner_momentum(device)
+        corner_momentum(device, 1.5, 16)
+        corner_momentum(device, 1.8, 30)
         return
     if case == "coupled":
         for precision in ("float32", "float64"):

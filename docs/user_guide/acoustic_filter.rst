@@ -393,6 +393,17 @@ stress is recovered at :math:`s\geq0.10`, on vertical faces and for
 onset of alternating growth near CFL 1.32 in the C48 test. It gives
 :math:`\beta_0=0.8` at CFL 1.5 and :math:`2/3` at CFL 1.8.
 
+The filter strength and :math:`\beta_0` stay fixed across ranks, RK stages
+and retries. A shorter step due to vertical advection, settling, an output
+time or a retry reduces the impulse, but retains the same fraction of the
+velocity-jump stress. For example, with :math:`C=1.8` and an actual
+horizontal acoustic Courant number :math:`C_h=0.9`, the low-Mach stress
+contributes :math:`\beta_0 C_h=0.6`. Configuring :math:`C=0.9` instead
+would retain the full stress at the same step. For a timestep refinement
+study, record the configured CFL and the accepted steps separately.
+Holding the CFL fixed while clipping the timestep isolates time integration
+error at a fixed spatial operator.
+
 HLLC subtracts :math:`(1-\beta)D` from the contact pressure before the
 positivity clamp. With contact weight :math:`s_m`, speed :math:`u_*`
 and actual pressure change :math:`\delta p_*`, the flux changes are
@@ -797,11 +808,14 @@ weights, clipping and phase changes. They give no universal stability bound
 for realistic meshes.
 
 With VIC, the three stage matrices differ. The script evaluates their
-RK combination directly for a dry resting fluid. It samples 44,928
-combinations of wave angles, horizontal CFL and grid aspect ratio in
-2D and 3D. For horizontal to vertical cell-width ratios from 0.1 to 100
-and CFL values of :math:`C_0`, 1.2 and 1.8, the maximum spectral radius
-was one to within :math:`10^{-11}`. This separate calculation omits
+RK combination directly for a dry resting fluid. It samples 389,376
+combinations of wave angles, horizontal CFL, step fraction and grid aspect
+ratio in 2D and 3D. The horizontal to vertical cell-width ratios range
+from 0.1 to 100. The scan uses full steps at :math:`C_0` and 1.2.
+At configured CFL 1.35, 1.5 and 1.8 it also checks steps shortened to
+1/8, 1/4, 1/2, 2/3, 3/4, 90% and 95% of the nominal step, holding the
+filter coefficients fixed. The maximum spectral radius was one to
+within :math:`10^{-11}`. This separate calculation omits
 wind, explicit diffusion, particle transport and passive tracers.
 
 Horizontal momentum regression
@@ -830,7 +844,11 @@ horizontal momentum component divided by the reference density, take
 :math:`(u_0-3u_1+3u_2-u_3)/8` over the lowest four layers. The RMS
 over both components and the four 4-by-4 corners of each panel fell
 from 0.001269 to 0.000636 m/s in 16 steps at CFL 1.5 on CPU and CUDA.
-The original solver exceeded twice its initial RMS on step nine.
+The original solver exceeded twice its initial RMS on step nine. The
+regression also runs 30 steps at CFL 1.8, where the RMS fell to
+0.000596 m/s on both devices. Both runs must take the
+expected acoustic step, stay below twice the initial RMS throughout
+and end below the initial RMS.
 
 In a separate test, both solvers restarted from the same wind-seeded
 moist C48 state at hour 24 and advanced to hour 48. Both used adaptive
@@ -851,6 +869,65 @@ unweighted RMS difference in the second velocity component relative to
 the original HLLC trajectory was 0.124 m/s with updated HLLC at CFL
 1.35 and 0.422 m/s at CFL 1.8. These differences measure sensitivity
 to the numerical changes. No exact flow solution is available.
+
+Accuracy at larger timesteps
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The timestep that avoids retries can still be too large for a particular
+observable. An `independent C48 test
+<https://github.com/chengcli/snapy/pull/450#pullrequestreview-6447108308>`_
+used a different wind-seeded restart, Kintera 2.7.4, and a small-step
+reference at CFL 0.1125. The table reports unweighted RMS differences at
+hour 48 after a common restart at hour 24. The species are water vapor
+and ammonia vapor mass fractions.
+
+.. csv-table:: Developed moist flow relative to the small-step run
+   :header: "Solver", "CFL", "Steps", "Second velocity (m/s)", "Temperature (K)", "Water vapor", "Ammonia vapor"
+
+   Before, 1.35, 72, 0.129, 0.0232, 1.22e-5, 5.25e-6
+   Updated, 1.35, 72, 0.129, 0.0233, 1.22e-5, 5.25e-6
+   Updated, 1.8, 56, 0.140, 0.0258, 1.71e-5, 7.10e-6
+
+At CFL 1.35 the two water errors agree to the displayed precision.
+Raising the configured CFL to 1.8 saves 16 steps but increases the water
+error by 40% and the ammonia error by 35%. For moisture-sensitive runs,
+start at 1.35 and check the quantities of interest against a smaller step
+before adopting 1.8.
+
+To separate the timestep from the configured filter, a second test
+advanced the timing benchmark's restart from hour 24 to hour 27. Both
+configurations used the same last-stage equilibrium solver and the same
+initial state. The reference took 105 steps at CFL 0.1125. A 53-step
+run at 0.225 differed from it by 0.00123 m/s in the second velocity
+component and :math:`1.75\times10^{-7}` in water vapor.
+
+.. csv-table:: Three-hour C48 RMS differences from the reference
+   :header: "Configured CFL", "Step (s)", "Steps", "Second velocity (m/s)", "Water vapor"
+
+   1.35, adaptive, 9, 0.04954, 2.069e-6
+   1.5, adaptive, 8, 0.05340, 2.330e-6
+   1.65, adaptive, 8, 0.05632, 2.236e-6
+   1.8, adaptive, 7, 0.05861, 2.569e-6
+   1.35, 1080, 10, 0.04928, 1.981e-6
+   1.8, 1080, 10, 0.05808, 2.062e-6
+   1.35, 540, 20, 0.04845, 1.333e-6
+   1.8, 540, 20, 0.05724, 1.477e-6
+   1.35, 270, 40, 0.04824, 1.144e-6
+   1.8, 270, 40, 0.05700, 1.317e-6
+
+Going from CFL 1.35 to 1.8 increased the water-vapor RMS difference
+by 24% with adaptive steps and 4% with matched 1080 s steps. At 270 s,
+the two velocity fields
+still differed from one another by 0.0103 m/s RMS. Shortening the step
+alone cannot reproduce a change in both the pressure filter and the
+horizontal stress. These comparisons measure their combined effect.
+
+The four-level difference also responds to a vertical wind profile with
+nonzero third derivative. In the same developed-flow test its RMS at
+hour 120 was 0.00194 m/s before the correction and 0.00187 m/s after it
+at CFL 1.35, and 0.00223 m/s after it at CFL 1.8. Track this signal
+separately from the rapid sign-alternating instability in the dry test.
+The long-term cause of the slow increase remains unresolved.
 
 .. warning::
 
