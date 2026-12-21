@@ -51,7 +51,7 @@ void MeshBlockImpl::_reset_policy(torch::Device device) {
 
 void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
                        bool non_blocking) {
-  if (policy.fp32())
+  if (policy.owns_dtypes())
     torch::nn::Module::to(device, non_blocking);
   else
     torch::nn::Module::to(device, dtype, non_blocking);
@@ -63,7 +63,7 @@ void MeshBlockImpl::to(torch::Device device, torch::Dtype dtype,
   if (_executor) _executor->invalidate(_executor_index);
 }
 void MeshBlockImpl::to(torch::Dtype dtype, bool non_blocking) {
-  if (policy.fp32()) return;
+  if (policy.owns_dtypes()) return;
   torch::nn::Module::to(dtype, non_blocking);
   if (pcoord) pcoord->build_grid_constants();  // on the new device/dtype
   if (phydro && phydro->picorr) phydro->picorr->build_grid_constants();

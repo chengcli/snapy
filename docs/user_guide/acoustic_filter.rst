@@ -159,6 +159,14 @@ Registering on the mesh sets up each block. Use eager execution for the
 complete step. Without registration the phase adjustment still runs,
 but the extra kinetic reactions do not.
 
+For perturbation runs, choose ``dynamics.precision`` in the input deck
+before constructing the block. A subsequent ``block.to(device, dtype)``
+moves the block to the device and preserves its configured precision.
+For example, to store departures in FP32, set ``precision: float32``.
+The reference column and the phase solver retain their FP64 tables.
+On total-state blocks that allow a blanket FP32 conversion, registered
+kinetics keeps separate FP64 tables for the mass-to-mole conversion.
+
 Kinetics runs once per step after saturation adjustment. It uses the
 refreshed total primitive state to compute temperature, pressure and mole
 fractions. This calculation and the implicit reaction solve use FP64

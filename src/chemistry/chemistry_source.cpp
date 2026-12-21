@@ -18,6 +18,7 @@ ChemistrySource::ChemistrySource(kintera::KineticsOptionsImpl reactions,
           std::move(reactions))) {
   kinet = kintera::Kinetics(_reactions);
   thermo_x = kintera::ThermoX(thermo);
+  thermo_y = kintera::ThermoY(thermo);
 }
 
 void ChemistrySource::forward(MeshBlockImpl& block, Variables& vars,
@@ -28,9 +29,9 @@ void ChemistrySource::forward(MeshBlockImpl& block, Variables& vars,
   if (kinet->stoich.device() != hydro_u.device()) {  // the block moved
     kinet->to(hydro_u.device());
     thermo_x->to(hydro_u.device());
+    thermo_y->to(hydro_u.device());
   }
   auto peos = block.phydro->peos;
-  auto thermo_y = block.thermo();
   int ny = static_cast<int>(thermo_y->options->species().size()) - 1;
 
   // kinetics needs the final dynamics state, including the saturation
@@ -42,10 +43,9 @@ void ChemistrySource::forward(MeshBlockImpl& block, Variables& vars,
     if (ids.numel() == 0) return;
     w = w.flatten(1).index_select(1, ids).view({w.size(0), 1, 1, -1});
   }
-  // The phase thermo and kinetic rate tables use FP64 even when the
-  // stored departures and refreshed primitives are FP32. Promote the
-  // chemistry input once, leaving the block's hydro_w in its native dtype.
-  w = w.to(torch::kFloat64);
+  // Match the chemistry tables for Y -> X and the implicit reaction solve.
+  // Leave the block's primitives and its phase solver in their own dtype.
+  w = w.to(thermo_y->inv_mu.scalar_type());
   auto temp = peos->compute("W->T", {w});
   auto pres = w[IPR];
   auto xfrac = thermo_y->compute("Y->X", {w.narrow(0, ICY, ny)});
