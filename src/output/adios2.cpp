@@ -421,7 +421,7 @@ void Adios2Sink::write_coordinates(WriteContext const& ctx, Frame const& fr,
     // the coordinate registers at reset (this block's interior)
     auto bufs = std::dynamic_pointer_cast<torch::nn::Module>(ctx.block->pcoord)
                     ->named_buffers();
-    std::vector<long> jdx, kdx;
+    std::vector<int64_t> jdx, kdx;  // int64_t: long long on macOS
     for (int j = fr.js; j < fr.js + nc[1]; ++j)
       jdx.push_back(sl[1] ? fr.slice[1][j] : j);
     for (int k = fr.ks; k < fr.ks + nc[2]; ++k)

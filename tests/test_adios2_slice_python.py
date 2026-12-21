@@ -8,7 +8,9 @@ side by side. On a sliced axis the stream's global extent is the number of
 planes asked for, every block writes its planes at the offset of the planes
 asked for below its lower edge, the block the slice misses writes nothing, and
 examples/adios2_reader.py must assemble `rho` and the `x2` coordinate equal,
-bitwise, to the combined NetCDF file of the same step.
+bitwise, to the combined NetCDF file of the same step. A second pair of entries
+asks for planes that fall in process 0's blocks only: process 1 then writes no
+stream at all, and the reader assembles the field from the one stream.
 
     python tests/test_adios2_slice_python.py --build-dir <build> --build-type release
 
@@ -33,6 +35,8 @@ ROOT = HERE.parents[0]
 # straka x2 spans [0, 25.6e3) in four blocks of 6.4e3: planes in blocks 0, 1,
 # 1 and 3; block 2 holds none
 PLANES = [3.0e3, 8.0e3, 9.0e3, 21.0e3]
+# planes in blocks 0 and 1 only: process 1 contributes nothing
+NEAR = [3.0e3, 8.0e3]
 
 
 def skip(why):
@@ -73,7 +77,9 @@ def main():
                               "blocks_per_process": 2, "backend": "gloo"})
     cfg["integration"].update({"nlim": 2, "tlim": 1.0e30, "ncycle_out": 1})
     cfg["outputs"] = [{"type": "adios2", "dt": 1.0e-3, "variables": ["prim"], "x2_slice": PLANES},
-                      {"type": "netcdf", "dt": 1.0e-3, "variables": ["prim"], "x2_slice": PLANES}]
+                      {"type": "netcdf", "dt": 1.0e-3, "variables": ["prim"], "x2_slice": PLANES},
+                      {"type": "adios2", "dt": 1.0e-3, "variables": ["prim"], "x2_slice": NEAR},
+                      {"type": "netcdf", "dt": 1.0e-3, "variables": ["prim"], "x2_slice": NEAR}]
     deck = work / "straka.yaml"
     deck.write_text(yaml.safe_dump(cfg))
     cmd = [torchrun, "--standalone", "--no-python", "--nproc-per-node=2", str(exe), str(deck)]
@@ -144,6 +150,35 @@ def main():
             bad.append(f"step time adios2 {t_bp} netcdf {t_nc}")
         print(f"reader: rho {rho.shape} from three blocks over two streams equals the combined "
               f"netcdf at step {last} (t = {t_bp:g}) bitwise; x2 = {x2.tolist()}", flush=True)
+
+    # the near planes: process 1 holds no plane on any of its blocks and writes
+    # no stream; the reader assembles the field from process 0's stream alone
+    near_bps = [Path(b).name for b in sorted(glob.glob(str(work / "straka.out2*.bp")))]
+    if near_bps != ["straka.out2.r0.bp"]:
+        bad.append(f"near planes: expected process 0's stream only, found {near_bps}")
+    near_ncs = sorted(glob.glob(str(work / "straka.out3.?????.nc")))
+    if not near_ncs:
+        bad.append("no combined netcdf file straka.out3.NNNNN.nc")
+    if not bad:
+        near = adios2_reader.Run(str(work), "straka", "out2")
+        if len(near.streams) != 1 or len(near.blocks) != 2 or near.steps != steps[0]:
+            bad.append(f"near reader: streams {len(near.streams)}, blocks {len(near.blocks)}, "
+                       f"steps {near.steps}")
+    if not bad:
+        last = near.steps - 1
+        rho = near.read("rho", last)
+        x2 = near.read("x2", last)
+        with netCDF4.Dataset(near_ncs[-1]) as nc:
+            rho_nc = np.asarray(nc.variables["rho"][0])
+            x2_nc = np.asarray(nc.variables["x2"][:])
+        if rho.shape != rho_nc.shape or rho.shape[-1] != len(NEAR):
+            bad.append(f"near rho shapes adios2 {rho.shape} netcdf {rho_nc.shape}")
+        elif not np.array_equal(rho, rho_nc.astype(rho.dtype)):
+            bad.append(f"near rho differs from the combined netcdf by {np.abs(rho - rho_nc).max():.3e}")
+        if x2.shape != x2_nc.shape or not np.array_equal(x2, x2_nc.astype(x2.dtype)):
+            bad.append(f"near x2 adios2 {x2} netcdf {x2_nc}")
+        print(f"reader: rho {rho.shape} from process 0's stream alone (process 1 wrote none) "
+              f"equals the combined netcdf bitwise; x2 = {x2.tolist()}", flush=True)
     for b in bad:
         print("FAIL", b, flush=True)
     if not bad:

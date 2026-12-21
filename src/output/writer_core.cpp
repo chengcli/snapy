@@ -246,12 +246,13 @@ std::vector<OutputTypeSpec> const& output_type_table() {
                    return std::static_pointer_cast<OutputType>(
                        std::make_shared<GriddedWriter>(op));
                  }});
-    // the adios2 sink takes the frame as loaded (dtype and memory location):
-    // it narrows to the stream precision itself and Puts from the device
-    // when its ADIOS2 has GPU support; time is always float64 in the stream
+    // the adios2 sink takes the frame as loaded: it accepts both floating
+    // dtypes and narrows to the stream precision itself, and Puts from the
+    // device when its ADIOS2 has GPU support; time is always float64 in the
+    // stream
     t.push_back({"adios2",
                  true,
-                 {},
+                 {torch::kFloat64, torch::kFloat32},
                  {MemorySpace::Device, MemorySpace::Host},
                  true,
                  {"engine", "engine_params"},
@@ -363,8 +364,16 @@ void prepare_frame(Frame& fr, OutputTypeSpec const& spec) {
   auto dtype = spec.dtypes.front();
   bool host = std::find(spec.spaces.begin(), spec.spaces.end(),
                         MemorySpace::Host) != spec.spaces.end();
+  bool device_ok = std::find(spec.spaces.begin(), spec.spaces.end(),
+                             MemorySpace::Device) != spec.spaces.end();
   for (auto& f : fr.fields) {
     if (!f.data.defined()) continue;
+    // a field the sink accepts as it is (dtype and memory space both listed)
+    // is handed over unchanged
+    bool dtype_ok = std::find(spec.dtypes.begin(), spec.dtypes.end(),
+                              f.data.scalar_type()) != spec.dtypes.end();
+    bool space_ok = f.data.is_cuda() ? device_ok : host;
+    if (dtype_ok && space_ok) continue;
     auto device = host ? torch::Device(torch::kCPU) : f.data.device();
     f.data = f.data.to(device, dtype, false, false).contiguous();
   }
