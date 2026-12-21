@@ -169,8 +169,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libnetcdf-dev libucx-dev libadios2-serial-c++11-dev
-          # the ADIOS2 version this leg builds against (the PR description quotes it)
-          dpkg-query -W -f='ADIOS2 ${Package} ${Version}\n' libadios2-serial-c++11-dev
+          # the ADIOS2 version this leg builds against (the PR description quotes it);
+          # the c++11-dev name is transitional on newer images, so list the real packages
+          dpkg-query -W -f='ADIOS2 ${Package} ${Version}\n' 'libadios2-serial-*-dev'
           python -c "import adios2; print('adios2 python bindings', adios2.__version__)"
 
       - name: Configure CMake
@@ -180,6 +181,7 @@ jobs:
                 -DCUDA=OFF \
                 -DNETCDF=ON \
                 -DADIOS2=ON \
+                -DPNETCDF=OFF \
                 -DBUILD_TESTS=ON \
                 -DBUILD_EXAMPLES=ON \
                 -DFULL_TESTS=OFF \
