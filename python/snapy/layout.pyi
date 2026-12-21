@@ -209,46 +209,6 @@ class LayoutOptions:
         ...
 
     @overload
-    def group_adjacent_faces(self) -> bool:
-        """Whether two processes own mutually adjacent triples of sphere faces."""
-        ...
-
-    @overload
-    def group_adjacent_faces(self, value: bool) -> "LayoutOptions":
-        """Assign whole faces (0, 1, 3) and (2, 4, 5) to the two processes."""
-        ...
-
-    @overload
-    def overlap_panel_exchange(self) -> bool:
-        """Whether to overlap distributed cubed-sphere exchanges with computation."""
-        ...
-
-    @overload
-    def overlap_panel_exchange(self, value: bool) -> "LayoutOptions":
-        """Request overlap for whole panels in distributed FP32 perturbation mode."""
-        ...
-
-    @overload
-    def aggregate_panel_messages(self) -> bool:
-        """Whether to batch remote acoustic filter requests on grouped panels."""
-        ...
-
-    @overload
-    def aggregate_panel_messages(self, value: bool) -> "LayoutOptions":
-        """Request compact filter strips and per-panel batching with group_adjacent_faces."""
-        ...
-
-    @overload
-    def reduce_filter_rounds(self) -> bool:
-        """Whether to request two filter halo exchanges per stage."""
-        ...
-
-    @overload
-    def reduce_filter_rounds(self, value: bool) -> "LayoutOptions":
-        """Use two exchanges for eager filtering on distributed whole panels."""
-        ...
-
-    @overload
     def device_id(self) -> int:
         """Get explicit device id."""
         ...

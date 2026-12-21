@@ -60,7 +60,7 @@ options:
     key: acoustic-filter
     type: bool
     default: false
-    doc: "Apply a conservative acoustic correction to FP32 ideal-moist perturbations at each RK3 stage. With vertical implicit correction the filter acts horizontally."
+    doc: "Apply a conservative acoustic correction to ideal-moist RK3 increments in the state precision (FP32 or FP64). With vertical implicit correction the filter acts horizontally."
   - name: perturbation
     key: perturbation
     type: bool

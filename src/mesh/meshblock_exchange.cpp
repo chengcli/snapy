@@ -164,17 +164,12 @@ void MeshBlockImpl::finalize_exchange(Variables& vars, SyncOptions const& opts,
 
 void MeshBlockImpl::exchange_state(Variables& vars, char const* hydro, int type,
                                    char const* scalar) {
-  SyncOptions opts;
-  opts.interpolate(true).type(type);
+  // Both fields need the same neighbors and interpolation phases. Keep
+  // their distinct buffers and dtypes, but post and wait for them together.
   Variables sync_vars;
   sync_vars[hydro] = vars.at(hydro);
-  exchange(sync_vars, opts);
-  if (pscalar->nvar() > 0) {
-    opts.type(kScalar);
-    sync_vars.clear();
-    sync_vars[scalar] = vars.count(scalar) ? vars.at(scalar) : torch::Tensor();
-    exchange(sync_vars, opts);
-  }
+  if (pscalar->nvar() > 0) sync_vars[scalar] = vars.at(scalar);
+  exchange(sync_vars, SyncOptions().interpolate(true).type(type));
 }
 
 void MeshBlockImpl::exchange_ghost_zones(Variables& vars) {

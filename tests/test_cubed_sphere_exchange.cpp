@@ -184,45 +184,48 @@ TEST(CubedSphere, adjacent_faces_reduce_remote_edges_without_renumbering) {
   auto opts = LayoutOptionsImpl::create();
   opts->type("cubed-sphere").process_world_size(2).blocks_per_process(3);
   opts->world_size(6);
-  EXPECT_FALSE(opts->group_adjacent_faces());
-  for (bool grouped : {false, true}) {
-    opts->group_adjacent_faces(grouped);
-    auto layout = LayoutImpl::create(opts);
-    int remote_sides = 0;
-    for (int face = 0; face < 6; ++face) {
-      auto loc = layout->loc_of(face);
-      EXPECT_EQ(std::get<2>(loc), face);
-      EXPECT_EQ(layout->rank_of(loc), face);
-      int owner = opts->owner_process_rank(face);
-      int local = opts->local_block_index(face);
-      EXPECT_EQ(opts->global_block_rank(owner, local), face);
-      EXPECT_EQ(owner, grouped ? (face == 2 || face >= 4) : face / 3);
-      int remote = 0;
-      for (auto offset :
-           {std::make_tuple(-1, 0, 0), std::make_tuple(1, 0, 0),
-            std::make_tuple(0, -1, 0), std::make_tuple(0, 1, 0)}) {
-        auto peer = layout->neighbor_rank(loc, offset);
-        remote += opts->owner_process_rank(peer) != owner;
-      }
-      if (grouped) EXPECT_EQ(remote, 2);
-      remote_sides += remote;
+  auto layout = LayoutImpl::create(opts);
+  int remote_sides = 0;
+  for (int face = 0; face < 6; ++face) {
+    auto loc = layout->loc_of(face);
+    EXPECT_EQ(std::get<2>(loc), face);
+    EXPECT_EQ(layout->rank_of(loc), face);
+    int owner = opts->owner_process_rank(face);
+    int local = opts->local_block_index(face);
+    EXPECT_EQ(opts->global_block_rank(owner, local), face);
+    EXPECT_EQ(owner, face == 2 || face >= 4);
+    int remote = 0;
+    for (auto offset : {std::make_tuple(-1, 0, 0), std::make_tuple(1, 0, 0),
+                        std::make_tuple(0, -1, 0), std::make_tuple(0, 1, 0)}) {
+      auto peer = layout->neighbor_rank(loc, offset);
+      remote += opts->owner_process_rank(peer) != owner;
     }
-    EXPECT_EQ(remote_sides / 2, grouped ? 6 : 8);
+    EXPECT_EQ(remote, 2);
+    remote_sides += remote;
   }
+  EXPECT_EQ(remote_sides / 2, 6);
 }
 
-TEST(CubedSphere, adjacent_faces_require_two_groups_of_three_whole_faces) {
+TEST(CubedSphere, other_decompositions_keep_contiguous_block_ranks) {
   auto opts = LayoutOptionsImpl::create();
-  opts->group_adjacent_faces(true).type("cubed-sphere");
-  opts->process_world_size(1).blocks_per_process(6);
-  EXPECT_THROW(LayoutImpl::create(opts), c10::Error);
-  opts->process_world_size(2);
-  EXPECT_THROW(LayoutImpl::create(opts), c10::Error);
-  opts->blocks_per_process(3).px(2).py(2);
-  EXPECT_THROW(LayoutImpl::create(opts), c10::Error);
-  opts->px(1).py(1).type("slab");
-  EXPECT_THROW(LayoutImpl::create(opts), c10::Error);
-  EXPECT_THROW(SlabLayoutImpl{opts}, c10::Error);
+  auto contiguous = [&](int processes, int blocks) {
+    opts->process_world_size(processes).blocks_per_process(blocks);
+    opts->world_size(processes * blocks);
+    for (int i = 0; i < processes * blocks; ++i) {
+      EXPECT_EQ(opts->owner_process_rank(i), i / blocks);
+      EXPECT_EQ(opts->local_block_index(i), i % blocks);
+      EXPECT_EQ(opts->global_block_rank(i / blocks, i % blocks), i);
+    }
+  };
+  opts->type("cubed-sphere");
+  contiguous(1, 6);
+  contiguous(3, 2);
+  contiguous(6, 1);
+  opts->px(2).py(2);
+  contiguous(2, 12);
+  contiguous(8, 3);
+  opts->type("slab").px(6).py(1);
+  contiguous(2, 3);
 }
 
 // Decomposition invariance of the gnomonic faces, one metric (dx2f), and the

@@ -1,7 +1,7 @@
 .. _acoustic-filter:
 
-Conservative acoustic filtering in FP32
-=======================================
+Conservative acoustic filtering in FP32 and FP64
+=================================================
 
 Use this option to take longer RK3 steps in low-Mach atmospheric
 flows when grid-scale sound limits the step. It reduces the pressure response
@@ -9,8 +9,9 @@ to short waves by moving mass, momentum and energy between cells. Long waves
 still propagate. If the result depends on acoustic arrival times, shocks or
 small-scale symmetry, check the error against an unfiltered run.
 
-The filter is **off by default**. In two dimensions, a configured CFL of
-0.9 or less bypasses the correction. At 1.8 the correction has full strength.
+The filter is **off by default**. A configured CFL of 0.9 or less in a
+plane, or 0.7 or less in a 3D box, bypasses the correction. At 1.8 the
+correction has full strength.
 This doubles the requested acoustic step relative to a run at 0.9 for the
 same state. Explicit diffusion and particle transport retain their own limits.
 The linear stability limit, the number of accepted steps and elapsed
@@ -45,6 +46,27 @@ boundary conditions. The benchmark commands below generate complete decks.
    forcing:
      const-gravity: {grav1: -9.8}
 
+For **FP64 perturbations**, change only ``precision`` to ``float64`` and
+keep the reference column. For an **FP64 total state**, use the following
+dynamics settings with the same reconstruction, solver, gravity and RK3
+integration. Omit ``reference-column`` in this case.
+
+.. code-block:: yaml
+
+   dynamics:
+     precision: float64
+     perturbation: false
+     acoustic-filter: true
+     equation-of-state: {type: ideal-moist, limiter: true}
+
+Both precisions share the pressure projection, smoothing stencil, donor
+limits, tracer transport and energy correction. The CPU and CUDA kernels
+use the stage state's precision throughout, including the EOS
+coefficients, transmitted values and intermediate sums. A total-state
+run evaluates the projection at the current primitive state without
+constructing a reference column. The filter needs constant species heat
+capacities in either representation.
+
 * Choose ``hllc`` or ``lmars`` and ``weno5`` or ``wenoz`` independently.
   With ``shock: false`` the pressure and velocity traces use CP5. The
   nonlinear WENO choice still affects density and composition.
@@ -56,10 +78,15 @@ boundary conditions. The benchmark commands below generate complete decks.
   dry example gives a stratified temperature profile. Bryan's driver
   supplies its own bubble-free moist column.
 * Set ``geometry.cells.nghost`` to 3 and keep at least three owned cells
-  per active direction in each block. Use ``cartesian`` or
-  ``gnomonic-equiangle`` with the ``cubed-sphere`` layout. On the sphere
-  leave axial momentum conservation off.
+  per active direction in each block. Perturbation storage supports
+  ``cartesian`` and ``gnomonic-equiangle`` on a ``cubed-sphere`` layout.
+  FP64 total states also support ``spherical-polar``. On spherical grids
+  leave axial momentum conservation off. For a spherical-polar wedge,
+  use reflecting azimuthal boundaries. A periodic azimuth assumes a
+  full turn so that Cartesian vectors agree across the wrap.
 * Use full gravity along negative :math:`x_1` and all active flux directions.
+  Use vertical walls because the gravitational potential jumps across a
+  periodic vertical boundary.
   Omit the separate ``anomaly`` and ``perturbation-flux`` options. Embedded
   boundaries are unsupported. Use eager execution for Cartesian or
   distributed meshes. A cubed sphere on one GPU can also use strict CUDA
@@ -96,7 +123,7 @@ for a complete example with a nonuniform reference profile.
   implicit correction (VIC). Each block must own a complete column
   (``nb1: 1``). Horizontal blocks can be local or distributed. With
   ``implicit-precision: auto``, the cubed sphere uses a double-precision
-  column solve. Prognostic departures and tracers remain in FP32.
+  column solve. Prognostic departures and tracers keep their state precision.
   This precision selection also applies with the filter off. In a wide
   solve, both the primitive input and the right-hand side use the solve
   dtype. An explicit FP32 column solve still requires Cartesian ideal-moist.
@@ -117,6 +144,7 @@ Let :math:`U=(\rho_s,\boldsymbol m,E)` collect the partial densities of
 dry air and all other species, momentum density and gas energy density
 (including kinetic energy). Write :math:`U=U_0(x_1)+U'`, where the prescribed
 hydrostatic reference is fixed in time. Thus :math:`\delta U'=\delta U`.
+For total-state storage take :math:`U_0=0` in this identity.
 The standard hydro stage computes its Euler increment from face fluxes
 and source terms, including the balanced pressure force and gravity work,
 
@@ -454,11 +482,11 @@ apply. Drivers supplying a fixed step should check it against
 Communication and panel geometry
 ---------------------------------
 
-The filter has its own message tags. It uses the existing mesh exchange,
-panel orientation table and vector transformations. With the option off
-there are no filter allocations, exchanges or changes to the panel fluxes.
-In particular the existing JW06 mixed-precision anomaly configuration and
-its CUDA graph eligibility are independent of this option.
+Snapy schedules communication automatically on every geometry, for FP32
+and FP64, with or without acoustic filtering. The filter has separate
+message tags and uses the mesh's panel orientation table and vector
+transformations. Turning the filter off removes its allocations and
+exchanges. The mesh still schedules the hydro and tracer exchanges.
 
 #. Each block projects owned cells and packs :math:`r`, velocity, enthalpy,
    mass fractions, available density, volume, potential and any tracer
@@ -469,17 +497,20 @@ its CUDA graph eligibility are independent of this option.
    index** by reflection, without reversing the partner velocity. This is
    a closed correction at the boundary. The physical flux still uses the
    problem's normal boundary condition.
-#. The default 3D schedule exchanges one layer of this packet and one
-   scalar layer after each recurrence. All horizontal sends are posted
-   before waiting for any receives. Across a panel seam the direction may
-   switch from :math:`x_2` to :math:`x_3` and the index along the edge may
-   reverse. These are direct face partners, with no interpolation at panel
-   corners.
+#. The 3D stencil needs one layer of neighboring cells per operation.
+   The solver can combine consecutive operations by exchanging two
+   layers as described below. Each block posts its remote horizontal
+   requests before waiting for them. Across a panel seam the direction
+   may switch from :math:`x_2` to :math:`x_3` and the index along the
+   edge may reverse. Each face has a direct partner, including at the
+   ends of a panel edge.
 #. Form momentum transfers in global Cartesian components. On a panel,
    convert the local contravariant velocity to Cartesian before exchange
    and return the correction to the local covariant momentum basis. In
    the EOS projection contract contravariant velocity with covariant
-   momentum. This keeps the work independent of the panel frame.
+   momentum. On spherical-polar grids the component basis is orthonormal
+   but varies with angle. Rotate to Cartesian before the transfer and
+   back into the local spherical basis afterwards.
 #. For a vertical partition exchange the extra density row needed by the
    gravity slope. Every exchange uses the mesh's local block transport
    for same-process peers and the process group for remote peers. Run all
@@ -502,24 +533,12 @@ process for a single process.
 
    distribute: {layout: cubed-sphere, nb2: 1, nb3: 1, blocks_per_process: 3}
 
-On two processes, the default assigns faces 0, 1, 2 to process 0 and
-3, 4, 5 to process 1. To reduce communication between hosts, give each
-process the three faces that meet at a cube vertex.
-
-.. code-block:: yaml
-
-   distribute:
-     layout: cubed-sphere
-     nb2: 1
-     nb3: 1
-     blocks_per_process: 3
-     group_adjacent_faces: true
-
-Use the same setting on both processes. The groups become (0, 1, 3)
-and (2, 4, 5), so six of the twelve panel edges cross processes instead
-of eight. Each face has two local and two remote neighbors. This option
-requires two processes and one block per face. Omit it for a single
-process or subdivided panels. It works independently of the filter.
+This two-process layout automatically assigns faces 0, 1, 3 to process 0
+and faces 2, 4, 5 to process 1. The three faces on each process meet at
+a cube vertex. Each face has two local and two remote neighbors. Six of
+the twelve panel edges cross processes. Assigning consecutive faces
+would put eight edges between the processes. Other mesh partitions
+keep consecutive block assignments.
 
 The global face numbers stay fixed. In Python, identify each block by
 its physical face when initializing fields or assembling results.
@@ -530,99 +549,63 @@ its physical face when initializing fields or assembling results.
        layout = block.get_layout()
        face = layout.loc_of(layout.options.rank())[2]
 
-Overlapping communication and computation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Automatic communication schedule
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To run independent calculations while messages travel, set
-``overlap_panel_exchange: true`` under ``distribute`` on every process.
-It defaults to false and works with either panel assignment. For example,
-the following configuration combines it with adjacent-face grouping.
+Use the same ``distribute`` settings on every process. The layout and
+block counts determine which work can proceed while messages travel.
+The following rules also apply when the filter is off.
 
-.. code-block:: yaml
+* **State exchange.** Hydro and passive tracers share one exchange at
+  initialization and one per state update. Each field keeps its own
+  buffer and precision. On a cubed sphere only velocity or momentum
+  rotates across a seam. Tracers follow the same index mapping and
+  interpolation. On subdivided panels the solver fills the halos within
+  a panel before packing the wider interpolation strips for its edges.
+* **Remote requests.** Each block posts its remote sends and receives
+  together. UCX can submit them as a batch with one CUDA stream
+  synchronization. Each message retains its own tag. Gloo handles
+  the same buffers with individual requests. Local neighbors exchange
+  data directly.
+* **Cubed-sphere fluxes.** An :math:`x_2` edge can meet an :math:`x_3`
+  edge. The solver packs each direction separately, posts both in one
+  launch and waits once before unpacking. In distributed runs it
+  computes the independent vertical flux while the horizontal states
+  travel. This applies to both the hydro and passive tracer solvers.
+* **Vertically split columns.** When a block exchanges vertical fluxes
+  with its neighbors, the hydro solver can reconstruct the horizontal
+  faces while waiting for the shared vertical fluxes.
 
-   distribute:
-     layout: cubed-sphere
-     nb2: 1
-     nb3: 1
-     blocks_per_process: 3
-     group_adjacent_faces: true
-     overlap_panel_exchange: true
+The stage still uses the same fluxes and timestep rule. Holding the
+horizontal face states during the vertical sweep can raise peak memory.
+The benefit depends on the cost of communication and the amount of
+independent work. In eligible CUDA graph runs, the host posts remote
+requests between graphs and waits for them after the independent work.
 
-The optimized schedule requires distributed FP32 perturbations and one
-whole block per panel. Local meshes, subdivided panels and other precision
-modes retain their usual schedule.
+Compact filter strips
+~~~~~~~~~~~~~~~~~~~~~
 
-* Each stage reconstructs and packs both horizontal face directions
-  before posting either exchange. This matters because a panel's x2 edge
-  can meet its neighbor's x3 edge. While both exchanges are outstanding,
-  the solver computes the vertical flux from the same stage primitives.
-  The vertical reconstruction has its own scratch space and needs no
-  remote column. Both exchanges finish before the horizontal flux solves.
-* In the default four-round schedule, each smoothing pass and the
-  final transfer need only the nearest horizontal neighbors. After
-  filling the radial ghosts and posting the outgoing and incoming panel
-  data, the solver evaluates the interior columns. It unpacks the halos
-  before processing the one-cell perimeter, counting corners once.
-  Each pass finishes before the next pass uses its output.
+The 3D box stencil moves along one coordinate at a time. A horizontal
+neighbor has the same radial level and an owned position along the edge,
+even at a panel corner. For a panel with :math:`N` cells per edge,
+:math:`L` levels and :math:`g` ghost cells, each channel needs
+:math:`NL` values per strip. The former full strip carried
+:math:`(N+2g)(L+2g)` values. At C96 with 26 levels and three ghost
+cells, the compact strip saves 23.5% of the payload per channel.
 
-The stencil, message payloads and RK3 timestep rule stay the same.
-The horizontal face states remain live during the vertical sweep, which
-can raise peak memory. Measure wall time on the target interconnect.
-Distributed filtering still requires eager execution. With the filter
-off, the vertical sweep can run between the existing CUDA graph exchanges.
-
-Batching filter messages
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-On two ranks with three adjacent whole panels each, add
-``aggregate_panel_messages: true`` under ``distribute`` on **both** ranks.
-This option defaults to false. It requires ``group_adjacent_faces: true``
-to take effect and works with or without communication overlap. The
-filter must be active and the distributed run must use eager execution.
-The option leaves the exchange of reconstructed face states and the
-conserved state unchanged.
-
-Each panel has two local neighbors and two remote neighbors. With UCX
-and ``COMMUX_GROUP=1``, each panel independently submits its two remote
-sends and two receives in one batch. The four requests share one CUDA
-stream synchronization.
-Each edge keeps its own message tag and the usual index reversal where
-the two panel axes differ. Local neighbors exchange strips directly.
-Gloo uses the same compact strips with individual requests.
-
-The box stencil moves along one coordinate at a time. A horizontal
-neighbor therefore has the same radial level and an owned position
-along the edge, even at a panel corner. For a panel with :math:`N`
-cells per edge, :math:`L` levels and :math:`g` ghost cells, a strip
-needs :math:`NL` values per channel instead of
-:math:`(N+2g)(L+2g)`. At C96 with 26 levels and three ghost cells this
-saves 23.5% of the filter payload. The first exchange carries all donor
-data, including any tracer ratios. The next three carry one scalar each.
-With four rounds per stage, each rank submits :math:`3\times4\times3=36` UCX
-batches covering 72 sends and 72 receives. The number of messages on
-the wire and the four successive exchanges per stage stay the same.
+The filter can compute interior columns while remote horizontal
+requests are outstanding. Once the incoming strips arrive it updates
+the one-cell perimeter, counting corners once.
 
 Two filter exchanges per stage
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Set ``distribute.reduce_filter_rounds`` to true on every rank to reduce the
-number of times the filter waits for neighboring panels. This option is
-off by default and applies to eager distributed runs with one whole block
-per cubed-sphere face. It works with either panel assignment and with or
-without overlap or batching. The following example enables all four
-optimizations on two ranks.
-
-.. code-block:: yaml
-
-   distribute:
-     layout: cubed-sphere
-     nb2: 1
-     nb3: 1
-     blocks_per_process: 3
-     group_adjacent_faces: true
-     overlap_panel_exchange: true
-     aggregate_panel_messages: true
-     reduce_filter_rounds: true
+In eager distributed 3D runs the filter automatically uses two exchanges
+per stage. Each exchange provides enough data for two operations. This
+schedule covers rectangular blocks, including split vertical columns,
+and whole or subdivided cubed-sphere panels. A single-process mesh keeps
+one exchange per operation. The 2D stencil already sends all three
+layers together for each split direction.
 
 At full strength and without donor clipping, the three smoothing
 iterations and the final transfer are
@@ -645,12 +628,16 @@ output. That gives the next operation all the inputs it needs.
    first ghost layer. Apply the conservative transfer on owned cells
    only. Donor selection, tracer transport and gravity work stay unchanged.
 
-The extra smoothing follows the sending panel's coordinate order so
-FP32 additions occur in the same order on both panels. Where three
-panels meet, the neighbor beyond the end of a strip is the first ghost
-on the perpendicular edge of the receiving panel. No diagonal corner
-value is required. The radial stencil uses the same reflected or periodic
-values as the owning block. VIC omits radial terms as usual.
+The extra smoothing follows the sending block's coordinate order so
+additions occur in the same order on both blocks. Two applications of
+:math:`Q` can cross two different block faces. At their intersection the
+diagonally adjacent block supplies a line of :math:`r` and volume on the
+first exchange and a line of :math:`g_2` on the second. These lines travel
+with the face messages. At a cube vertex there are only three panels,
+so the perpendicular strip already holds the required value. Reflected
+walls and local periodic wraps extend the received strips. VIC omits
+radial terms. On a vertically split mesh the subsequent correction of
+gravitational energy still exchanges a density row.
 
 Whole panels share the radial grid and potential at each height. The
 receiver already has that potential, so its slot can carry the second
@@ -842,6 +829,15 @@ Mesh and solver verification
 
 * The scalar kernel tests check the dry and moist pressure derivative,
   vanishing species at a cloud edge, conservative transfers and cosine waves.
+  A double-precision test distinguishes two projected values separated
+  by :math:`2^{-36}` near one, through smoothing and the final transfer.
+* The FP64 partition tests include total and perturbation states, a
+  spherical-polar wedge and a Cartesian box split along all three axes.
+  A separate pulse test compares the filter increments at a periodic
+  vertical cut without advancing the gravity-driven flow.
+  A 24-block cubed sphere exercises both panel vertices and diagonal
+  exchanges within and across panels. The test compares the same
+  subdivision on one and two processes.
 * At CFL 1.2 the native mesh test exercises HLLC and LMARS with WENO5 and
   WENO-Z on four layouts. It covers two horizontal blocks in a vertical
   plane, four blocks split vertically and horizontally, four blocks in a
@@ -914,16 +910,34 @@ each exchange. A changing physical step uses the device time step. After
 changing the configured CFL or the filter switch, call
 ``block.bump_config_generation()`` before advancing.
 
-The graph regression uses a pressure pulse crossing a panel seam and
-four different time steps. It compares every owned primitive and conserved
+The FP32 and FP64 graph tests use a pressure pulse crossing a panel seam and
+four different time steps. Each compares every owned primitive and conserved
 value against eager execution after each step, checks that the filter
 changes the result, and counts the exchanges. Six blocks require 18 stage
 captures and 72 replays. A 24-block mesh requires 72 captures and 288
 replays. Both must report zero eager stages. The EOS limiter with passive
 tracers still requires eager execution.
 
-JW06 timings with the filter enabled
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+JW06 checks with automatic communication
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For each precision, the distributed perturbation run on dart10 and
+dart11 used three whole panels per process. The single-GPU reference
+used all six panels in one process. Both ran 26 levels for 300 simulated
+seconds with a step boundary at 60 seconds.
+
+* Filtered eager runs used CFL 1.8 on C48 and C96.
+* Unfiltered strict CUDA graph runs used CFL 0.9 on C48.
+
+In all six comparisons the timestep sequences were identical and the
+owned conserved fields on each physical panel matched bit for bit at
+the start and end. Each comparison used the same precision on both
+sides. The unfiltered C48 speed test on dart10 also passed all nine
+pairs, with median times of 5.964 s in FP32 and 8.593 s in FP64 for
+100 steps. This test compares the two default JW06 modes on one GPU.
+
+Earlier single-GPU JW06 timings with filtering
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The disturbed JW06 case used six panels, 26 levels, FP32 perturbations,
 HLLC and WENO5 on Quadro RTX 4000 GPUs. The two grids ran on different
@@ -949,8 +963,16 @@ in lowest-level pressure was 0.258 Pa at C48 and 0.079 Pa at C96. These
 short runs do not establish long-time accuracy.
 
 
-Two-host JW06 timings with panel overlap
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Historical JW06 timings on two hosts
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The next three experiments measured successive changes to the exchange
+schedule before Snapy made it automatic. The columns describe the
+schedules tested at the time. The current solver selects the schedule
+from the mesh partition. The measurements apply to the indicated builds
+and hardware.
+
+**Overlapping panel exchanges with computation**
 
 Each rank used one Quadro RTX 4000 GPU and three adjacent panels, with
 UCX over 1 Gb/s Ethernet between dart10 and dart11. The disturbed JW06
@@ -967,9 +989,10 @@ The order of the three two-host schedules rotated between trials.
    C96, 6.066, 5.277, 5.124, 5.013, 5.0%
    C192, 21.444, 14.396, 14.043, 13.902, 3.4%
 
-The vertical-only column uses an intermediate build to isolate the
-effect of overlapping the vertical flux. The full and off columns use
-the same binary with ``overlap_panel_exchange`` enabled and disabled.
+An intermediate build overlapped only the vertical flux with the
+panel exchange. The other two columns used the same binary, one
+without overlap and one with overlap in both the vertical sweep and
+the filter. The implementation is recorded in ``78e15f72``.
 Every run reproduced the one-GPU timestep sequence and the initial
 and final owned conserved fields on each physical face bit for bit.
 
@@ -982,12 +1005,11 @@ by 4.5% at C48 and 3.1% at C96. Timings depend on the interconnect and
 the work available between posting an exchange and waiting for it.
 
 
-Two-host JW06 timings with compact filter strips
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+**Compact filter strips and batched requests**
 
-A separate test on dart10 and dart11 kept grouping and overlap on and
-varied only ``aggregate_panel_messages``. This measures the combined effect
-of compact strips and per-panel batching. The test used the same filtered
+A separate test on dart10 and dart11 held face placement and overlap
+fixed. It compared full strips and separate requests with compact
+strips and per-panel batching (``cf7ccd92``). The test used the same filtered
 JW06 case and timing window as above. Each row reports three fresh pairs
 with alternating execution order. Time saved compares the two-host
 medians. Traffic is the mean of the two hosts' outgoing interface byte
@@ -1009,13 +1031,12 @@ GPU still finished first there. At C96 and C192 the two hosts delivered
 1.23× and 1.57× the throughput of one GPU.
 
 
-Two-host JW06 timings with two filter exchanges
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+**Two filter exchanges per stage**
 
 On dart10 and dart11, three alternating pairs per grid used the same
-binary, with face grouping, overlap and batching enabled in both runs.
-Only ``reduce_filter_rounds`` varied. The workload and timing window were
-the same as in the compact-strip experiment. Times are medians over
+binary (``d5f17cbc``) with adjacent faces, overlap and batching in both
+runs. Only the number of filter exchanges varied. The workload and
+timing window matched the compact-strip experiment. Times are medians over
 41 timed steps, taking the slower rank in each trial.
 
 .. csv-table:: Wall seconds for 240 simulated seconds and speedup over one GPU
@@ -1042,11 +1063,10 @@ the spread of the timings. The clearest benefit was on the two smaller
 grids when messages crossed the Ethernet link.
 
 
-Default cubed-sphere safeguards
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Earlier unfiltered cubed-sphere checks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The default panel ownership and exchange order, panel flux reconciliation,
-geometry and rotation kernels are unchanged. The unfiltered sphere tests
+Before the automatic scheduling change, the unfiltered sphere tests
 passed all nine cases, including exact rest for 100 steps with HLLC and
 LMARS on CPU and CUDA at both panel interpolation orders. The existing
 JW06 C48/L26 speed gate passed all nine pairs in strict CUDA graph mode
@@ -1061,9 +1081,10 @@ They do not establish a speedup for the optional three-dimensional filter.
 To check for overhead when filtering is off, the default FP32 benchmark
 also ran in nine alternating main and branch pairs on dart11 GPU 0. Each
 process used C48/L26, ten warm-ups, 100 timed 1 s RK3 steps, and strict
-CUDA graph replay. The medians were 5.9923 s on main and 5.9843 s on this
-branch. The difference of 0.13% lies within the observed variation across
-runs (5.895–6.017 s on main and 5.923–6.011 s on the branch).
+CUDA graph replay. The medians were 5.9923 s on main and 5.9843 s on the
+branch tested at the time. The difference of 0.13% lies within the
+observed variation across runs (5.895–6.017 s on main and 5.923–6.011 s
+on the branch).
 
 Reproduction
 ------------
@@ -1139,8 +1160,11 @@ Implementation map
   operator, exchanges fields, transforms velocities and adds gravity work.
 * ``src/hydro/hydro.cpp`` combines the acoustic and source step limits.
   ``src/sedimentation/sed_hydro.cpp`` supplies the terminal speed bound.
-* ``src/hydro/acoustic_filter.h`` implements the shared CPU and CUDA arithmetic.
-  ``src/hydro/acoustic_filter.cu`` launches it on the current device stream.
+* ``src/hydro/acoustic_filter.h`` defines ``AcousticFilter<Real>`` once for
+  both precisions and devices. The host selects ``float`` or ``double``
+  from the stage tensor. The CPU loop and the CUDA kernels call the same
+  cell operations. ``src/hydro/acoustic_filter.cu`` launches the kernels
+  on the current device stream.
 * ``src/eos/ideal_moist.cpp`` supplies the species coefficients.
   ``src/riemann/riemann.cpp`` and ``src/riemann/riemann_kernels.h`` implement
   pressure departures and reference energy transport.

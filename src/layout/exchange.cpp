@@ -110,7 +110,7 @@ std::pair<int, int> Exchange::x1_seam_peers(bool process_only) const {
 
 std::pair<torch::Tensor, torch::Tensor> Exchange::x1_seam_slab(
     torch::Tensor const& lower, torch::Tensor const& upper, int tag,
-    bool process_only) const {
+    bool process_only, std::function<void()> const& independent) const {
   std::pair<torch::Tensor, torch::Tensor> theirs;
   if (!pmb_->get_layout()) return theirs;
   // the column's two faces as seam sides 0 (below) and 1 (above); row 9 on
@@ -124,7 +124,7 @@ std::pair<torch::Tensor, torch::Tensor> Exchange::x1_seam_slab(
     any = true;
   }
   if (!any) return theirs;
-  seam_exchange(sides, tag);
+  seam_exchange(sides, tag, independent);
   // the peer's slab as posted: a board hands over the owner's tensor
   if (sides[0].peer >= 0) theirs.first = sides[0].recv;
   if (sides[1].peer >= 0) theirs.second = sides[1].recv;
@@ -183,24 +183,39 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag,
   // that needs better fills the buffer itself, as reconcile_panel_seams)
   bool rehearsal = in_capture_rehearsal();
   std::vector<CommWorkPtr> pending;
-  std::vector<std::vector<torch::Tensor>> sbufs;
-  sbufs.reserve(sides.size());
-  for (auto const& s : sides) {
-    if (s.peer < 0 || s.peer == me || !s.send.defined()) continue;
-    int t = tag + s.peer_side;
+  std::vector<SeamSide*> remote;
+  for (auto& s : sides) {
+    if (s.peer < 0 || s.peer == me) continue;
     if (layout->is_local_block(s.peer)) {
-      layout->post_to_local_block(s.peer, s.send, t);
-    } else if (rehearsal) {
-      // only inside a cut: a captured local copy would never reach the rank
-      refuse_in_segment_capture("a seam exchange with another rank");
+      if (s.send.defined())
+        layout->post_to_local_block(s.peer, s.send, tag + s.peer_side);
+      continue;
+    }
+    refuse_in_segment_capture("a seam exchange with another rank");
+    if (s.take && !s.recv.defined()) s.recv = torch::empty_like(s.send);
+    if (rehearsal) {
+      if (!s.take) continue;
+      if (s.send.defined() && s.send.sizes() == s.recv.sizes())
+        s.recv.copy_(s.send);
+      else
+        s.recv.zero_();
     } else {
-      sbufs.push_back({s.send.contiguous()});
-      pending.push_back(layout->send_to_block(sbufs.back(), s.peer, t));
+      if (s.send.defined()) s.send = s.send.contiguous();
+      remote.push_back(&s);
     }
   }
-  for (auto& s : sides) {
-    if (s.peer < 0 || !s.take) continue;
-    if (s.peer == me) {
+  if (!remote.empty()) post_remote(remote, tag, pending);
+  auto finish = [&]() {
+    for (auto& work : pending) work->wait();
+  };
+  try {
+    if (independent) independent();
+    for (auto& s : sides) {
+      if (s.peer < 0 || !s.take || !layout->is_local_block(s.peer)) continue;
+      if (s.peer != me) {
+        s.recv = layout->take_from_local_block(s.peer, tag + s.side);
+        continue;
+      }
       TORCH_CHECK(s.peer_side / 2 == s.side / 2, "[Exchange:seam] block ", me,
                   " is its own neighbour across a panel seam");
       auto it =
@@ -211,36 +226,10 @@ void Exchange::seam_exchange(std::vector<SeamSide>& sides, int tag,
                   "[Exchange:seam] block ", me, " wraps to its side ",
                   s.peer_side, ", which sends nothing");
       s.recv = it->send.clone();
-    } else if (layout->is_local_block(s.peer)) {
-      s.recv = layout->take_from_local_block(s.peer, tag + s.side);
-    } else {
-      if (!s.recv.defined()) s.recv = torch::empty_like(s.send);
-      if (rehearsal) {
-        refuse_in_segment_capture("a seam exchange with another rank");
-        if (s.send.defined() && s.send.sizes() == s.recv.sizes())
-          s.recv.copy_(s.send);
-        else
-          s.recv.zero_();
-        continue;
-      }
-      std::vector<torch::Tensor> rbuf = {s.recv};
-      auto recv = layout->recv_from_block(rbuf, s.peer, tag + s.side);
-      if (independent)
-        pending.push_back(std::move(recv));
-      else
-        recv->wait();
     }
-  }
-  auto finish = [&]() {
-    for (auto& work : pending) work->wait();
-  };
-  if (independent) {
-    try {
-      independent();
-    } catch (...) {
-      finish();
-      throw;
-    }
+  } catch (...) {
+    finish();
+    throw;
   }
   finish();
 }

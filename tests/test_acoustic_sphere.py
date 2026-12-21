@@ -29,10 +29,12 @@ def start(
     precision="auto",
     execution="eager",
     split=1,
+    hydro_precision="float32",
+    perturbation=True,
 ):
     cfg = deck(
         **{
-            "dynamics/precision": "float32",
+            "dynamics/precision": hydro_precision,
             "dynamics/acoustic-filter": active,
             "dynamics/riemann-solver/type": solver,
             "dynamics/reconstruct/vertical/type": recon,
@@ -50,7 +52,16 @@ def start(
     )
     if scheme:
         cfg["integration"]["implicit-precision"] = precision
+    if not perturbation:
+        cfg["dynamics"].pop("perturbation")
+        cfg["dynamics"].pop("reference-column")
     mesh = build_or_red(cfg, device)
+    if not perturbation:
+        state = analytic_state(mesh)
+        if pulse:
+            interior(mesh.blocks[1], state[1]["hydro_w"][kIPR])[0, 2, 4] += 100.0
+        state, _ = mesh.initialize(state)
+        return mesh, state
 
     # rest_state visits the blocks in panel order.
     panels = iter(range(len(mesh.blocks)))
@@ -69,7 +80,7 @@ def evolve(*args, **kwargs):
         mesh.set_cycle(cycle)
         step(mesh, state, 1.0)
     u = torch.stack([interior(b, v["hydro_u"]) for b, v in zip(mesh.blocks, state)])
-    assert u.dtype == torch.float32
+    assert u.dtype == getattr(torch, kwargs.get("hydro_precision", "float32"))
     assert torch.isfinite(u).all()
     return u
 
@@ -79,7 +90,7 @@ def graph():
     # every owned cell after every step, including a reversed panel seam.
     timesteps = (1.0, 0.5, 1.25, 0.75)
 
-    def run(active, execution, solver, scheme, split):
+    def run(active, execution, solver, scheme, split, precision, perturbation):
         mesh, state = start(
             "cuda",
             solver,
@@ -89,7 +100,10 @@ def graph():
             scheme,
             execution=execution,
             split=split,
+            hydro_precision=precision,
+            perturbation=perturbation,
         )
+        assert state[0]["hydro_u"].dtype == getattr(torch, precision)
         frames = []
         for cycle, dt in enumerate(timesteps, 1):
             mesh.set_cycle(cycle)
@@ -111,27 +125,26 @@ def graph():
             assert report["replays"] == n * len(timesteps), report
         return torch.stack(frames), report
 
-    for solver, scheme, split in (
-        ("hllc", 0, 1),
-        ("lmars", 1, 1),
-        ("hllc", 9, 1),
-        ("hllc", 0, 2),
+    for args in (
+        ("hllc", 0, 1, "float32", True),
+        ("lmars", 1, 1, "float32", True),
+        ("hllc", 9, 1, "float32", True),
+        ("hllc", 0, 2, "float32", True),
+        ("hllc", 0, 1, "float64", False),
+        ("lmars", 9, 1, "float64", True),
     ):
-        reference, _ = run(True, "eager", solver, scheme, split)
-        replay, report = run(True, "cuda-graph", solver, scheme, split)
-        plain, off = run(False, "cuda-graph", solver, scheme, split)
+        reference, _ = run(True, "eager", *args)
+        replay, report = run(True, "cuda-graph", *args)
+        plain, off = run(False, "cuda-graph", *args)
         assert torch.isfinite(replay).all()
         torch.testing.assert_close(replay, reference, rtol=0, atol=0)
         assert not torch.equal(replay, plain)
         # Each stage exchanges one packet and three smoothing iterates.
         assert report["cuts"] - off["cuts"] == 4 * report["captures"], (report, off)
-        print(
-            f"PASS filtered graph {solver} VIC={scheme} split={split} {report}",
-            flush=True,
-        )
+        print(f"PASS filtered graph {args} {report}", flush=True)
 
 
-def coupled_sphere(device):
+def coupled_sphere(device, precision):
     moist = yaml.safe_load(
         Path(__file__).with_name("test_reference_column.yaml").read_text()
     )
@@ -139,7 +152,7 @@ def coupled_sphere(device):
         **{
             "species": moist["species"],
             "reactions": moist["reactions"],
-            "dynamics/precision": "float32",
+            "dynamics/precision": precision,
             "dynamics/acoustic-filter": True,
             "dynamics/riemann-solver/type": "lmars",
             "dynamics/equation-of-state/limiter": True,
@@ -166,6 +179,8 @@ def coupled_sphere(device):
         v["scalar_r"][1] = 0.01 * (panel + 1)
     interior(mesh.blocks[1], state[1]["hydro_w"][kIPR])[0, 2, 4] += 100.0
     state, _ = mesh.initialize(state)
+    assert state[0]["hydro_u"].dtype == getattr(torch, precision)
+    tol = 2e-6 if precision == "float32" else 2e-12
 
     def totals():
         integrals = []
@@ -174,7 +189,7 @@ def coupled_sphere(device):
             s = interior(block, v["scalar_s"]).double()
             vol = interior(block, block.module("coord").cell_volume()).double()
             assert (s >= 0).all() and torch.isfinite(u).all()
-            assert (s[0] / u[kIDN] / 0.25 - 1).abs().max() < 2e-6
+            assert (s[0] / u[kIDN] / 0.25 - 1).abs().max() < tol
             rows = torch.stack([u[kIDN], u[kICY:].sum(0), *s])
             integrals.append((rows * vol).flatten(1).sum(1))
         return torch.stack(integrals).sum(0)
@@ -183,13 +198,14 @@ def coupled_sphere(device):
     for cycle in range(1, 4):
         mesh.set_cycle(cycle)
         step(mesh, state, 1.0)
-        torch.testing.assert_close(totals(), initial, rtol=2e-6, atol=0)
-    print(f"PASS {device} coupled moist six-panel budgets", flush=True)
+        torch.testing.assert_close(totals(), initial, rtol=tol, atol=0)
+    print(f"PASS {device} {precision} coupled moist six-panel budgets", flush=True)
 
 
 def check(device, case):
     if case == "coupled":
-        coupled_sphere(device)
+        for precision in ("float32", "float64"):
+            coupled_sphere(device, precision)
         return
     if case == "vic_precision":
         # Filter-independent regression for the automatic wide solve and
@@ -207,16 +223,19 @@ def check(device, case):
         return
     cases = list(itertools.product(("hllc", "lmars"), ("weno5", "wenoz"), (0,)))
     cases.extend([("hllc", "wenoz", 9), ("lmars", "weno5", 1)])
-    for solver, recon, scheme in cases:
+    for (solver, recon, scheme), precision in itertools.product(
+        cases, ("float32", "float64")
+    ):
+        args = (device, solver, recon)
         if case == "rest":
-            rest = evolve(device, solver, recon, True, False, scheme)
+            rest = evolve(*args, True, False, scheme, hydro_precision=precision)
             assert torch.count_nonzero(rest) == 0
         else:
-            plain = evolve(device, solver, recon, False, True, scheme)
-            filtered = evolve(device, solver, recon, True, True, scheme)
+            plain = evolve(*args, False, True, scheme, hydro_precision=precision)
+            filtered = evolve(*args, True, True, scheme, hydro_precision=precision)
             assert (filtered[5] - plain[5]).abs().max() > 0
         print(
-            f"PASS {device} {solver} {recon} VIC={scheme} {case}",
+            f"PASS {device} {precision} {solver} {recon} VIC={scheme} {case}",
             flush=True,
         )
 

@@ -5,7 +5,9 @@
 #include "acoustic_filter.h"
 
 namespace at::native {
-using acoustic_fn = void (*)(const at::Tensor&, snap::AcousticFilter,
-                             snap::AcousticFilter::Pass);
-DECLARE_DISPATCH(acoustic_fn, call_acoustic_filter);
+template <typename Real>
+using acoustic_fn = void (*)(const at::Tensor&, snap::AcousticFilter<Real>,
+                             typename snap::AcousticFilter<Real>::Pass);
+DECLARE_DISPATCH(acoustic_fn<float>, call_acoustic_filter_float);
+DECLARE_DISPATCH(acoustic_fn<double>, call_acoustic_filter_double);
 }  // namespace at::native

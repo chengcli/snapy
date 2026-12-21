@@ -21,17 +21,18 @@ namespace {
 using namespace snap;
 
 constexpr double gravity = -9.8;
-enum class Grid { plane, column, box, sphere };
+enum class Grid { plane, column, box, cube, polar, sphere };
 
 struct Case {
   Grid grid;
   std::string solver, recon;
-  int vic = 0;  // nonzero also enables diffusion, settling and a dye
+  int vic = 0;  // nonzero also enables diffusion, settling and dyes
+  std::string precision = "float32";
+  bool perturbation = true;
 };
 
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl,
-           bool grouped = false, bool overlap = false, bool aggregate = false,
-           bool reduced = false) {
+           bool periodic_column = false) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -46,8 +47,6 @@ geometry:
   bounds: {x1min: 0., x1max: 800., x2min: 0., x2max: 1600., x3min: 0., x3max: 1600.}
 distribute: {layout: slab, nb2: 1, nb3: 1, verbose: false}
 dynamics:
-  precision: float32
-  perturbation: true
   reference-column: {pressure: 1.e5, temperature: [300.], mass-fractions: {H2O: [0.01]}}
   equation-of-state: {type: ideal-moist, limiter: true, density-floor: 1.e-10, pressure-floor: 1.e-10}
   reconstruct:
@@ -63,9 +62,15 @@ forcing: {const-gravity: {grav1: -9.8}}
 )");
   cfg["dynamics"]["riemann-solver"]["type"] = c.solver;
   cfg["dynamics"]["acoustic-filter"] = filter;
+  cfg["dynamics"]["precision"] = c.precision;
+  cfg["dynamics"]["perturbation"] = c.perturbation;
+  if (!c.perturbation) cfg["dynamics"].remove("reference-column");
+  if (periodic_column)
+    for (auto key : {"x1-inner", "x1-outer"})
+      cfg["boundary-condition"]["external"][key] = "periodic";
   cfg["integration"]["cfl"] = cfl;
   if (c.vic) {
-    cfg["scalar"] = YAML::Load("{nvar: 1, names: [dye]}");
+    cfg["scalar"] = YAML::Load("{nvar: 5}");
     cfg["integration"]["implicit-scheme"] = c.vic;
     cfg["forcing"]["diffusion"] = YAML::Load("{nu_iso: 2., kappa_iso: 1.}");
     cfg["sedimentation"] =
@@ -82,28 +87,38 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
          x3min_pi: -0.25, x3max_pi: 0.25}
 )");
     cfg["distribute"]["layout"] = "cubed-sphere";
+    if (blocks == 24) {
+      cfg["geometry"]["cells"]["nx2"] = 16;
+      cfg["geometry"]["cells"]["nx3"] = 16;
+      cfg["distribute"]["nb2"] = 2;
+      cfg["distribute"]["nb3"] = 2;
+    }
     for (auto key : {"x2-inner", "x2-outer", "x3-inner", "x3-outer"})
       cfg["boundary-condition"]["external"][key] = "custom";
   } else {
     if (blocks > 1) cfg["distribute"]["nb2"] = 2;
-    if (c.grid == Grid::column) {
+    if (c.grid == Grid::column || c.grid == Grid::cube) {
       cfg["geometry"]["cells"]["nx1"] = 16;
       cfg["geometry"]["bounds"]["x1max"] = 1600.;
       cfg["distribute"]["layout"] = "cubed";
       if (blocks > 1) cfg["distribute"]["nb1"] = 2;
     }
-    if (c.grid == Grid::box) {
+    if (c.grid == Grid::polar) {
+      cfg["geometry"]["type"] = "spherical-polar";
+      cfg["geometry"]["bounds"] = YAML::Load(R"(
+{x1min: 4096., x1max: 4896., x2min: 1.2, x2max: 1.6, x3min: 0., x3max: 0.4}
+)");
+      for (auto key : {"x3-inner", "x3-outer"})
+        cfg["boundary-condition"]["external"][key] = "reflecting";
+    }
+    if (c.grid == Grid::box || c.grid == Grid::cube || c.grid == Grid::polar) {
       cfg["geometry"]["cells"]["nx3"] = 16;
       if (blocks > 1) cfg["distribute"]["nb3"] = 2;
     }
   }
   // Also exercise assigning the local block count after reading the deck.
-  bool late_count = grouped && c.vic;
+  bool late_count = c.grid == Grid::sphere && processes == 2 && c.vic;
   if (!late_count) cfg["distribute"]["blocks_per_process"] = blocks / processes;
-  if (grouped) cfg["distribute"]["group_adjacent_faces"] = true;
-  if (overlap) cfg["distribute"]["overlap_panel_exchange"] = true;
-  if (aggregate) cfg["distribute"]["aggregate_panel_messages"] = true;
-  if (reduced) cfg["distribute"]["reduce_filter_rounds"] = true;
 
   char path[] = "/tmp/snapy-acoustic-XXXXXX";
   int fd = mkstemp(path);
@@ -115,25 +130,27 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   if (late_count) op->blocks_per_process(blocks / processes);
   // Each process independently computes the in-process reference.
   auto lo = op->block()->layout();
-  TORCH_CHECK(lo->group_adjacent_faces() == grouped,
-              "unexpected cubed-sphere face grouping");
   if (processes == 1) lo->process_rank(0).process_world_size(1);
   lo->device("cpu").backend("gloo");
   auto mesh = Mesh(op);
   auto layout = mesh->blocks.front()->get_layout();
   TORCH_CHECK(layout->has_process_group() == (processes > 1));
-  TORCH_CHECK(layout->options->overlap_panel_exchange() == overlap);
-  TORCH_CHECK(layout->can_overlap_panels() ==
-              (overlap && c.grid == Grid::sphere && processes > 1));
-  TORCH_CHECK(layout->options->aggregate_panel_messages() == aggregate);
-  TORCH_CHECK(layout->can_aggregate_panels() == (aggregate && grouped));
-  TORCH_CHECK(layout->options->reduce_filter_rounds() == reduced);
-  TORCH_CHECK(layout->can_reduce_filter_rounds() ==
-              (reduced && c.grid == Grid::sphere && processes > 1));
+  TORCH_CHECK(int(mesh->blocks.size()) * processes == blocks);
+  TORCH_CHECK(layout->has_distributed_panels() ==
+              (c.grid == Grid::sphere && blocks == 6 && processes > 1));
+  auto hydro = mesh->blocks.front()->phydro;
+  TORCH_CHECK(hydro->fp32() == (c.precision == "float32"));
+  TORCH_CHECK(hydro->options->perturbation() == c.perturbation);
   // Keep Gloo's session alive between configurations on the same rendezvous.
   static std::shared_ptr<ProcessGroupContext> session;
   if (processes > 1) session = layout->comm;
   return mesh;
+}
+
+// The row indices include IVX..IVZ. These ratios must never be rotated
+// when the scalar and hydro fields share a cubed-sphere exchange.
+torch::Tensor uniform_dyes() {
+  return torch::arange(1, 5, torch::kFloat64).view({4, 1, 1, 1}) / 16.;
 }
 
 MeshVariables initial(Mesh mesh, bool vertical_wave = false) {
@@ -168,11 +185,21 @@ MeshVariables initial(Mesh mesh, bool vertical_wave = false) {
     w[ICY].copy_(.01 + .0002 * phase.cos());
     if (block->pscalar->nvar()) {
       w[ICY + 1].copy_(.001 + .0001 * phase.sin());
-      state[i]["scalar_r"] = (.02 + .01 * phase.sin()).unsqueeze(0);
+      auto dye = (.02 + .01 * phase.sin()).unsqueeze(0);
+      state[i]["scalar_r"] = torch::cat(
+          {dye, uniform_dyes().expand({4, co->nc3(), co->nc2(), co->nc1()})});
     }
     state[i]["hydro_w"] = w;
   }
   mesh->initialize(state);
+  if (mesh->blocks.front()->pscalar->nvar()) {
+    auto ratios = uniform_dyes();
+    for (auto const &v : state) {
+      auto r = v.at("scalar_r").narrow(0, 1, 4);
+      TORCH_CHECK(torch::allclose(r, ratios.to(r), 1.e-6, 1.e-7),
+                  "primitive exchange changed uniform tracer ratios");
+    }
+  }
   return state;
 }
 
@@ -181,9 +208,9 @@ torch::Tensor gather(Mesh mesh, MeshVariables const &state, bool volumes) {
   auto layout = mesh->blocks.front()->get_layout();
   int panels = layout->options->is_cubed_sphere() ? 6 : 1;
   auto shape = mesh->blocks.front()->pcoord->options;
-  bool tracer = state.front().count("scalar_s") != 0;
+  int tracers = mesh->blocks.front()->pscalar->nvar();
   auto result = torch::zeros(
-      {volumes ? 1 : ICY + 2 + int(tracer), panels, shape->global_nx3(),
+      {volumes ? 1 : ICY + 2 + tracers, panels, shape->global_nx3(),
        shape->global_nx2(), shape->global_nx1()},
       torch::kFloat64);
   for (size_t i = 0; i < state.size(); ++i) {
@@ -196,10 +223,12 @@ torch::Tensor gather(Mesh mesh, MeshVariables const &state, bool volumes) {
                    .narrow(2, co->ix2(), co->nx2())
                    .narrow(3, co->ix1(), co->nx1());
     auto u = state[i].at("hydro_u");
-    TORCH_CHECK(u.scalar_type() == torch::kFloat32 && u.size(0) == ICY + 2);
+    TORCH_CHECK(u.scalar_type() ==
+                    block->policy.storage(Quantity::kHydroState) &&
+                u.size(0) == ICY + 2);
     if (volumes)
       u = block->pcoord->cell_volume().unsqueeze(0);
-    else if (tracer)
+    else if (tracers)
       u = torch::cat({u, state[i].at("scalar_s")}, 0);
     dst.copy_(u.index(block->part({0, 0, 0}, PartOptions().exterior(false))));
   }
@@ -268,8 +297,11 @@ void check_panel_exchange(Mesh mesh, MeshVariables const &state,
     auto tracer = pulse[ICY + 2];
     TORCH_CHECK(tracer[5][5][7][4].item<double>() > 0.);
     auto integral = tracer * gather(mesh, state, true)[0];
+    double tol = state.front().at("hydro_u").scalar_type() == torch::kFloat32
+                     ? 2.e-5
+                     : 2.e-13;
     TORCH_CHECK(integral.sum().abs().item<double>() <
-                2.e-5 * integral.abs().sum().item<double>());
+                tol * integral.abs().sum().item<double>());
   }
 }
 
@@ -280,6 +312,23 @@ Step advance(Mesh mesh) {
   TORCH_CHECK(dt > 0. && std::isfinite(dt));
   TORCH_CHECK(mesh->blocks.front()->pintg->stages.size() == 3);
   mesh->forward(state, dt, 0);
+  if (mesh->blocks.front()->pscalar->nvar() &&
+      mesh->blocks.front()->get_layout()->options->is_cubed_sphere()) {
+    // Refill the horizontal ghosts with a separate scalar-only exchange.
+    // Exclude the radial wall ghosts, where boundary conditions also act.
+    MeshVariables separate(state.size());
+    for (size_t i = 0; i < state.size(); ++i)
+      separate[i]["scalar_s"] = state[i].at("scalar_s").clone();
+    mesh->exchange_ghost_zones(separate, kScalar);
+    auto co = mesh->blocks.front()->pcoord->options;
+    for (size_t i = 0; i < state.size(); ++i) {
+      auto physical = [&](Variables const &v) {
+        return v.at("scalar_s").narrow(3, co->nghost(), co->nx1());
+      };
+      TORCH_CHECK(torch::equal(physical(state[i]), physical(separate[i])),
+                  "conserved tracer ghosts differ from scalar exchange");
+    }
+  }
   auto first = gather(mesh, state, false);
   for (int s = 1; s < 3; ++s) mesh->forward(state, dt, s);
   TORCH_CHECK(mesh->check_redo(state) == 0, "unexpected RK3 retry");
@@ -355,6 +404,10 @@ void budgets(Mesh mesh, torch::Tensor delta, torch::Tensor const &vol) {
     double scale = integral.abs().sum().item<double>();
     double err = std::abs(integral.sum().item<double>());
     double limit = factor * std::numeric_limits<float>::epsilon();
+    // In FP64 the total-state run subtracts two large energies to
+    // isolate a small transfer. Both limits resolve FP32 round-off.
+    if (!b->phydro->fp32())
+      limit = b->phydro->options->perturbation() ? 2.e-12 : 2.e-10;
     TORCH_CHECK(scale > 0. && err < limit * scale, name,
                 " relative exchange residual ", err / scale, " limit ", limit);
   };
@@ -365,22 +418,41 @@ void budgets(Mesh mesh, torch::Tensor delta, torch::Tensor const &vol) {
   check(water, "water", 32.);
   check(delta[IPR] + pe, "gas plus potential energy",
         b->phydro->picorr ? 4. : 1.);
+  if (co->type() == "spherical-polar") {
+    // The local momentum bases vary with angle. Integrate the correction
+    // in a common Cartesian frame, independently of the filter transforms.
+    auto theta =
+        b->pcoord->x2v.narrow(0, co->nghost(), co->nx2()).view({1, -1, 1});
+    auto phi =
+        b->pcoord->x3v.narrow(0, co->nghost(), co->nx3()).view({-1, 1, 1});
+    auto radial = delta[IVX] * theta.sin() + delta[IVY] * theta.cos();
+    check(radial * phi.cos() - delta[IVZ] * phi.sin(), "x momentum", 16.);
+    check(radial * phi.sin() + delta[IVZ] * phi.cos(), "y momentum", 16.);
+    check(delta[IVX] * theta.cos() - delta[IVY] * theta.sin(), "z momentum",
+          16.);
+  }
 }
 
-void compare(Step const &a, Step const &b) {
+void compare(Case const &c, Step const &a, Step const &b) {
+  // Sphere comparisons retain the same panel tiling and stencil order.
+  double tolerance = c.precision == "float32" ? 3.e-5 : 3.e-12;
+  if (c.grid == Grid::sphere) tolerance = 0.;
   TORCH_CHECK(torch::equal(a.volume, b.volume), "partition changed volumes");
   for (auto const &pair :
        {std::pair{a.first, b.first}, std::pair{a.final, b.final}}) {
     auto scale = pair.first.flatten(1).abs().amax(1);
     auto err = (pair.first - pair.second).flatten(1).abs().amax(1);
-    TORCH_CHECK((err <= 3.e-5 * scale).all().item<bool>(),
+    TORCH_CHECK((err <= tolerance * scale).all().item<bool>(),
                 "partition changed state, row errors ", err, " scales ", scale);
   }
 }
 
-void test(Case const &c, std::string const &name) {
+void test(Case const &c, std::string const &name, bool filter = true) {
   bool sphere = c.grid == Grid::sphere;
-  int nblocks = sphere ? 6 : c.grid == Grid::plane ? 2 : 4;
+  int nblocks = sphere                  ? 6
+                : c.grid == Grid::plane ? 2
+                : c.grid == Grid::cube  ? 8
+                                        : 4;
   if (name == "seam") {
     if (!sphere) return;
     auto check_seam = [](Mesh mesh) {
@@ -392,71 +464,37 @@ void test(Case const &c, std::string const &name) {
       check_panel_exchange(mesh, state, edge);
       return torch::stack({edge, panel_pulse(mesh, state, true)});
     };
-    auto split = check_seam(build(c, 6, get_world_size(), true, 1.2));
-    if (get_world_size() == 1 && c.vic) {
-      auto local =
-          check_seam(build(c, 6, 1, true, 1.2, false, false, false, true));
-      TORCH_CHECK(torch::equal(split, local),
-                  "local fallback changed the filter");
-    }
+    auto local = check_seam(build(c, 6, 1, true, 1.2));
     if (get_world_size() == 2) {
-      auto grouped = check_seam(build(c, 6, 2, true, 1.2, true, true, true));
-      auto reduced =
-          check_seam(build(c, 6, 2, true, 1.2, false, false, false, true));
-      auto batched =
-          check_seam(build(c, 6, 2, true, 1.2, true, true, true, true));
-      TORCH_CHECK(
-          torch::equal(split, reduced) && torch::equal(grouped, batched),
-          "reduced filter rounds changed edge or corner increments");
+      auto split = check_seam(build(c, 6, 2, true, 1.2));
+      TORCH_CHECK(torch::equal(local, split),
+                  "distributed filter changed edge or corner increments");
     }
   } else {
     if (name == "partition" && sphere && get_world_size() == 1) return;
-    auto local = build(c, sphere ? 6 : 1, 1, true, 1.2);
-    auto filtered = advance(local);
+    double cfl = filter ? 1.2 : .45;
+    auto local = build(c, sphere ? 6 : 1, 1, filter, cfl);
+    auto reference = advance(local);
     if (name == "conservation") {
-      auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, 1.2));
-      budgets(local, filtered.first - baseline.first, filtered.volume);
+      auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, cfl));
+      budgets(local, reference.first - baseline.first, reference.volume);
     } else {
-      auto split = advance(build(c, nblocks, get_world_size(), true, 1.2));
-      compare(filtered, split);
-      if (sphere && get_world_size() == 2) {
-        auto grouped = advance(build(c, nblocks, 2, true, 1.2, true));
-        compare(filtered, grouped);
-        auto check_schedule = [&](bool group, bool overlap, bool aggregate,
-                                  bool reduced = false) {
-          auto run = advance(build(c, nblocks, 2, true, 1.2, group, overlap,
-                                   aggregate, reduced));
-          auto const &ref = group ? grouped : split;
-          TORCH_CHECK(torch::equal(ref.first, run.first) &&
-                          torch::equal(ref.final, run.final),
-                      "panel exchange changed the RK3 update, grouped=", group,
-                      " overlap=", overlap, " aggregate=", aggregate,
-                      " reduced=", reduced);
-        };
-        check_schedule(true, true, false);
-        check_schedule(true, false, true);
-        check_schedule(true, true, true);
-        check_schedule(false, false, false, true);
-        check_schedule(true, true, true, true);
-        if (c.vic) {
-          // The contiguous assignment has eight remote edges and cannot batch.
-          check_schedule(false, false, true);
-          check_schedule(false, true, false, true);
-          check_schedule(true, false, false, true);
-          check_schedule(true, true, false, true);
-          check_schedule(true, false, true, true);
-        }
-      }
+      auto split = advance(build(c, nblocks, get_world_size(), filter, cfl));
+      compare(c, reference, split);
     }
   }
   if (!get_rank())
     std::cout << "PASS " << name << " "
               << (sphere                   ? "sphere"
+                  : c.grid == Grid::polar  ? "polar"
+                  : c.grid == Grid::cube   ? "cube"
                   : c.grid == Grid::box    ? "box"
                   : c.grid == Grid::column ? "column"
                                            : "plane")
               << " " << c.solver << " " << c.recon << " blocks=" << nblocks
-              << " ranks=" << get_world_size() << " VIC=" << c.vic << std::endl;
+              << " ranks=" << get_world_size() << " VIC=" << c.vic << " "
+              << c.precision << (c.perturbation ? " perturbation" : " total")
+              << " filter=" << filter << std::endl;
 }
 }  // namespace
 
@@ -484,4 +522,45 @@ int main(int argc, char **argv) {
   // slab cut, a Cartesian corner, and a reversed panel seam.
   for (auto grid : {Grid::plane, Grid::box, Grid::sphere})
     test({grid, "hllc", "wenoz", 9}, name);
+  // Exercise both filter stencils with FP64 data, including total states
+  // and the distributed sphere's paired rounds with passive tracers.
+  test({Grid::plane, "hllc", "wenoz", 0, "float64", false}, name);
+  test({Grid::box, "hllc", "weno5", 0, "float64"}, name);
+  test({Grid::polar, "hllc", "weno5", 0, "float64", false}, name);
+  test({Grid::sphere, "hllc", "weno5", 0, "float64", false}, name);
+  test({Grid::sphere, "lmars", "wenoz", 9, "float64"}, name);
+  if (name == "partition") {
+    // Split x1 as well as x2 and x3. The filter needs all six faces
+    // and the edges shared by pairs of faces in the same round.
+    Case cube{Grid::cube, "hllc", "weno5", 0, "float64", false};
+    test(cube, name);
+    if (get_world_size() == 2) {
+      // Test only the filter's halo at a periodic x1 cut. A full RK step
+      // with gravity would have a discontinuous potential at the wrap.
+      auto pulse = [&](int processes) {
+        auto mesh = build(cube, 8, processes, true, 1.2, true);
+        TORCH_CHECK(mesh->blocks.front()->get_layout()->options->periodic_z());
+        return panel_pulse(mesh, initial(mesh), true);
+      };
+      auto reference = pulse(1);
+      TORCH_CHECK(torch::equal(reference, pulse(2)),
+                  "periodic split column changed the filter increment");
+      // Hold the 2x2 panel subdivision fixed while moving half its blocks
+      // to a second process. Compare all fields after stage one and RK3.
+      Case sphere{Grid::sphere, "hllc", "wenoz"};
+      auto local = advance(build(sphere, 24, 1, true, 1.2));
+      auto split = advance(build(sphere, 24, 2, true, 1.2));
+      compare(sphere, local, split);
+      if (!get_rank()) std::cout << "PASS partition sphere blocks=24 ranks=2\n";
+    }
+  }
+  // Exercise the same distributed scheduling independently of filtering.
+  if (name == "partition" && get_world_size() == 2) {
+    test({Grid::polar, "hllc", "weno5", 0, "float64", false}, name, false);
+    for (auto grid : {Grid::plane, Grid::column, Grid::box, Grid::sphere}) {
+      test({grid, "hllc", "weno5"}, name, false);
+      test({grid, "hllc", "weno5", 0, "float64"}, name, false);
+      test({grid, "hllc", "weno5", 0, "float64", false}, name, false);
+    }
+  }
 }

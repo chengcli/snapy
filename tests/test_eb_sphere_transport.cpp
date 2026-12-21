@@ -87,8 +87,6 @@ struct SphereRun {
     o->block()->layout()->px(split).py(split);
     o->blocks_per_process(6 * split * split /
                           o->block()->layout()->process_world_size());
-    if (std::getenv("SNAPY_TEST_GROUP_ADJACENT_FACES"))
-      o->block()->layout()->group_adjacent_faces(true);
     if (one_layer) o->block()->coord()->global_nx1(1).nx1(1);
     return Mesh(o);
   }
@@ -393,16 +391,13 @@ TEST(SphereEmbeddedTransport, owner_graph_agrees_after_panel_subdivision) {
     ASSERT_NE(reference, nullptr);
     SphereRun split(1, false);
     if (std::stoi(world) == 2) {
-      // A disabled or ignored placement option must not pass by reproducing
-      // the reference with the original contiguous ownership twice.
-      const bool grouped = std::getenv("SNAPY_TEST_GROUP_ADJACENT_FACES");
+      // Confirm the adjacent triples independently of the canonical gather.
       constexpr int adjacent[2][3] = {{0, 1, 3}, {2, 4, 5}};
       ASSERT_EQ(split.m->blocks.size(), 3u);
       for (int i = 0; i < 3; ++i) {
         auto l = split.m->blocks[i]->get_layout();
         int proc = l->options->process_rank();
-        int panel = grouped ? adjacent[proc][i] : 3 * proc + i;
-        EXPECT_EQ(l->panel_of(l->options->rank()), panel);
+        EXPECT_EQ(l->panel_of(l->options->rank()), adjacent[proc][i]);
       }
     }
     split.advance(split.m->max_time_step(split.vars));

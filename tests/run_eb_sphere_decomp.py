@@ -1,4 +1,4 @@
-"""Compare contiguous and grouped two-process sphere transport with serial."""
+"""Compare two-process sphere transport with serial transport."""
 
 import os
 from pathlib import Path
@@ -37,7 +37,7 @@ def main():
         env = dict(os.environ, BACKEND="gloo", DEVICE="cpu", WORLD_SIZE="1",
                    RANK="0", LOCAL_RANK="0", MASTER_ADDR="127.0.0.1",
                    SNAPY_SPHERE_REFERENCE=str(Path(directory) / "reference.pt"))
-        for key in ("PROCESS_RANK", "PROCESS_WORLD_SIZE", "SNAPY_TEST_GROUP_ADJACENT_FACES"):
+        for key in ("PROCESS_RANK", "PROCESS_WORLD_SIZE"):
             env.pop(key, None)
         for _, interface in socket.if_nameindex():
             if interface in ("lo", "lo0"):
@@ -45,7 +45,6 @@ def main():
                 break
         subprocess.run(command, env=env, check=True)
         run_pair(command, env)
-        run_pair(command, dict(env, SNAPY_TEST_GROUP_ADJACENT_FACES="1"))
 
 
 if __name__ == "__main__":

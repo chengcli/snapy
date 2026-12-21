@@ -892,56 +892,39 @@ torch::Tensor LayoutImpl::gather_x1(torch::Tensor const& piece) {
   return column;
 }
 
-// The coalescing window belongs to the process group. Hold the same lock
-// as send_to_block and recv_from_block through the posts only. UCX can
-// synchronize the panel's stream once for both pairs of requests. Each
-// panel submits its own batch and retains the individual edge tags.
-void Exchange::grouped_acoustic_exchange(
-    std::vector<SeamSide>& sides, std::function<void()> const& interior) const {
+// A seam can be one-way (a flux owner sends and its peer only receives).
+// Submit every remote side of the block in one group, retaining the distinct
+// block and side tags. Do not hold the process lock during work or waits.
+void Exchange::post_remote(std::vector<SeamSide*>& remote, int tag,
+                           std::vector<CommWorkPtr>& pending) const {
   auto layout = pmb_->get_layout();
-  auto opts = layout->options;
+  TORCH_CHECK(layout->has_process_group(),
+              "[Exchange:seam] a remote block requires a process group");
   auto& comm = *layout->comm;
-  for (auto& s : sides) {
-    if (layout->is_local_block(s.peer))
-      layout->post_to_local_block(s.peer, s.send,
-                                  kTagAcousticSides + s.peer_side);
-    else
-      s.recv = torch::empty_like(s.send);
-  }
-  std::vector<CommWorkPtr> pending;
-  {
-    int me = opts->local_block_index(opts->rank());
-    int bpp = opts->blocks_per_process();
-    std::lock_guard<std::mutex> lock(g_process_comm_mutex);
-    bool grouped = comm.supports_coalescing();
-    if (grouped) comm.start_coalescing();
-    for (auto& s : sides) {
-      if (layout->is_local_block(s.peer)) continue;
-      int peer = opts->local_block_index(s.peer);
-      int send = kTagAcousticSides + s.peer_side + (me * bpp + peer) * 0x10000;
-      int recv = kTagAcousticSides + s.side + (peer * bpp + me) * 0x10000;
-      std::vector<torch::Tensor> sends{s.send}, recvs{s.recv};
-      exchange_each_var(comm, sends, recvs, opts->owner_process_rank(s.peer),
-                        send, recv, pending);
+  auto opts = layout->options;
+  int bpp = std::max(1, opts->blocks_per_process());
+  TORCH_CHECK(bpp <= 16, "[Exchange:seam] at most 16 blocks per process");
+  int me = opts->local_block_index(opts->rank());
+  std::lock_guard<std::mutex> lock(g_process_comm_mutex);
+  bool grouped = comm.supports_coalescing();
+  if (grouped) comm.start_coalescing();
+  for (auto* s : remote) {
+    int peer = opts->local_block_index(s->peer);
+    int proc = opts->owner_process_rank(s->peer);
+    if (s->send.defined()) {
+      std::vector<torch::Tensor> buf{s->send};
+      int id = tag + s->peer_side + (me * bpp + peer) * 0x10000;
+      if (auto w = comm.send(buf, proc, id)) pending.push_back(w);
     }
-    if (grouped) {
-      if (auto work = comm.end_coalescing()) pending.push_back(work);
+    if (s->take) {
+      std::vector<torch::Tensor> buf{s->recv};
+      int id = tag + s->side + (peer * bpp + me) * 0x10000;
+      if (auto w = comm.recv(buf, proc, id)) pending.push_back(w);
     }
   }
-  auto finish = [&]() {
-    for (auto& work : pending) work->wait();
-  };
-  try {
-    if (interior) interior();
-    for (auto& s : sides)
-      if (layout->is_local_block(s.peer))
-        s.recv =
-            layout->take_from_local_block(s.peer, kTagAcousticSides + s.side);
-  } catch (...) {
-    finish();
-    throw;
+  if (grouped) {
+    if (auto w = comm.end_coalescing()) pending.push_back(w);
   }
-  finish();
 }
 
 CommWorkPtr LayoutImpl::send_to_block(std::vector<torch::Tensor>& tensors,
@@ -1072,14 +1055,6 @@ torch::Tensor LayoutImpl::take_from_local_block(int block_rank, int tag) {
 }
 
 void LayoutImpl::_init_process_group() {
-  if (options->group_adjacent_faces()) {
-    TORCH_CHECK(options->is_cubed_sphere() && options->px() == 1 &&
-                    options->py() == 1 && options->pz() == 1 &&
-                    options->process_world_size() == 2 &&
-                    options->blocks_per_process() == 3,
-                "group_adjacent_faces requires a cubed sphere with one block "
-                "per face, two processes and three blocks per process");
-  }
   if (!use_process_group()) return;
   comm = ProcessGroupContext::create(options);
 }

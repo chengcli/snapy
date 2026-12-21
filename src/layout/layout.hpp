@@ -69,7 +69,7 @@ struct LayoutOptionsImpl {
   // group meet at a cube vertex. The same swap maps process-major slots
   // to global block ranks and back. Physical face IDs never change.
   int placement_rank(int rank) const {
-    if (!group_adjacent_faces()) return rank;
+    if (!groups_adjacent_faces()) return rank;
     return rank == 2 ? 3 : rank == 3 ? 2 : rank;
   }
 
@@ -90,8 +90,7 @@ struct LayoutOptionsImpl {
   int process_root_rank() const { return owner_process_rank(root_rank()); }
 
   // the rows of src/options/layout.yaml: type, px, py, pz,
-  // blocks_per_process, verbose, group_adjacent_faces, overlap_panel_exchange,
-  // aggregate_panel_messages, reduce_filter_rounds, backend, device
+  // blocks_per_process, verbose, backend, device
 #include <snap_options/layout_members.inc>
 
  public:
@@ -103,6 +102,16 @@ struct LayoutOptionsImpl {
 
   //! whether this is the six-panel cubed-sphere layout
   bool is_cubed_sphere() const { return type() == "cubed-sphere"; }
+
+  bool whole_panels() const {
+    return px() == 1 && py() == 1 && pz() == 1 && is_cubed_sphere();
+  }
+
+  //! Each process owns three mutually adjacent faces on a two-way split.
+  bool groups_adjacent_faces() const {
+    return process_world_size() == 2 && blocks_per_process() == 3 &&
+           whole_panels();
+  }
 
   //! periodicity in X
   ADD_ARG(bool, periodic_x) = false;
@@ -227,22 +236,8 @@ class LayoutImpl {
   }
 
   // An unsplit panel has no x1 relay or intra-panel halo dependency.
-  bool can_overlap_panels() const {
-    return options->overlap_panel_exchange() && has_process_group() &&
-           options->is_cubed_sphere() && options->px() == 1 &&
-           options->py() == 1 && options->pz() == 1;
-  }
-
-  // _init_process_group validates the two triples of whole panels.
-  bool can_aggregate_panels() const {
-    return options->aggregate_panel_messages() &&
-           options->group_adjacent_faces() && has_process_group();
-  }
-
-  bool can_reduce_filter_rounds() const {
-    return options->reduce_filter_rounds() && has_process_group() &&
-           options->is_cubed_sphere() && options->px() == 1 &&
-           options->py() == 1 && options->pz() == 1;
+  bool has_distributed_panels() const {
+    return has_process_group() && options->whole_panels();
   }
 
   virtual ~LayoutImpl();

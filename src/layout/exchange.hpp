@@ -3,6 +3,7 @@
 // C/C++
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -12,6 +13,7 @@
 namespace snap {
 
 class MeshBlockImpl;
+class CommWork;
 
 //! what a block face is (V3 S step (2); S.rst rev 2.4 section 3.1): one
 //! value per face, answered in one place
@@ -47,7 +49,7 @@ enum ExchangeTag : int {
   kTagDiffusionSeam = 0x7760,  // diffusion cubed sphere: row 18 face slabs
 
   kTagAcousticColumn = 0x7770,  // pressure increments across x1 seams
-  kTagAcousticSides = 0x7774,   // x2 and x3, including panel joins
+  kTagAcousticSides = 0x7780,   // x2, x3 and their four corners
   kTagAcousticMass = 0x7778,    // density for corrected potential energy
 };
 
@@ -90,10 +92,11 @@ class Exchange {
   //! {from below, from above}; undefined where there is no peer. The up
   //! message carries tag, the down message tag + 1. A same-process peer goes
   //! through a board, a remote one through the process group. process_only:
-  //! only seams to another process exchange.
+  //! only seams to another process exchange. Independent reconstruction
+  //! can run after the posts and before either neighbour is consumed.
   std::pair<torch::Tensor, torch::Tensor> x1_seam_slab(
       torch::Tensor const& lower, torch::Tensor const& upper, int tag,
-      bool process_only) const;
+      bool process_only, std::function<void()> const& independent = {}) const;
 
   //! the x2/x3 face slabs (S step M6, S.rst row M6; row 18 and any face-slab
   //! row): a raw copy across both faces of direction dim (2: x2, 3: x3),
@@ -149,11 +152,6 @@ class Exchange {
   void seam_exchange(std::vector<SeamSide>& sides, int tag,
                      std::function<void()> const& independent = {}) const;
 
-  //! Eager acoustic filter on two grouped triples of whole panels. Batch
-  //! each panel's remote sends and receives in one backend submission.
-  void grouped_acoustic_exchange(std::vector<SeamSide>& sides,
-                                 std::function<void()> const& interior) const;
-
   //! the x1 reference anchor relay down the column (row 6): the running
   //! face value from the block above; undefined when the column is not
   //! split or this block is its top
@@ -162,6 +160,8 @@ class Exchange {
   void pack_anchor(torch::Tensor const& face, int tag) const;
 
  private:
+  void post_remote(std::vector<SeamSide*>& remote, int tag,
+                   std::vector<std::shared_ptr<CommWork>>& pending) const;
   MeshBlockImpl const* pmb_;
 };
 

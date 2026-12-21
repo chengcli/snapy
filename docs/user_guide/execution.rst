@@ -27,8 +27,9 @@ The two key names are provisional until the V3 naming is confirmed.
   first launch, and the error lists the reasons.
 - A ``Mesh`` can capture multiple blocks, including cubed-sphere panels.
   With ``dynamics.acoustic-filter`` enabled, graph capture supports a
-  cubed sphere with all panels in one process on one GPU. Cartesian
-  and distributed filtered meshes still use eager execution. All other
+  cubed sphere with all panels in one process on one GPU, in FP32 or
+  FP64. Other filtered geometries and distributed filtered meshes use
+  eager execution. All other
   capture conditions apply, including the exclusion of passive tracers
   with the EOS limiter enabled.
 
@@ -45,7 +46,7 @@ Numerical support is the eager columns; graph support is separate.
    "kintera moist", "yes", "partly", "no (G2)", "no (G2)"
    "vertical implicit correction", "yes", "Cartesian or wide sphere solve", "yes (below)", "yes (below)"
    "cubed sphere", "yes", "yes", "yes (below)", "yes (below)"
-   "acoustic filter", "no", "yes", "no", "local cubed sphere"
+   "acoustic filter", "yes", "yes", "local cubed sphere", "local cubed sphere"
    "user TorchScript forcing", "yes", "yes", "no", "no"
    "radiation (pyharp/pydisort)", "not on the step path", "no", "no", "no"
 

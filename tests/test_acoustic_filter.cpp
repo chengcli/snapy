@@ -10,6 +10,7 @@
 
 namespace {
 using namespace snap;
+using Filter = AcousticFilter<float>;
 constexpr int nx = 13, nz = 11, pitch = nz + 6, plane = (nx + 6) * pitch;
 constexpr int rows = ICY + 2;
 constexpr float cv[] = {717.5f, 1423.f, 4186.f}, gas[] = {287.f, 462.f, 0.f};
@@ -33,7 +34,7 @@ struct Box {
   std::array<float, rows * plane> w{}, du{};
   float packet[(rows + 5) * plane]{}, change[rows * plane]{}, mass[plane]{};
 
-  AcousticFilter kernel(int count, float gdz, float a) {
+  Filter kernel(int count, float gdz, float a) {
     cells([&](int, int z, int i) {
       packet[(count + 1) * plane + i] = 1.f;
       packet[(count + 2) * plane + i] = -gdz * (z + .5f);
@@ -44,7 +45,7 @@ struct Box {
   }
 
   // Repeat the cell-centred even extension independently of the mesh code.
-  void apply(AcousticFilter &op) {
+  void apply(Filter &op) {
     auto mirror = [](int j, int n) {
       return j < 0 ? -1 - j : j >= n ? 2 * n - 1 - j : j;
     };
@@ -53,7 +54,7 @@ struct Box {
       for (int k = 0; k < op.nvar + 3 + op.ntracer; ++k)
         op.field(k, i) = op.field(k, (x + 3) * pitch + z + 3);
     }
-    for (int k = 0; k < nx * nz; ++k) op(k, AcousticFilter::transfer);
+    for (int k = 0; k < nx * nz; ++k) op(k, Filter::transfer);
     for (int k = 0; k < op.nvar * plane; ++k) du[k] += change[k];
   }
 };
@@ -72,7 +73,7 @@ double pressure(const double *u, int count) {
   return (thermal - .5 * m2 / rho) * R / C;
 }
 
-void prepare(Box &b, AcousticFilter &op, bool rest) {
+void prepare(Box &b, Filter &op, bool rest) {
   cells([&](int x, int z, int i) {
     b.w[i] = 1.2f - .025f * z;
     b.w[IPR * plane + i] = 1.e5f - 1000.f * z;
@@ -267,34 +268,63 @@ void cosine_response() {
   }
 }
 
+// Two increments whose projections round to the same FP32 value. Losing
+// the low bits in the EOS, the smooth pass or the transfer fails this test.
+void double_precision() {
+  constexpr int n = 27, i = 13;
+  constexpr double cv = 717.5, gas = 287., b = 0., eps = 0x1p-36;
+  constexpr double h = (cv + gas) * 300.;
+  double w[ICY * n]{}, du[ICY * n]{}, packet[(ICY + 3) * n]{};
+  double change[ICY * n]{}, mass[n]{}, next[n]{};
+  AcousticFilter<double> op{w,    du,   &cv,    &gas, &b, packet, change,
+                            mass, next, packet, 3,    3,  3,      0,
+                            ICY,  3,    9,      n,    1.};
+  for (int j = 0; j < n; ++j) {
+    w[j] = 1.;
+    w[IPR * n + j] = 300. * gas;
+    du[IPR * n + j] = h * (j == i + 1 ? 1. + eps : 1.);
+    op.field(ICY + 1, j) = 1.;
+    op.prepare(j);
+  }
+  check("double projection", op.field(IDN, i + 1) - op.field(IDN, i), eps, 0.);
+  op.accumulate(i);
+  check("double smoothing", next[i] - 2., eps * 9. / 64., 0.);
+  op.exchange(i);
+  check("double transfer", mass[i], eps * .9 * 9. / 64., 1.e-26);
+  check("double energy", change[IPR * n + i], mass[i] * h, 1.e-21);
+}
+
 // The incoming halo is only required by the one-cell perimeter. Every
 // column, including a corner and the 3x3 panel's single interior column,
 // must be visited exactly once in the two launches.
 void panel_regions() {
   for (int width : {3, 4, 13, 48})
-    for (int height : {3, 5, 16, 48}) {
-      AcousticFilter op{};
-      op.nx = width;
-      op.ny = height;
-      op.nz = nz;
-      op.ng = 3;
-      op.pitch = pitch;
-      op.layer = (width + 6) * pitch;
-      std::vector<int> visits((height + 6) * op.layer);
-      for (auto region : {AcousticFilter::interior, AcousticFilter::boundary}) {
-        op.region = region;
-        for (int k = 0; k < op.count(); ++k) {
-          int i = op.index(k);
-          int x = i % op.layer / pitch - 3, y = i / op.layer - 3;
-          bool inner = x > 0 && x < width - 1 && y > 0 && y < height - 1;
-          check("interior", inner, region == AcousticFilter::interior, 0.);
-          ++visits.at(i);
+    for (int height : {3, 5, 16, 48})
+      for (bool split : {false, true}) {
+        Filter op{};
+        op.split_column = split;
+        op.nx = width;
+        op.ny = height;
+        op.nz = nz;
+        op.ng = 3;
+        op.pitch = pitch;
+        op.layer = (width + 6) * pitch;
+        std::vector<int> visits((height + 6) * op.layer);
+        for (auto region : {Filter::interior, Filter::boundary}) {
+          op.region = region;
+          for (int k = 0; k < op.count(); ++k) {
+            int i = op.index(k);
+            int x = i % op.layer / pitch - 3, y = i / op.layer - 3;
+            bool inner = x > 0 && x < width - 1 && y > 0 && y < height - 1;
+            if (split) inner = inner && i % pitch > 3 && i % pitch < nz + 2;
+            check("interior", inner, region == Filter::interior, 0.);
+            ++visits.at(i);
+          }
         }
+        op.region = Filter::whole;
+        for (int k = 0; k < op.count(); ++k)
+          check("panel coverage", visits.at(op.index(k)), 1., 0.);
       }
-      op.region = AcousticFilter::whole;
-      for (int k = 0; k < op.count(); ++k)
-        check("panel coverage", visits.at(op.index(k)), 1., 0.);
-    }
 }
 
 void dry_and_moist(void (*test)(int, bool)) {
@@ -311,7 +341,11 @@ int main(int argc, char **argv) {
     void (*run)();
   };
   const Case cases[] = {
-      {"jacobian", [] { dry_and_moist(jacobian); }},
+      {"jacobian",
+       [] {
+         dry_and_moist(jacobian);
+         double_precision();
+       }},
       {"conservation", [] { dry_and_moist(conservation); }},
       {"cloud_edge", cloud_edge},
       {"tracer_pair", tracer_pair},
