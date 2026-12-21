@@ -24,6 +24,8 @@ def run(device, precision, filtered, chemistry, *, perturbation=True, cast=False
             "mass-fractions": {"H2O": [0.01], "NH3": [0.001]},
         }
     cfg["integration"]["execution"] = "eager"
+    if cast:
+        cfg["scalar"] = {"names": ["uniform"]}
     with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
         yaml.safe_dump(cfg, f)
         f.flush()
@@ -41,15 +43,22 @@ def run(device, precision, filtered, chemistry, *, perturbation=True, cast=False
     else:
         block.to(torch.device(device))
     initial = fill(block)
+    if cast:
+        # External initial conditions can have a different dtype from
+        # the block buffers, including the passive tracer mixing ratio.
+        initial = {key: value.float() for key, value in initial.items()}
     # VIC leaves the filter horizontal. Give it a pressure variation across x2.
     initial["hydro_w"][kIPR, :, 5, :] *= 1.001
     state, _ = block.initialize(initial)
+    fields = ("hydro_w", "hydro_u", "scalar_r", "scalar_s") if cast else ("hydro_w", "hydro_u")
+    for field in fields:
+        assert state[field].dtype == dtype, field
     assert len(block.intg.stages) == 3
     owned = block.part((0, 0, 0), False)
     stages = []
     for stage in range(3):
         block.forward(state, 0.1, stage)
-        for field in ("hydro_w", "hydro_u"):
+        for field in fields:
             assert state[field].dtype == dtype
             assert torch.isfinite(state[field][owned]).all()
         stages.append(state["hydro_u"][owned].clone())
