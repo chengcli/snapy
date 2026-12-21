@@ -58,6 +58,15 @@ LayoutOptions
       It works with either setting of ``overlap_panel_exchange``. Without
       grouping or an active filter, the usual exchanges remain in place.
 
+   .. method:: reduce_filter_rounds() -> bool
+               reduce_filter_rounds(value: bool) -> LayoutOptions
+
+      Use two horizontal halo exchanges per RK3 stage for the acoustic
+      filter. The default is false. Set the same value on every rank.
+      Requires eager execution and distributed whole cubed-sphere panels.
+      The option works independently of face grouping, communication
+      overlap and request batching. Other layouts keep the usual schedule.
+
 SlabLayout
 ~~~~~~~~~~
 

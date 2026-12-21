@@ -239,6 +239,16 @@ class LayoutOptions:
         ...
 
     @overload
+    def reduce_filter_rounds(self) -> bool:
+        """Whether to request two filter halo exchanges per stage."""
+        ...
+
+    @overload
+    def reduce_filter_rounds(self, value: bool) -> "LayoutOptions":
+        """Use two exchanges for eager filtering on distributed whole panels."""
+        ...
+
+    @overload
     def device_id(self) -> int:
         """Get explicit device id."""
         ...

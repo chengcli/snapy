@@ -21,5 +21,6 @@ options:
   - {name: group_adjacent_faces, key: group_adjacent_faces, type: bool, default: false, doc: "Group whole cubed-sphere faces 0,1,3 and 2,4,5 on two processes with three blocks each."}
   - {name: overlap_panel_exchange, key: overlap_panel_exchange, type: bool, default: false, doc: "Overlap distributed cubed-sphere seam exchanges with independent work on whole panels in FP32 perturbation mode."}
   - {name: aggregate_panel_messages, key: aggregate_panel_messages, type: bool, default: false, doc: "Send compact acoustic filter strips and batch each grouped panel's remote requests on two ranks."}
+  - {name: reduce_filter_rounds, key: reduce_filter_rounds, type: bool, default: false, doc: "Use two acoustic filter halo exchanges per stage on distributed whole cubed-sphere panels in eager mode."}
   - {name: backend, type: string, default: {cpp: default_backend()}, env: BACKEND, doc: "Process-group backend: BACKEND, else default_backend() (ucx on Linux with UCX, else gloo)."}
   - {name: device, type: string, default: cpu, env: DEVICE, env_default: cpu, doc: "Device; DEVICE sets it, cpu when unset."}

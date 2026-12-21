@@ -30,7 +30,8 @@ struct Case {
 };
 
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl,
-           bool grouped = false, bool overlap = false, bool aggregate = false) {
+           bool grouped = false, bool overlap = false, bool aggregate = false,
+           bool reduced = false) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -102,6 +103,7 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
   if (grouped) cfg["distribute"]["group_adjacent_faces"] = true;
   if (overlap) cfg["distribute"]["overlap_panel_exchange"] = true;
   if (aggregate) cfg["distribute"]["aggregate_panel_messages"] = true;
+  if (reduced) cfg["distribute"]["reduce_filter_rounds"] = true;
 
   char path[] = "/tmp/snapy-acoustic-XXXXXX";
   int fd = mkstemp(path);
@@ -125,6 +127,9 @@ bounds: {x1min: 4096., x1max: 4896., x2min_pi: -0.25, x2max_pi: 0.25,
               (overlap && c.grid == Grid::sphere && processes > 1));
   TORCH_CHECK(layout->options->aggregate_panel_messages() == aggregate);
   TORCH_CHECK(layout->can_aggregate_panels() == (aggregate && grouped));
+  TORCH_CHECK(layout->options->reduce_filter_rounds() == reduced);
+  TORCH_CHECK(layout->can_reduce_filter_rounds() ==
+              (reduced && c.grid == Grid::sphere && processes > 1));
   // Keep Gloo's session alive between configurations on the same rendezvous.
   static std::shared_ptr<ProcessGroupContext> session;
   if (processes > 1) session = layout->comm;
@@ -211,11 +216,8 @@ struct Step {
   torch::Tensor first, final, volume;
 };
 
-// A split vs local comparison alone cannot detect missing exchange on both.
-// Inject a single energy increment directly into the filter on panel 1's
-// bottom edge. It must reach panel 5's right edge with reversed along-edge
-// index (j=2 -> k=5), across processes when running on two ranks.
-void check_panel_exchange(Mesh mesh, MeshVariables const &state) {
+// Compare increments before adding them to the much larger conserved state.
+torch::Tensor panel_pulse(Mesh mesh, MeshVariables const &state, bool corners) {
   MeshVariables impulse(state.size());
   std::vector<std::future<void>> tasks;
   for (size_t i = 0; i < state.size(); ++i) {
@@ -225,7 +227,21 @@ void check_panel_exchange(Mesh mesh, MeshVariables const &state) {
       auto panel =
           block->get_layout()->panel_of(block->options->layout()->rank());
       auto du = torch::zeros_like(state[i].at("hydro_u"));
-      if (panel == 1) du[IPR][pc->kl()][pc->jl() + 2][pc->il() + 4] = 100.;
+      if (corners) {
+        // Distinct pulses on all three faces at each vertex. Exercise both
+        // radial walls and the second row inward from each horizontal edge.
+        for (int k : {pc->kl(), pc->ku()})
+          for (int j : {pc->jl(), pc->ju()}) {
+            int m = 1 + 4 * panel + 2 * (k == pc->ku()) + (j == pc->ju());
+            int dj = j == pc->jl() ? 1 : -1, dk = k == pc->kl() ? 1 : -1;
+            du[IPR][k][j][pc->il()] = 3. * m;
+            du[IPR][k][j + dj][pc->il()] = -m;
+            du[IPR][k][j][pc->iu()] = 25. - 2. * m;
+            du[IPR][k + dk][j][pc->iu()] = m;
+          }
+      } else if (panel == 1) {
+        du[IPR][pc->kl()][pc->jl() + 2][pc->il() + 4] = 100.;
+      }
       torch::Tensor ds;
       if (block->pscalar->nvar()) {
         ds = torch::zeros_like(state[i].at("scalar_s"));
@@ -237,7 +253,14 @@ void check_panel_exchange(Mesh mesh, MeshVariables const &state) {
     }));
   }
   for (auto &task : tasks) task.get();
-  auto pulse = gather(mesh, impulse, false);
+  return gather(mesh, impulse, false);
+}
+
+// A split vs local comparison alone cannot detect missing exchange on both.
+// The pulse on panel 1's bottom edge must reach panel 5's right edge with
+// reversed along-edge index (j=2 -> k=5), across processes on two ranks.
+void check_panel_exchange(Mesh mesh, MeshVariables const &state,
+                          torch::Tensor const &pulse) {
   auto edge = pulse[IPR][5].select(1, 7).abs().amax(1);
   TORCH_CHECK(edge[5].item<double>() > 0. && edge.argmax().item<int64_t>() == 5,
               "expected a reversed pulse on panel 5, found ", edge);
@@ -365,11 +388,27 @@ void test(Case const &c, std::string const &name) {
       // The first native stage populates the EOS projection coefficients.
       mesh->set_cycle(1);
       mesh->forward(state, .15, 0);
-      check_panel_exchange(mesh, state);
+      auto edge = panel_pulse(mesh, state, false);
+      check_panel_exchange(mesh, state, edge);
+      return torch::stack({edge, panel_pulse(mesh, state, true)});
     };
-    check_seam(build(c, 6, get_world_size(), true, 1.2));
-    if (get_world_size() == 2)
-      check_seam(build(c, 6, 2, true, 1.2, true, true, true));
+    auto split = check_seam(build(c, 6, get_world_size(), true, 1.2));
+    if (get_world_size() == 1 && c.vic) {
+      auto local =
+          check_seam(build(c, 6, 1, true, 1.2, false, false, false, true));
+      TORCH_CHECK(torch::equal(split, local),
+                  "local fallback changed the filter");
+    }
+    if (get_world_size() == 2) {
+      auto grouped = check_seam(build(c, 6, 2, true, 1.2, true, true, true));
+      auto reduced =
+          check_seam(build(c, 6, 2, true, 1.2, false, false, false, true));
+      auto batched =
+          check_seam(build(c, 6, 2, true, 1.2, true, true, true, true));
+      TORCH_CHECK(
+          torch::equal(split, reduced) && torch::equal(grouped, batched),
+          "reduced filter rounds changed edge or corner increments");
+    }
   } else {
     if (name == "partition" && sphere && get_world_size() == 1) return;
     auto local = build(c, sphere ? 6 : 1, 1, true, 1.2);
@@ -383,20 +422,30 @@ void test(Case const &c, std::string const &name) {
       if (sphere && get_world_size() == 2) {
         auto grouped = advance(build(c, nblocks, 2, true, 1.2, true));
         compare(filtered, grouped);
-        auto check_schedule = [&](bool group, bool overlap, bool aggregate) {
-          auto run = advance(
-              build(c, nblocks, 2, true, 1.2, group, overlap, aggregate));
+        auto check_schedule = [&](bool group, bool overlap, bool aggregate,
+                                  bool reduced = false) {
+          auto run = advance(build(c, nblocks, 2, true, 1.2, group, overlap,
+                                   aggregate, reduced));
           auto const &ref = group ? grouped : split;
           TORCH_CHECK(torch::equal(ref.first, run.first) &&
                           torch::equal(ref.final, run.final),
                       "panel exchange changed the RK3 update, grouped=", group,
-                      " overlap=", overlap, " aggregate=", aggregate);
+                      " overlap=", overlap, " aggregate=", aggregate,
+                      " reduced=", reduced);
         };
         check_schedule(true, true, false);
         check_schedule(true, false, true);
         check_schedule(true, true, true);
-        // The contiguous assignment has eight remote edges and must fall back.
-        if (c.vic) check_schedule(false, false, true);
+        check_schedule(false, false, false, true);
+        check_schedule(true, true, true, true);
+        if (c.vic) {
+          // The contiguous assignment has eight remote edges and cannot batch.
+          check_schedule(false, false, true);
+          check_schedule(false, true, false, true);
+          check_schedule(true, false, false, true);
+          check_schedule(true, true, false, true);
+          check_schedule(true, false, true, true);
+        }
       }
     }
   }

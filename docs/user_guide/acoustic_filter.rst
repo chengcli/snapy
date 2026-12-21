@@ -469,9 +469,9 @@ its CUDA graph eligibility are independent of this option.
    index** by reflection, without reversing the partner velocity. This is
    a closed correction at the boundary. The physical flux still uses the
    problem's normal boundary condition.
-#. In 3D exchange one layer of this packet and one scalar layer after each
-   of the three recurrences. All horizontal sends are posted before waiting
-   for any receives. Across a panel seam the neighboring direction may
+#. The default 3D schedule exchanges one layer of this packet and one
+   scalar layer after each recurrence. All horizontal sends are posted
+   before waiting for any receives. Across a panel seam the direction may
    switch from :math:`x_2` to :math:`x_3` and the index along the edge may
    reverse. These are direct face partners, with no interpolation at panel
    corners.
@@ -558,7 +558,7 @@ modes retain their usual schedule.
   the solver computes the vertical flux from the same stage primitives.
   The vertical reconstruction has its own scratch space and needs no
   remote column. Both exchanges finish before the horizontal flux solves.
-* In the three-dimensional acoustic filter, each smoothing pass and the
+* In the default four-round schedule, each smoothing pass and the
   final transfer need only the nearest horizontal neighbors. After
   filling the radial ghosts and posting the outgoing and incoming panel
   data, the solver evaluates the interior columns. It unpacks the halos
@@ -598,9 +598,69 @@ needs :math:`NL` values per channel instead of
 :math:`(N+2g)(L+2g)`. At C96 with 26 levels and three ghost cells this
 saves 23.5% of the filter payload. The first exchange carries all donor
 data, including any tracer ratios. The next three carry one scalar each.
-Over three RK stages each rank submits :math:`3\times4\times3=36` UCX
+With four rounds per stage, each rank submits :math:`3\times4\times3=36` UCX
 batches covering 72 sends and 72 receives. The number of messages on
 the wire and the four successive exchanges per stage stay the same.
+
+Two filter exchanges per stage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``distribute.reduce_filter_rounds`` to true on every rank to reduce the
+number of times the filter waits for neighboring panels. This option is
+off by default and applies to eager distributed runs with one whole block
+per cubed-sphere face. It works with either panel assignment and with or
+without overlap or batching. The following example enables all four
+optimizations on two ranks.
+
+.. code-block:: yaml
+
+   distribute:
+     layout: cubed-sphere
+     nb2: 1
+     nb3: 1
+     blocks_per_process: 3
+     group_adjacent_faces: true
+     overlap_panel_exchange: true
+     aggregate_panel_messages: true
+     reduce_filter_rounds: true
+
+At full strength and without donor clipping, the three smoothing
+iterations and the final transfer are
+
+.. math::
+
+   g_0=r,\qquad g_{k+1}=r+Qg_k\quad(k=0,1,2),\qquad
+   \delta r=0.9(Q-I)g_3 .
+
+Each application of :math:`Q` reaches only the next cell. With two
+layers of input, a block can reproduce its neighbor's first layer of
+output. That gives the next operation all the inputs it needs.
+
+#. **First exchange.** Send the donor data for the nearest layer, plus
+   :math:`r` and cell volume for the second layer. Save :math:`r` on the
+   owned cells and the first ghost layer. Compute :math:`g_1` on both,
+   then :math:`g_2` on owned cells.
+#. **Second exchange.** Send two layers of :math:`g_2`. Use the saved
+   :math:`r` and volumes to compute :math:`g_3` on owned cells and the
+   first ghost layer. Apply the conservative transfer on owned cells
+   only. Donor selection, tracer transport and gravity work stay unchanged.
+
+The extra smoothing follows the sending panel's coordinate order so
+FP32 additions occur in the same order on both panels. Where three
+panels meet, the neighbor beyond the end of a strip is the first ghost
+on the perpendicular edge of the receiving panel. No diagonal corner
+value is required. The radial stencil uses the same reflected or periodic
+values as the owning block. VIC omits radial terms as usual.
+
+Whole panels share the radial grid and potential at each height. The
+receiver already has that potential, so its slot can carry the second
+layer's :math:`r`. The second layer's volume adds one channel. For dry
+flow without tracers, the compact messages therefore carry
+:math:`9+2=11` values per edge cell per stage, the same total as
+:math:`8+1+1+1` in four rounds. Two grouped ranks each send 36 remote
+filter messages per RK3 step instead of 72. The two extra smoothing
+passes over the first ghost layer use existing storage within the
+three-cell halo.
 
 Linear RK3 stability and long waves
 ------------------------------------
@@ -947,6 +1007,39 @@ elapsed time in eight of nine pairs. C48 had overlapping ranges of
 2.819–2.907 s without batching and 2.755–2.836 s with batching. One
 GPU still finished first there. At C96 and C192 the two hosts delivered
 1.23× and 1.57× the throughput of one GPU.
+
+
+Two-host JW06 timings with two filter exchanges
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On dart10 and dart11, three alternating pairs per grid used the same
+binary, with face grouping, overlap and batching enabled in both runs.
+Only ``reduce_filter_rounds`` varied. The workload and timing window were
+the same as in the compact-strip experiment. Times are medians over
+41 timed steps, taking the slower rank in each trial.
+
+.. csv-table:: Wall seconds for 240 simulated seconds and speedup over one GPU
+   :header: "Grid", "One GPU", "Four rounds", "Two rounds", "Time saved", "Speedup"
+
+   C48, 2.288, 2.809, 2.564, 8.7%, 0.89×
+   C96, 6.027, 4.895, 4.720, 3.6%, 1.28×
+   C192, 21.305, 13.529, 13.499, 0.2%, 1.58×
+
+All 18 distributed trials matched the single-GPU timestep sequence and
+initial and final owned conserved fields bit for bit. All three pairs
+improved at C48 and C96. At C192 the median difference was smaller than
+the run-to-run variation, and one of the three pairs was slower.
+
+A separate C48 counting run recorded 72 outgoing filter messages per
+rank per RK3 step with four exchanges per stage and 36 with two. Both
+sent exactly 988,416 bytes of filter data per rank. The smaller grid
+benefited most from fewer synchronization points, although one GPU
+still finished first at C48.
+
+With both GPUs on dart11, the same paired experiment saved 0.4% at C48
+and 0.1% at C96. C192 took 0.1% longer. These differences were within
+the spread of the timings. The clearest benefit was on the two smaller
+grids when messages crossed the Ethernet link.
 
 
 Default cubed-sphere safeguards

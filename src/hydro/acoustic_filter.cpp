@@ -29,26 +29,60 @@ void physical_halo(Tensor f, int dim, int ng, int n, int depth, int side,
   f.narrow(dim, dst, depth).copy_(periodic ? inside : inside.flip(dim));
 }
 
+void fill_radial(const snap::MeshBlockImpl *block, Tensor f, int depth) {
+  using namespace snap;
+  auto co = block->pcoord->options;
+  Exchange ex(block);
+  auto [below, above] = ex.x1_neighbors();
+  if (below >= 0 || above >= 0)
+    ex.x1_rows({f}, depth, false, kTagAcousticColumn);
+  for (int side : {0, 1}) {
+    if ((side ? above : below) < 0)
+      physical_halo(f, 3, co->nghost(), co->nx1(), depth, side,
+                    ex.kind(side) == FaceKind::periodic);
+  }
+}
+
+// A whole panel has the same potential at every horizontal position on
+// one radial level, including ghosts. In the first message, use that slot
+// for the second layer's r and append its volume. Preserve tracer order.
+// The second message carries only two layers of the Horner iterate.
+Tensor pack_two(const AcousticFilter &op, Tensor near, Tensor far) {
+  if (near.size(0) == 1) return torch::cat({near, far});
+  int phi = op.nvar + 2;
+  std::vector<Tensor> rows{near.narrow(0, 0, phi), far.narrow(0, snap::IDN, 1)};
+  if (op.ntracer) rows.push_back(near.narrow(0, phi + 1, op.ntracer));
+  rows.push_back(far.narrow(0, op.nvar + 1, 1));
+  return torch::cat(rows);
+}
+
+void unpack_two(const AcousticFilter &op, Tensor near, Tensor far, Tensor rows) {
+  if (near.size(0) == 1) {
+    near.copy_(rows.narrow(0, 0, 1));
+    far.copy_(rows.narrow(0, 1, 1));
+    return;
+  }
+  int phi = op.nvar + 2;
+  near.narrow(0, 0, phi).copy_(rows.narrow(0, 0, phi));
+  if (op.ntracer)
+    near.narrow(0, phi + 1, op.ntracer)
+        .copy_(rows.narrow(0, phi + 1, op.ntracer));
+  far[snap::IDN].copy_(rows[phi]);
+  far[op.nvar + 1].copy_(rows[phi + 1 + op.ntracer]);
+}
+
 // Pack depth into the channel index, nearest cell first. The seam exchange
 // orders the along-edge index even when one panel's x2 joins another's x3.
 // Exchange x1 first so a 2-D diagonal crossing two block faces is available.
 void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
                 bool horizontal_only,
-                std::function<void()> const &interior = {}) {
+                std::function<void()> const &interior = {},
+                AcousticFilter *paired = nullptr) {
   using namespace snap;
   auto co = block->pcoord->options;
   int ng = co->nghost();
   Exchange ex(block);
-  if (!horizontal_only) {
-    auto [below, above] = ex.x1_neighbors();
-    if (below >= 0 || above >= 0)
-      ex.x1_rows({f}, depth, false, kTagAcousticColumn);
-    for (int side : {0, 1}) {
-      if ((side ? above : below) < 0)
-        physical_halo(f, 3, ng, co->nx1(), depth, side,
-                      ex.kind(side) == FaceKind::periodic);
-    }
-  }
+  if (!horizontal_only) fill_radial(block, f, depth);
   // An x2 edge can meet an x3 edge. Post all horizontal faces before
   // waiting for any peer, including when a panel spans several ranks.
   auto layout = block->get_layout();
@@ -58,7 +92,7 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
     auto slab = axis == 2 ? f.transpose(1, 2) : f;
     // The box stencil never offsets two axes at once. Only the owned
     // along-edge columns and radial levels have a neighbour on this face.
-    if (aggregate)
+    if (aggregate || paired)
       return slab.narrow(2, ng, axis == 2 ? co->nx3() : co->nx2())
           .narrow(3, ng, co->nx1());
     return slab;
@@ -70,6 +104,9 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
     if (n == 1) continue;
     auto slab = edge_view(axis);
     auto pack = [&](int start, bool upper) {
+      if (paired)
+        return pack_two(*paired, slab.select(1, start),
+                        slab.select(1, start + (upper ? -1 : 1)));
       auto rows = slab.narrow(1, start, depth);
       if (aggregate) return rows.squeeze(1).contiguous();
       if (upper) rows = rows.flip(1);
@@ -83,6 +120,10 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
       int edge = 2 * (axis - 2) + side;
       Exchange::SeamSide s{axis, edge, {}, {}};
       if (split && ex.resolve_seam(s, false)) {
+        if (paired) {
+          paired->peer_side[edge] = s.peer_side;
+          paired->reversed[edge] = s.reversed;
+        }
         s.send = pack(side ? ng + n - depth : ng, side).contiguous();
         sides->push_back(std::move(s));
       } else {
@@ -109,6 +150,13 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
     auto slab = edge_view(s.dim);
     int n = s.dim == 2 ? co->nx2() : co->nx3();
     bool upper = s.side % 2;
+    if (paired) {
+      int i = upper ? ng + n : ng - 1;
+      unpack_two(*paired, slab.select(1, i),
+                 slab.select(1, i + (upper ? 1 : -1)),
+                 s.reversed ? s.recv.flip(1) : s.recv);
+      continue;
+    }
     auto dst = slab.narrow(1, upper ? ng + n : ng - depth, depth);
     auto rows = (s.reversed ? s.recv.flip(1) : s.recv).view(dst.sizes());
     dst.copy_(upper || aggregate ? rows : rows.flip(1));
@@ -235,8 +283,47 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   launch(AcousticFilter::project);
   bool overlap = box && sphere && pmb->get_layout()->can_overlap_panels() &&
                  !in_capture_rehearsal() && !in_segment_capture();
-  if (!overlap) fill_halos(pmb, packet, box ? 1 : 3, horizontal_only);
-  if (box) {
+  bool paired = box && sphere &&
+                pmb->get_layout()->can_reduce_filter_rounds() &&
+                !in_capture_rehearsal() && !in_segment_capture();
+  if (!overlap && !paired)
+    fill_halos(pmb, packet, box ? 1 : 3, horizontal_only);
+  if (paired) {
+    auto field = packet.narrow(0, IDN, 1);
+    auto next = torch::zeros_like(field);
+    op.next = next.data_ptr<float>();
+    op.base = field.data_ptr<float>();
+    Exchange ex(pmb);
+    for (int side : {0, 1})
+      op.periodic[side] = ex.kind(side) == FaceKind::periodic;
+    // Recompute just the neighbour's first layer on passes one and three.
+    // The following pass then has every input and needs no horizontal post.
+    std::function<void()> interior;
+    if (overlap)
+      interior = [&]() {
+        launch(AcousticFilter::smooth, AcousticFilter::interior);
+      };
+    auto smooth_pair = [&](Tensor payload) {
+      fill_halos(pmb, payload, 1, horizontal_only, interior, &op);
+      launch(AcousticFilter::smooth,
+             overlap ? AcousticFilter::boundary : AcousticFilter::whole);
+      launch(AcousticFilter::smooth, AcousticFilter::halo);
+    };
+    auto install = [&]() {
+      field.copy_(next);
+      if (!horizontal_only) fill_radial(pmb, field, 1);
+    };
+    smooth_pair(packet);
+    // Save r0 only after the incoming edge values are present.
+    auto initial = field.clone();
+    op.base = initial.data_ptr<float>();
+    install();
+    launch(AcousticFilter::smooth);
+    field.copy_(next);
+    smooth_pair(field);
+    install();
+    launch(AcousticFilter::transfer);
+  } else if (box) {
     // Only owned entries of the fixed Horner input are read. Each pass
     // writes a separate destination, including the final transfer.
     auto field = packet.narrow(0, IDN, 1);
@@ -258,7 +345,7 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
     }
     if (overlap) overlapped(field, AcousticFilter::transfer);
   }
-  if (!overlap) launch(AcousticFilter::transfer);
+  if (!overlap && !paired) launch(AcousticFilter::transfer);
   if (nt) ds.add_(tracer_change);
   if (sphere) {
     PanelRotation().cart_to_face_rows_(change.narrow(0, IVX, 3), panel, alpha,

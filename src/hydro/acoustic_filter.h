@@ -16,13 +16,20 @@ struct AcousticFilter {
   bool horizontal_only = false;
   int ntracer = 0;
   float *ds = nullptr;
-  enum Region { whole, interior, boundary };
+  enum Region { whole, interior, boundary, halo };
   Region region = whole;
+  // Orientation of each remote panel in local L/R/B/T order.
+  unsigned char peer_side[4] = {};
+  bool reversed[4] = {}, periodic[2] = {};
 
   // The box stencil needs one horizontal neighbor on each side. The
   // interior can run while halo messages travel. Enumerate the two full
   // edge rows first, then the two side columns without their corners.
   DISPATCH_MACRO int count() const {
+    if (region == halo) return 2 * (nx + ny) * nz;
+    return owned_count();
+  }
+  DISPATCH_MACRO int owned_count() const {
     if (region == whole) return nx * ny * nz;
     int inner = (nx - 2) * (ny - 2);
     return (region == interior ? inner : nx * ny - inner) * nz;
@@ -96,20 +103,50 @@ struct AcousticFilter {
     return vi <= vj ? 1.f : vj / vi;
   }
 
-  // Form (I + Q + Q^2 + Q^3)r by Horner's rule, one halo per pass.
+  // Form (I + Q + Q^2 + Q^3)r by Horner's rule.
   // The final conservative transfer supplies (Q - I).
   static constexpr float mu = 9.f / 64;
   DISPATCH_MACRO int adjacent(int i, int d) const {
     int stride = d < 2 ? 1 : d < 4 ? pitch : layer;
     return i + (d % 2 == 0 ? -stride : stride);
   }
-  DISPATCH_MACRO void accumulate(int i) const {
+  DISPATCH_MACRO void accumulate(int i, const int *neighbors = nullptr) const {
     float sum = 0.f;
     for (int d = horizontal_only ? 2 : 0; d < 6; ++d) {
-      int j = adjacent(i, d);
+      int j = neighbors ? neighbors[d] : adjacent(i, d);
       sum += fraction(i, j) * (field(IDN, j) - field(IDN, i));
     }
     next[i] = base[i] + (field(IDN, i) + mu * sum);
+  }
+
+  // Repeat the peer's smoothing at its first owned column. All indices
+  // here refer to our own packet, already reversed into local edge order.
+  DISPATCH_MACRO void smooth_halo(int k) const {
+    int col = k / nz, z = k % nz;
+    bool x2 = col < 2 * ny;
+    int n = x2 ? ny : nx;
+    int side = x2 ? col / n : 2 + (col - 2 * ny) / n;
+    int t = (x2 ? col : col - 2 * ny) % n;
+    int tangent = x2 ? layer : pitch;
+    int normal = x2 ? pitch : layer;
+    int out = (side & 1) ? normal : -normal;
+    int a = ng * (layer + pitch + 1) + t * tangent + z;
+    if (side & 1) a += ((x2 ? nx : ny) - 1) * normal;
+    int i = a + out;
+    int peer = peer_side[side];
+    int neighbors[6];
+    neighbors[0] = z > 0 ? i - 1 : i + (periodic[0] ? nz - 1 : 0);
+    neighbors[1] = z + 1 < nz ? i + 1 : i - (periodic[1] ? nz - 1 : 0);
+    // Preserve the peer's x2-, x2+, x3-, x3+ summation order. Across
+    // the shared edge it sees our anchor a; inward it sees layer two.
+    neighbors[2 + peer] = a;
+    neighbors[2 + (peer ^ 1)] = i + out;
+    int along = peer < 2 ? 4 : 2;
+    // At a cube vertex the next cell belongs to the third panel. It is
+    // the first ghost across our perpendicular edge, never a diagonal.
+    neighbors[along + reversed[side]] = (t == 0 ? a : i) - tangent;
+    neighbors[along + !reversed[side]] = (t + 1 == n ? a : i) + tangent;
+    accumulate(i, neighbors);
   }
 
   // Select a common donor after taking the weight's sign. The absolute
@@ -175,7 +212,7 @@ struct AcousticFilter {
     }
   }
 
-  DISPATCH_MACRO void operator()(int k, Pass pass) const {
+  DISPATCH_MACRO void apply_owned(int k, Pass pass) const {
     int i = index(k);
     if (pass == project)
       prepare(i);
@@ -183,6 +220,13 @@ struct AcousticFilter {
       accumulate(i);
     else
       exchange(i);
+  }
+
+  DISPATCH_MACRO void operator()(int k, Pass pass) const {
+    if (region == halo)
+      smooth_halo(k);
+    else
+      apply_owned(k, pass);
   }
 };
 }  // namespace snap
