@@ -541,11 +541,11 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
       // and clamps per cell. Clamp the upcast departure at -rho_ref so that
       // total is exactly zero, and cast the increment back to the stored dtype
       auto rho_ref_i = rho_ref.index(sub);
-      auto drho64 = torch::maximum(drho.index(sub).to(torch::kFloat64),
-                                   -rho_ref_i);
+      auto drho64 =
+          torch::maximum(drho.index(sub).to(torch::kFloat64), -rho_ref_i);
       auto inc = pthermo
-                     ->forward_increments(rho_ref_i, e_ref.index(sub3),
-                                          drho64, de.index(sub3))
+                     ->forward_increments(rho_ref_i, e_ref.index(sub3), drho64,
+                                          de.index(sub3))
                      .to(hydro_u.scalar_type());
       // R2-5: an FP32 vapour and its condensate: conserve the stored pair;
       // any other two species rows keep the plain write-back
