@@ -31,6 +31,18 @@ struct Case {
   bool perturbation = true;
 };
 
+std::ostream &operator<<(std::ostream &out, Case const &c) {
+  auto grid = c.grid == Grid::sphere   ? "sphere"
+              : c.grid == Grid::polar  ? "polar"
+              : c.grid == Grid::cube   ? "cube"
+              : c.grid == Grid::box    ? "box"
+              : c.grid == Grid::column ? "column"
+                                       : "plane";
+  return out << grid << " " << c.solver << " " << c.recon << " VIC=" << c.vic
+             << " " << c.precision
+             << (c.perturbation ? " perturbation" : " total");
+}
+
 Mesh build(Case const &c, int blocks, int processes, bool filter, double cfl,
            bool periodic_column = false) {
   auto cfg = YAML::Load(R"(
@@ -349,12 +361,12 @@ torch::Tensor first_stage(Case const &c, bool filter, double cfl,
 void bypass_3d() {
   Case box{Grid::box, "hllc", "wenoz"};
   // A strict subthreshold step catches deletion of the early return.
-  // The point between .7 and .9 distinguishes box and plane thresholds.
-  for (double cfl : {.65, .7, .8, 1.2}) {
+  // Check activation just above .7, including a shift to .75.
+  for (double cfl : {.65, .7, .71, .8, 1.2}) {
     auto off = first_stage(box, false, cfl);
     auto on = first_stage(box, true, cfl);
-    TORCH_CHECK(torch::equal(off, on) == (cfl <= .7),
-                "3D bypass mismatch at CFL ", cfl);
+    TORCH_CHECK(torch::equal(off, on) == (cfl <= .7), box,
+                " 3D bypass mismatch at CFL ", cfl);
   }
 }
 
@@ -368,29 +380,30 @@ void horizontal_vic() {
       auto scale = off.abs().flatten(1).amax(1);
       if (!scheme) {
         TORCH_CHECK(error[IPR].item<double>() > .01 * scale[IPR].item<double>(),
-                    "vertical wave did not excite the explicit filter");
+                    c, " vertical wave did not excite the explicit filter");
         continue;
       }
       // The column solve can leave round-off variation across columns.
       double tolerance = 4 * std::numeric_limits<float>::epsilon();
-      TORCH_CHECK((error <= tolerance * scale).all().item<bool>(),
-                  "unexpected response to a purely vertical wave, VIC ", scheme,
+      TORCH_CHECK((error <= tolerance * scale).all().item<bool>(), c,
+                  " unexpected response to a purely vertical wave,",
                   " row errors ", error, " scales ", scale);
       // A disabled filter also preserves a vertical wave. Require a
       // response to horizontal structure with the very same solve.
       TORCH_CHECK(!torch::equal(first_stage(c, false, 1.2)[IPR],
                                 first_stage(c, true, 1.2)[IPR]),
-                  "no response to horizontal variation, VIC ", scheme);
+                  c, " no response to horizontal variation");
     }
   }
 }
 
 // The difference at stage zero isolates the conservative exchange. Volume
 // weighting matters on the sphere. Use the same discrete potential as gravity.
-void budgets(Mesh mesh, torch::Tensor delta, torch::Tensor const &vol) {
+void budgets(Case const &c, Mesh mesh, torch::Tensor delta,
+             torch::Tensor const &vol) {
   auto b = mesh->blocks.front();
   auto co = b->pcoord->options;
-  TORCH_CHECK((vol > 0.).all().item<bool>());
+  TORCH_CHECK((vol > 0.).all().item<bool>(), c, " nonpositive volume");
   int is = b->pcoord->il(), ie = b->pcoord->iu() + 1;
   auto water = delta[ICY] + delta[ICY + 1];
   auto rho = delta[IDN] + water;
@@ -408,14 +421,21 @@ void budgets(Mesh mesh, torch::Tensor delta, torch::Tensor const &vol) {
     // isolate a small transfer. Both limits resolve FP32 round-off.
     if (!b->phydro->fp32())
       limit = b->phydro->options->perturbation() ? 2.e-12 : 2.e-10;
-    TORCH_CHECK(scale > 0. && err < limit * scale, name,
+    TORCH_CHECK(scale > 0. && err < limit * scale, c, " ", name,
                 " relative exchange residual ", err / scale, " limit ", limit);
+    return err / scale;
   };
   // Differencing two rounded stage states costs more relative precision
   // for the small water transfer and the horizontally filtered VIC update.
   // The explicit energy budget must resolve both gravitational work terms.
   check(delta[IDN], "dry mass", 8.);
-  check(water, "water", 32.);
+  // This small coupled-plane transfer measured 23.5 to 47.3 FP32 eps
+  // across CPU builds, including Ubuntu CI. Keep the extra margin local.
+  bool coupled_plane = c.grid == Grid::plane && c.vic == 9 && b->phydro->fp32();
+  double water_error = check(water, "water", coupled_plane ? 128. : 32.);
+  if (coupled_plane)
+    std::cout << c << " water relative exchange residual " << water_error
+              << std::endl;
   check(delta[IPR] + pe, "gas plus potential energy",
         b->phydro->picorr ? 4. : 1.);
   if (co->type() == "spherical-polar") {
@@ -437,13 +457,15 @@ void compare(Case const &c, Step const &a, Step const &b) {
   // Sphere comparisons retain the same panel tiling and stencil order.
   double tolerance = c.precision == "float32" ? 3.e-5 : 3.e-12;
   if (c.grid == Grid::sphere) tolerance = 0.;
-  TORCH_CHECK(torch::equal(a.volume, b.volume), "partition changed volumes");
+  TORCH_CHECK(torch::equal(a.volume, b.volume), c,
+              " partition changed volumes");
   for (auto const &pair :
        {std::pair{a.first, b.first}, std::pair{a.final, b.final}}) {
     auto scale = pair.first.flatten(1).abs().amax(1);
     auto err = (pair.first - pair.second).flatten(1).abs().amax(1);
-    TORCH_CHECK((err <= tolerance * scale).all().item<bool>(),
-                "partition changed state, row errors ", err, " scales ", scale);
+    TORCH_CHECK((err <= tolerance * scale).all().item<bool>(), c,
+                " partition changed state, row errors ", err, " scales ",
+                scale);
   }
 }
 
@@ -467,8 +489,8 @@ void test(Case const &c, std::string const &name, bool filter = true) {
     auto local = check_seam(build(c, 6, 1, true, 1.2));
     if (get_world_size() == 2) {
       auto split = check_seam(build(c, 6, 2, true, 1.2));
-      TORCH_CHECK(torch::equal(local, split),
-                  "distributed filter changed edge or corner increments");
+      TORCH_CHECK(torch::equal(local, split), c,
+                  " distributed filter changed edge or corner increments");
     }
   } else {
     if (name == "partition" && sphere && get_world_size() == 1) return;
@@ -477,24 +499,16 @@ void test(Case const &c, std::string const &name, bool filter = true) {
     auto reference = advance(local);
     if (name == "conservation") {
       auto baseline = advance(build(c, sphere ? 6 : 1, 1, false, cfl));
-      budgets(local, reference.first - baseline.first, reference.volume);
+      budgets(c, local, reference.first - baseline.first, reference.volume);
     } else {
       auto split = advance(build(c, nblocks, get_world_size(), filter, cfl));
       compare(c, reference, split);
     }
   }
   if (!get_rank())
-    std::cout << "PASS " << name << " "
-              << (sphere                   ? "sphere"
-                  : c.grid == Grid::polar  ? "polar"
-                  : c.grid == Grid::cube   ? "cube"
-                  : c.grid == Grid::box    ? "box"
-                  : c.grid == Grid::column ? "column"
-                                           : "plane")
-              << " " << c.solver << " " << c.recon << " blocks=" << nblocks
-              << " ranks=" << get_world_size() << " VIC=" << c.vic << " "
-              << c.precision << (c.perturbation ? " perturbation" : " total")
-              << " filter=" << filter << std::endl;
+    std::cout << "PASS " << name << " " << c << " blocks=" << nblocks
+              << " ranks=" << get_world_size() << " filter=" << filter
+              << std::endl;
 }
 }  // namespace
 

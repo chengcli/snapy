@@ -188,11 +188,15 @@ def stage_transfer(device, *, scheme=0, diffusion=False, sedimentation=False):
 
 
 def bypass_2d(device):
-    # Bypassing the filter must leave both tracer and hydro fields unchanged.
-    for cfl in (0.8, 0.9):
+    # At fixed dt the first stage must move dry air and dye only above 0.9.
+    for cfl in (0.8, 0.9, 0.91):
         off = run(device, False, 9, True, True, cfl=cfl)
-        bypass = run(device, True, 9, True, True, cfl=cfl)
-        assert all(torch.equal(a, b) for a, b in zip(off, bypass)), cfl
+        on = run(device, True, 9, True, True, cfl=cfl)
+        if cfl <= 0.9:
+            assert all(torch.equal(a, b) for a, b in zip(off, on)), cfl
+        else:
+            assert (on[0][kIDN] - off[0][kIDN]).abs().max() > 1e-6, cfl
+            assert (on[1][1] - off[1][1]).abs().max() > 1e-7, cfl
 
 
 def tracer_walls(device, precision):

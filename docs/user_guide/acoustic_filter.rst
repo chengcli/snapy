@@ -728,6 +728,21 @@ and CFL values of :math:`C_0`, 1.2 and 1.8, the maximum spectral radius
 was one to within :math:`10^{-11}`. This separate calculation omits
 wind, explicit diffusion, particle transport and passive tracers.
 
+.. warning::
+
+   CFL 1.8 sets the filter strength. Check stability over the intended
+   integration time. In a C48 moist Jupiter test at ``e016c954`` with
+   FP32 perturbations, VIC 9, kinetics off and no settling, the team
+   observed retries within one simulated day at CFL 1.5, 1.65 and 1.8.
+   At CFL 1.35 the first day completed without a retry, but a longer
+   run showed growth from hour 16 and retried at cycle 98 (day 1.40).
+   The unfiltered CFL 0.45 control developed more slowly from day two.
+   At higher CFL a two-cell vertical oscillation grew near the bottom
+   wall. Its growth followed the horizontal Courant number in tests at
+   C32 and C48. With settling enabled, the particle limit capped the
+   step at 1048 s for both CFL 1.35 and 1.8. In the developed flow the
+   vertical advection limit can also determine the step.
+
 
 Benchmarks against main
 -----------------------
@@ -850,12 +865,18 @@ Mesh and solver verification
   the test bounds :math:`|\sum Vq|/\sum V|q|` by one FP32 epsilon
   (:math:`1.19\times10^{-7}`) in explicit runs and four with VIC. The
   explicit bound detects omission of either the pair potential difference
-  or the subcell moment correction. Dry air and water have separate
-  tolerances of eight and 32 epsilons because their increments are read
-  back from rounded states.
+  or the subcell moment correction. The FP32 dry-air limit is eight
+  epsilons. The water limit is 32 epsilons except in the coupled
+  vertical plane with VIC 9, where it is 128 epsilons
+  (:math:`1.53\times10^{-5}`). The test recovers a small water transfer
+  by subtracting rounded stage states. CPU builds gave residuals from
+  :math:`2.80\times10^{-6}` to :math:`5.64\times10^{-6}` for that case.
+  The exception leaves a factor of 2.7 above the largest measured value.
 * At fixed physical step a 3D box must match the unfiltered state
-  exactly at CFL 0.65 and 0.7, and differ at 0.8 and 1.2. Separate
-  checks use a purely vertical wave in a plane and a box. The explicit
+  exactly at CFL 0.65 and 0.7, and differ at 0.71, 0.8 and 1.2. In
+  the coupled 2D test the states must agree at 0.8 and 0.9, with a
+  measurable dry-air and dye response at 0.91. Separate checks use
+  a purely vertical wave in a plane and a box. The explicit
   filter changes the wave. With either VIC scheme the change stays within
   four FP32 epsilons of each row's maximum magnitude. A horizontally
   varying control must still respond with VIC enabled.
