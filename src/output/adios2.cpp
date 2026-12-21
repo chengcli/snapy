@@ -266,14 +266,20 @@ void order_copy_after_torch(c10::DeviceIndex device) {
   c10::cuda::CUDAGuard guard(device);
   auto stream = c10::cuda::getCurrentCUDAStream(device);
   cudaEvent_t ev;
-  if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
-      cudaEventRecord(ev, stream.stream()) != cudaSuccess ||
-      cudaStreamWaitEvent(cudaStreamLegacy, ev, 0) != cudaSuccess)
+  if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)
+    throw std::runtime_error(
+        "Output type 'adios2': cannot create the event that orders the "
+        "device copy after torch's stream: " +
+        std::string(cudaGetErrorString(cudaGetLastError())));
+  bool ordered = cudaEventRecord(ev, stream.stream()) == cudaSuccess &&
+                 cudaStreamWaitEvent(cudaStreamLegacy, ev, 0) == cudaSuccess;
+  auto err = cudaGetLastError();
+  cudaEventDestroy(ev);  // the wait keeps its own reference
+  if (!ordered)
     throw std::runtime_error(
         "Output type 'adios2': cannot order the device copy after torch's "
         "stream: " +
-        std::string(cudaGetErrorString(cudaGetLastError())));
-  cudaEventDestroy(ev);  // the wait keeps its own reference
+        std::string(cudaGetErrorString(err)));
 }
 #endif
 

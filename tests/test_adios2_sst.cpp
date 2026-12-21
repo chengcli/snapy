@@ -654,6 +654,11 @@ TEST(Adios2Sst, a_device_field_from_a_torch_stream_reaches_the_store_bitwise) {
   auto opts = OutputOptionsImpl::create();
   opts->file_type("adios2");
   opts->engine("BP5");
+  // no min/max statistics: ADIOS2 2.10 computes them on the device with
+  // thrust, whose temporary storage is freed with cudaFree, a device-wide
+  // synchronization that would order the copy by accident and hide a missing
+  // event wait
+  opts->engine_params({{"StatsLevel", "0"}});
   opts->precision("float64");
   opts->variables({"d"});
   auto dir = unique_dir("device");
