@@ -16,6 +16,11 @@ and the units/long_name of the NetCDF variables, and chunk each field as
 A stale store left at the first step's path (a crashed run) is replaced as a
 whole, so a reader sees only the new variables.
 
+The runs use the device in DEVICE (cpu when unset) and the process-group
+backend of that device: gloo on cpu, ucx on cuda (gloo carries cpu tensors
+only). On cuda without ucx (the build's USE_UCX and commux's CUDA library) the
+two-process slab case is skipped by name and the test exits 125.
+
     python tests/test_nczarr_python.py --build-dir <build> --build-type release
 
 Skips (exit 125) without NCZarr in the build, the example binaries, torchrun,
@@ -42,7 +47,21 @@ def skip(why):
     sys.exit(SKIP)
 
 
-def run_case(name, exe, torchrun, deck, edit, nproc, work, bad):
+def commux_has_cuda_support():
+    # as tests/run_exchange_backend.py: commux's CUDA library, linked to c10_cuda
+    try:
+        import commux
+    except Exception:
+        return False
+    lib = Path(commux.__file__).resolve().parent / "lib" / "libcommux_cuda.so"
+    if not lib.exists():
+        return False
+    out = subprocess.run(["readelf", "-d", str(lib)], text=True, check=False,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return out.returncode == 0 and "libc10_cuda" in out.stdout
+
+
+def run_case(name, exe, torchrun, deck, edit, nproc, work, bad, device, backend):
     import netCDF4
     import xarray as xr
     import yaml
@@ -50,6 +69,7 @@ def run_case(name, exe, torchrun, deck, edit, nproc, work, bad):
 
     cfg = yaml.safe_load((ROOT / "examples" / deck).read_text())
     edit(cfg)
+    cfg["distribute"]["backend"] = backend
     cfg["integration"].update({"nlim": 2, "tlim": 1.0e30, "ncycle_out": 1})
     cfg["output_dir"] = "."
     cfg["outputs"] = [
@@ -65,8 +85,9 @@ def run_case(name, exe, torchrun, deck, edit, nproc, work, bad):
     (stale / ".zarray").write_text("{}")
     cmd = [torchrun, "--standalone", "--no-python", f"--nproc-per-node={nproc}",
            str(exe), "case.yaml"]
-    print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=case, check=True, env=dict(os.environ, BACKEND="gloo"))
+    print(f"+ [{name}: DEVICE={device} BACKEND={backend}]", " ".join(cmd), flush=True)
+    subprocess.run(cmd, cwd=case, check=True,
+                   env=dict(os.environ, DEVICE=device, BACKEND=backend))
 
     stores = sorted(glob.glob(str(case / "case.block*.out0.*.zarr")))
     ncs = sorted(glob.glob(str(case / "case.block*.out1.*.nc")))
@@ -142,28 +163,45 @@ def main():
 
     def slab(cfg):
         cfg["distribute"].update({"layout": "slab", "nb2": 4, "nb3": 1,
-                                  "blocks_per_process": 2, "backend": "gloo"})
+                                  "blocks_per_process": 2})
 
     def wide(cfg):
         cfg["geometry"]["cells"].update({"nx1": 16, "nx2": 600})
         cfg["distribute"].update({"layout": "slab", "nb2": 1, "nb3": 1,
-                                  "blocks_per_process": 1, "backend": "gloo"})
+                                  "blocks_per_process": 1})
 
     def sphere(cfg):
-        cfg["distribute"].update({"blocks_per_process": 6, "backend": "gloo"})
+        cfg["distribute"].update({"blocks_per_process": 6})
+
+    device = os.environ.get("DEVICE", "cpu")
+    backend = "ucx" if device == "cuda" else "gloo"
+    skipped = []
+    if device == "cuda" and ("#define USE_UCX" not in cfg_h.read_text()
+                             or not commux_has_cuda_support()):
+        # the single-process cases exchange nothing between processes
+        skipped.append("slab: two processes on cuda need ucx (the build's USE_UCX "
+                       "and commux with CUDA support); gloo carries cpu tensors only")
+        backend = "gloo"
 
     work = Path(tempfile.mkdtemp(prefix="nczarr_", dir=os.environ.get("TMPDIR", "/tmp")))
     bad = []
-    run_case("slab", exes["straka"], torchrun, "straka.yaml", slab, 2, work, bad)
-    run_case("wide", exes["straka"], torchrun, "straka.yaml", wide, 1, work, bad)
+    if not skipped:
+        run_case("slab", exes["straka"], torchrun, "straka.yaml", slab, 2, work, bad,
+                 device, backend)
+    run_case("wide", exes["straka"], torchrun, "straka.yaml", wide, 1, work, bad,
+             device, backend)
     run_case("sphere", exes["shallow_splash"], torchrun, "shallow_splash_mesh6.yaml",
-             sphere, 1, work, bad)
+             sphere, 1, work, bad, device, backend)
     for b in bad[:40]:
         print("FAIL", b, flush=True)
     if bad:
         print(f"{len(bad)} failures; work dir kept: {work}", flush=True)
         sys.exit(1)
     shutil.rmtree(work, ignore_errors=True)
+    if skipped:
+        for why in skipped:
+            print("SKIP", why, flush=True)
+        sys.exit(SKIP)
     print("nczarr per-block stores OK", flush=True)
 
 
