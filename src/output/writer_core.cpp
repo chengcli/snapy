@@ -246,6 +246,17 @@ std::vector<OutputTypeSpec> const& output_type_table() {
                    return std::static_pointer_cast<OutputType>(
                        std::make_shared<GriddedWriter>(op));
                  }});
+    // the nczarr sink is the netcdf sink writing per-block Zarr v2 stores
+    t.push_back({"nczarr",
+                 true,
+                 {torch::kFloat64},
+                 {MemorySpace::Host},
+                 false,
+                 {},
+                 [](OutputOptions const& op) {
+                   return std::static_pointer_cast<OutputType>(
+                       std::make_shared<GriddedWriter>(op));
+                 }});
     // the adios2 sink takes the frame as loaded: it accepts both floating
     // dtypes and narrows to the stream precision itself, and Puts from the
     // device when its ADIOS2 has GPU support; time is always float64 in the
@@ -336,6 +347,14 @@ void check_output_keys(OutputOptionsImpl const& op) {
                 "' does not implement 'double_precision' (", where,
                 "); it is accepted on netcdf only.");
   }
+
+  // an nczarr store is written per block; a combined store is not
+  // implemented (CANOE-118), so an explicit combine: true is refused
+  TORCH_CHECK(type != "nczarr" || !op.given("combine") || !op.combine(),
+              "Output type 'nczarr' does not implement 'combine: true' (",
+              where,
+              "); it writes one store per block. Give combine: false or leave "
+              "it out.");
 
   // both keys on netcdf: accepted when they agree, refused naming both
   if (type == "netcdf" && !op.precision().empty() &&
@@ -519,6 +538,7 @@ GriddedWriter::GriddedWriter(OutputOptions const& options_,
   if (!sink_)
     sink_ = options->file_type() == "pnetcdf"  ? make_pnetcdf_sink(*options)
             : options->file_type() == "adios2" ? make_adios2_sink(*options)
+            : options->file_type() == "nczarr" ? make_nczarr_sink(*options)
                                                : make_netcdf_sink();
 }
 

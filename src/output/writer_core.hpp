@@ -228,6 +228,10 @@ void combine_netcdf_blocks_on_root(MeshBlockImpl* pmb,
                                    int file_number);
 std::shared_ptr<Sink> make_pnetcdf_sink(OutputOptionsImpl const& op);
 
+//! the nczarr sink (per-block Zarr v2 stores through netCDF-C's NCZarr), or a
+//! throw when the build has NCZARR=OFF
+std::shared_ptr<Sink> make_nczarr_sink(OutputOptionsImpl const& op);
+
 //! the adios2 sink (BP5 or SST), or a throw when the build has ADIOS2=OFF
 std::shared_ptr<Sink> make_adios2_sink(OutputOptionsImpl const& op);
 
