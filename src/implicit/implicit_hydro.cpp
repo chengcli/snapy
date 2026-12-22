@@ -22,6 +22,65 @@
 #include "implicit_hydro.hpp"
 
 namespace snap {
+#ifdef SNAP_VIC_CANCEL_COUNTERFLOW
+// The explicit vertical flux and its semi-implicit correction can move
+// nearly equal masses in opposite directions with different compositions.
+// Remove the paired transport before posting either constituent correction.
+// Inputs are in the local frame. Only inner faces of a closed column change.
+static void cancel_counterflow(torch::Tensor du, torch::Tensor mass,
+                               torch::Tensor w, torch::Tensor flux,
+                               torch::Tensor kdt, torch::Tensor volume, int lo,
+                               int n) {
+  int ns = du.size(0) - ICY;
+  auto cells = [=](torch::Tensor t) { return t.narrow(-1, lo, n); };
+  auto faces = [=](torch::Tensor t) { return t.narrow(-1, lo + 1, n - 1); };
+  auto vol = cells(volume);
+  auto f = faces(flux) * faces(kdt);
+  auto a = f.narrow(0, ICY, ns);
+  auto A = f[IDN] + a.sum(0);
+  auto B = faces(mass[IVZ]);
+  // Recover actual (clamped) VIC transfers just as in post_().
+  auto b =
+      -(cells(mass.narrow(0, ICY, ns)) * vol).narrow(-1, 0, n - 1).cumsum(-1);
+  // On opposing faces the dominant transfer keeps its composition and
+  // carries A+B. Never divide by the small residual A+B.
+  auto oppose = ((A > 0.) & (B < 0.)) | ((A < 0.) & (B > 0.));
+  auto den = torch::maximum(A.abs(), B.abs());
+  auto fix = torch::where(
+      oppose, -(a * B.abs() + b * A.abs()) / torch::where(den > 0., den, 1.),
+      0.);
+  auto change = torch::cat({-fix.sum(0, true), fix});
+  auto y = cells(w.narrow(0, ICY, ns));
+  auto held = cells(w[IDN]) * torch::cat({1. - y.sum(0, true), y});
+  held +=
+      torch::cat({cells(du.narrow(0, IDN, 1)), cells(du.narrow(0, ICY, ns))});
+
+  // Share the post-solve inventory between both exits. One factor per
+  // face preserves zero total mass change even when a trace species binds.
+  auto pad = torch::zeros_like(change.narrow(-1, 0, 1));
+  auto loss = torch::cat({change.clamp_min(0.), pad}, -1) +
+              torch::cat({pad, (-change).clamp_min(0.)}, -1);
+  constexpr double keep = 1. - 4096. * std::numeric_limits<double>::epsilon();
+  auto ratio =
+      (keep * held.clamp_min(0.) * vol / torch::where(loss > 0., loss, 1.))
+          .clamp_max(1.);
+  auto scale =
+      torch::where(change > 0., ratio.narrow(-1, 0, n - 1),
+                   torch::where(change < 0., ratio.narrow(-1, 1, n - 1), 1.));
+  change *= scale.amin(0);
+  auto delta =
+      (torch::cat({pad, change}, -1) - torch::cat({change, pad}, -1)) / vol;
+  // Keep the register, corrected increment and dry transfer consistent.
+  // Hydro restores species energy offsets after this solve. The solved
+  // sensible energy, momentum and total mass for gravity work are unchanged.
+  for (auto t : {du, mass}) {
+    cells(t[IDN]).add_(delta[0]);
+    cells(t.narrow(0, ICY, ns)).add_(delta.narrow(0, 1, ns));
+  }
+  faces(mass[IVY]).add_(change[0]);
+}
+#endif
+
 ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
                                                bool /*verbose*/) {
   auto config = YAML::LoadFile(filename);
@@ -597,6 +656,17 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     kdt = pcoord->face_area1().narrow(-1, 0, nc1).to(_mass_corr.options()) *
           post_dt;
     if (eb) kdt = torch::where(kdt > 0., kdt, 1.);
+#ifdef SNAP_VIC_CANCEL_COUNTERFLOW
+    if (partial && nx1 > 1 && du.size(0) > ICY && !eb && !phydro->anomaly() &&
+        !phydro->pdiffusion && !phydro->options->disable_flux_x1() &&
+        (!phydro->psed || !phydro->psed->settles()) &&
+        (!phydro->pmb->pscalar || !phydro->pmb->pscalar->nvar()) &&
+        phydro->options->eos()->type() == "ideal-moist" &&
+        du.scalar_type() == torch::kFloat64 && !retry.defined()) {
+      cancel_counterflow(du, _mass_corr, w, reg->total(1), kdt, volume,
+                         pcoord->il(), nx1);
+    }
+#endif
     // partial matrix: the donor-cell tangential transfers of
     // vic_tangential_momentum_column, q w_t(donor), in the local frame
     if (partial) {
