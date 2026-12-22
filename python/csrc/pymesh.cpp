@@ -215,6 +215,10 @@ reaction options, copied) to run after the last stage of every step.)doc")
           py::arg("extend_x1") = 0, py::arg("extend_x2") = 0,
           py::arg("extend_x3") = 0)
       .def("set_embedded_boundary", &snap::MeshBlockImpl::set_embedded_boundary)
+      .def("has_embedded_boundary",
+           [](snap::MeshBlockImpl const& self) {
+             return self.eb_geometry() != nullptr;
+           })
       .def(
           "initialize",
           [](snap::MeshBlockImpl& self, snap::Variables& vars) {

@@ -8,6 +8,7 @@ This guide provides detailed information on using Snapy for atmospheric dynamics
 
    configuration
    simulation
+   column_settling
    acoustic_filter
    distributed
    mixed_parallel_strategy
