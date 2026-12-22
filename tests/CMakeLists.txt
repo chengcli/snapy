@@ -753,6 +753,11 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+# R2-3 (#463): the phase step solved in FP32, one case per promise
+foreach(case refusals accuracy restart)
+  snapy_add_python_test(test_phase_precision_${case} SCRIPT test_phase_precision.py
+    ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
+endforeach()
 # #443: FP32 LMARS under dynamics.perturbation, one case per promise (admission,
 # no-cast on CUDA, Cartesian rest); nocast skips (125) without a CUDA build
 foreach(case admission nocast rest)
