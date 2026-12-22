@@ -61,7 +61,8 @@ increment exceeds the setup refusal bound. Sihe’s proposed normalized
 setup bound is $4096\,\epsilon_{64}$ (Kintera §3.4a). The
 Kintera READY gate requires exact-zero moist-reference increments
 in FP32 and FP64 on CPU and CUDA, alongside the increment test.
-The phase tolerance floor is 64 times the solve dtype’s epsilon. It is inactive under A
+The phase tolerance floor is $4096\,\epsilon_{64}$ for FP32 and FP64 solves alike
+(`kReferenceIncrementBound`, Kintera #179). It is inactive under A
 at Bryan’s unchanged `ftol: 1e-8`. Option B follows
 round 1 with Zoey’s derivation as its specification.
 
@@ -1673,9 +1674,10 @@ specification for option B. At zero trial transfer and zero
 departures, it returns the cached saturation residual $S_h$.
 The source check below explains the distinction between a
 reference-relative residual and subtracting a cached transfer.
-The phase-tolerance floor uses 64 times the solve dtype’s
-epsilon. The reference treatment, phase bounds, and energy-closure
-validation for B belong to the follow-up.
+The phase-tolerance floor is $4096\,\epsilon_{64}$ for FP32 and FP64
+solves alike (`kReferenceIncrementBound`). The reference treatment,
+phase bounds, and energy-closure validation for B belong to the
+follow-up.
 
 ##### SNAPy 3.3 Sedimentation: potential energy enters the face work once
 
