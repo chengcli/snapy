@@ -511,7 +511,7 @@ TEST(OutputKeys, storage_keys_are_refused_by_name_where_unimplemented) {
       {"engine", "zarr"},
       {"engine_params", "{level: 3}"},
   };
-  for (auto type : {"netcdf", "pnetcdf", "restart", "budget"}) {
+  for (auto type : {"netcdf", "pnetcdf", "nczarr", "restart", "budget"}) {
     for (auto const& entry : keys) {
       std::string key = entry.first, value = entry.second;
       auto msg = setup_error([&] {
@@ -529,6 +529,43 @@ TEST(OutputKeys, storage_keys_are_refused_by_name_where_unimplemented) {
   code_built->chunks({1, 2});
   auto msg = setup_error([&] { make_output_type(code_built); });
   EXPECT_NE(msg.find("does not implement 'chunks'"), std::string::npos) << msg;
+}
+
+// lane 2: an nczarr store is written per block (CANOE-118), so an explicit
+// combine: true is refused by name; combine: false or no combine key is not
+TEST(OutputKeys, nczarr_refuses_combine_true_by_name) {
+  auto msg = setup_error([] {
+    check_output_keys(*OutputOptionsImpl::from_yaml(
+        YAML::Load("{type: nczarr, combine: true}")));
+  });
+  EXPECT_NE(msg.find("Output type 'nczarr' does not implement 'combine: true'"),
+            std::string::npos)
+      << msg;
+  EXPECT_NO_THROW(check_output_keys(*OutputOptionsImpl::from_yaml(
+      YAML::Load("{type: nczarr, combine: false}"))));
+  EXPECT_NO_THROW(check_output_keys(
+      *OutputOptionsImpl::from_yaml(YAML::Load("{type: nczarr}"))));
+  msg = setup_error([] {
+    check_output_keys(*OutputOptionsImpl::from_yaml(
+        YAML::Load("{type: nczarr, double_precision: true}")));
+  });
+  EXPECT_NE(msg.find("does not implement 'double_precision'"),
+            std::string::npos)
+      << msg;
+}
+
+// a build without NCZARR refuses type: nczarr at setup and names the option;
+// a build with it hands out the sink
+TEST(OutputKeys, nczarr_needs_the_nczarr_build_option) {
+  auto op = OutputOptionsImpl::from_yaml(YAML::Load("{type: nczarr}"));
+#ifdef NCZARROUTPUT
+  EXPECT_NE(make_nczarr_sink(*op), nullptr);
+#else
+  auto msg = setup_error([&] { make_output_type(op); });
+  EXPECT_NE(msg.find("Output type 'nczarr' requires NCZARR=ON."),
+            std::string::npos)
+      << msg;
+#endif
 }
 
 TEST(OutputKeys, an_unknown_type_is_refused_by_name) {
