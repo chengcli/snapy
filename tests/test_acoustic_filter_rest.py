@@ -9,6 +9,12 @@ band:  48 x 48 x 26, a stably stratified Earth-like column, same scheme. w in
        step 300. Longer waves that grow feed this band, so w at 2.5-4 and
        4-6 cells must also stay below twice its value at step 20.
 quiet: as band, with the start noise in the 2-2.5 cell waves only, at step 318.
+thin:  12 x 12 x 26, cells 20 times wider than high, isothermal 250 K, N dt
+       about 0.2. At the largest accepted cfl, 1.7, w must not grow. At cfl 1.8
+       a wave of 3 cells along x2 and along x3 grows by 6 % per step. The
+       filter refuses that cfl, so to show that the box holds the growing wave
+       the case also takes steps of cfl 1.8 length with cfl 1.7 configured.
+       This grows faster, as the filter and the stress limit stay at 1.7.
 """
 
 import argparse
@@ -42,7 +48,7 @@ RHO = """
 0.023685003361162783 0.020086929042255154"""
 
 
-def make_mesh(n, device):
+def make_mesh(n, device, cfl=1.5, dx=DX, lz=LZ):
     os.environ.update(DEVICE=device, DEVICE_ID="0")
     sides = ("x2-inner", "x2-outer", "x3-inner", "x3-outer")
     cfg = {
@@ -59,11 +65,11 @@ def make_mesh(n, device):
             "type": "cartesian",
             "bounds": {
                 "x1min": 0.0,
-                "x1max": LZ,
+                "x1max": lz,
                 "x2min": 0.0,
-                "x2max": n * DX,
+                "x2max": n * dx,
                 "x3min": 0.0,
-                "x3max": n * DX,
+                "x3max": n * dx,
             },
             "cells": {"nx1": NZ, "nx2": n, "nx3": n, "nghost": 3},
         },
@@ -84,7 +90,7 @@ def make_mesh(n, device):
         },
         "integration": {
             "type": "rk3",
-            "cfl": 1.5,
+            "cfl": cfl,
             "implicit-scheme": 9,
             "ncycle_out": 0,
             "execution": "eager",
@@ -105,9 +111,11 @@ def wavelengths(n):
     return torch.where(k > 0, 1.0 / k.clamp_min(1e-12), 1e9)
 
 
-def run(n, steps, watch, device, column=None, only=None):
-    """rms of w at the steps in watch: total and per band"""
-    mesh = make_mesh(n, device)
+def run(
+    n, steps, watch, device, column=None, only=None, bottom=2.0e4, stretch=1.0, **box
+):
+    """rms of w at the steps in watch: total, and per band from bottom up"""
+    mesh = make_mesh(n, device, **box)
     block = mesh.blocks[0]
     z = block.module("coord").buffer("x1v").double().cpu()
     if column:
@@ -131,11 +139,11 @@ def run(n, steps, watch, device, column=None, only=None):
     w[kIPR] = p
     w[kIDN] = rho * (1.0 - dT * rho * RD / p)
     states, _ = mesh.initialize([{"hydro_w": w.to(device)}])
-    high = z[3:-3] >= 20000.0
+    high = z[3:-3] >= bottom
 
     out = {}
     for step in range(1, steps + 1):
-        dt = mesh.max_time_step(states)
+        dt = stretch * mesh.max_time_step(states)
         mesh.set_cycle(step)
         for stage in range(3):
             mesh.forward(states, dt, stage)
@@ -174,10 +182,25 @@ def band(device, steps=300, only=None):
             assert w[steps][b] < 2.0 * w[20][b], b
 
 
+def thin(device):
+    # N dt = 0.2 at cfl 1.8. The growing wave is 26 levels high.
+    dx, watch = 1800.0, (40, 100, 200)
+    box = {"cfl": 1.7, "dx": dx, "lz": NZ * dx / 20, "bottom": 0.0}
+    w = run(12, 200, watch, device, **box)
+    print(f"cfl 1.7: W(200) / W(40) = {w[200]['all'] / w[40]['all']:.3g}, limit 1")
+    assert w[200]["all"] < w[40]["all"]
+    assert w[200]["2-2.5"] < w[40]["2-2.5"]
+    w = run(12, 100, watch, device, stretch=1.8 / 1.7, **box)
+    growth = (w[100]["2-2.5"] / w[40]["2-2.5"]) ** (1 / 60) - 1
+    print(f"steps of cfl 1.8 length: 2-2.5 cells grow {100 * growth:.1f} % per step")
+    assert growth > 0.03
+
+
 CASES = {
     "rest": rest,
     "band": band,
     "quiet": lambda device: band(device, 318, "2-2.5"),
+    "thin": thin,
 }
 
 if __name__ == "__main__":

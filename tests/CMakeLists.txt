@@ -833,7 +833,7 @@ snapy_add_python_test(test_pert_tracer_walls SCRIPT test_acoustic_coupling.py
   ARGS --case tracer_walls TIMEOUT 120 LABELS "python;scalar;perturbation")
 snapy_add_python_test(test_acoustic_coupling TIMEOUT 300 LABELS "python;hydro;perturbation")
 # #470: a resting stratified column stays at rest with the filter and the vertical solve on
-foreach(case rest band quiet)
+foreach(case rest band quiet thin)
   snapy_add_python_test(test_acoustic_filter_rest_${case} SCRIPT test_acoustic_filter_rest.py
     ARGS --case ${case} TIMEOUT 900 LABELS "python;hydro;implicit")
 endforeach()
