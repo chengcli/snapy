@@ -10,9 +10,9 @@ still propagate. If the result depends on acoustic arrival times, shocks or
 small-scale symmetry, check the error against an unfiltered run.
 
 The filter is **off by default**. A configured CFL of 0.9 or less in a
-plane, or 0.7 or less in a 3D box, bypasses the correction. At 1.8 the
-correction has full strength.
-This doubles the requested acoustic step relative to a run at 0.9 for the
+plane, or 0.7 or less in a 3D box, bypasses the correction. The largest
+accepted CFL is 1.7 (see :ref:`acoustic-filter-limit`). This lengthens the
+requested acoustic step by a factor of 1.89 relative to a run at 0.9 for the
 same state. Explicit diffusion and particle transport retain their own limits.
 The linear stability limit, the number of accepted steps and elapsed
 time are separate measurements.
@@ -42,7 +42,7 @@ boundary conditions. The benchmark commands below generate complete decks.
      implicit-scheme: 0
      execution: eager
      redo: true
-     cfl: 1.8
+     cfl: 1.7
    forcing:
      const-gravity: {grav1: -9.8}
 
@@ -312,15 +312,37 @@ the conservative exchange. The ideal uniform-grid operator on :math:`r` is
 
    a(C)=\begin{cases}
       0 & 0<C\le C_0,\\
-      \dfrac{1-(C_0/C)^2}{1-(C_0/1.8)^2} & C_0<C\le1.8,
+      \dfrac{1-(C_0/C)^2}{1-(C_0/1.8)^2} & C_0<C\le1.7,
    \end{cases}
    \qquad \mathcal S=I+a(\mathcal T-I).
 
 The ramp follows the inverse square of the desired step since the wave
 frequency scales as the square root of the pressure response. A shorter
-last step or a retry retains the configured strength. The code rejects a
-configured CFL above 1.8. Reduce the CFL if retries or solution differences
-grow. Set ``acoustic-filter: false`` for an unfiltered control.
+last step or a retry retains the configured strength. The 1.8 in the ramp
+sets the strength and is not a limit. At the largest accepted CFL of 1.7 the
+strength is 0.96 in a plane and 0.98 in a box. Set ``acoustic-filter: false``
+for an unfiltered control.
+
+.. _acoustic-filter-limit:
+
+Limit on the configured CFL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The code rejects a configured CFL above 1.7. With VIC, short waves grow above
+this limit in cells much wider than they are high. In a resting column of 26
+levels with cells 20 times wider than high and :math:`N\Delta t\approx0.2`,
+where :math:`N` is the buoyancy frequency, a wave of three cells along each
+horizontal direction grows by 6% per step at 1.8 and decays at 1.7.
+
+At 1.7, no growth was found in resting columns with cells up to 50 times
+wider than high, on CPU in FP64. This is an interim limit with a small margin.
+In a linear model of cells 50 times wider than high the growth starts at a CFL
+of about 1.720, 1.2% above it. Moist columns, thinner cells and columns taken
+from real decks have not been tested. Reduce the CFL if retries or solution
+differences grow.
+
+Results at a CFL of 1.8 on this page were measured before the limit was
+lowered from 1.8 to 1.7. The current code rejects that setting.
 
 Vertical plane
 ~~~~~~~~~~~~~~
@@ -465,14 +487,14 @@ pressure. The full reduction applies through :math:`s=0.05`. The original
 stress is recovered at :math:`s\geq0.10`, on vertical faces and for
 :math:`C\leq1.2`. This empirical cap leaves a margin below the observed
 onset of alternating growth near CFL 1.32 in the C48 test. It gives
-:math:`\beta_0=0.8` at CFL 1.5 and :math:`2/3` at CFL 1.8.
+:math:`\beta_0=0.8` at CFL 1.5 and 0.71 at CFL 1.7.
 
 The filter strength and :math:`\beta_0` stay fixed across ranks, RK stages
 and retries. A shorter step due to vertical advection, settling, an output
 time or a retry reduces the impulse, but retains the same fraction of the
-velocity-jump stress. For example, with :math:`C=1.8` and an actual
+velocity-jump stress. For example, with :math:`C=1.7` and an actual
 horizontal acoustic Courant number :math:`C_h=0.9`, the low-Mach stress
-contributes :math:`\beta_0 C_h=0.6`. Configuring :math:`C=0.9` instead
+contributes :math:`\beta_0 C_h=0.64`. Configuring :math:`C=0.9` instead
 would retain the full stress at the same step. For a timestep refinement
 study, record the configured CFL and the accepted steps separately.
 Holding the CFL fixed while clipping the timestep isolates time integration
@@ -893,12 +915,12 @@ to its FP64 perturbation solver. The nonlinear FP32 benchmarks below use HLLC.
    3D, LMARS, 0.10, 0.7577, 1.9091
    3D, LMARS, 0.15, 0.7463, 1.8364
 
-At rest in 2D the ratio of the sampled ceilings is 1.88. The target
-of 1.8 uses margin relative to the unfiltered working CFL of 0.9. The
-script also samples intermediate configured CFLs along the ramp. These
-periodic estimates omit gravity, unequal spacing, panel geometry, nonlinear
-weights, clipping and phase changes. They give no universal stability bound
-for realistic meshes.
+At rest in 2D the ratio of the sampled ceilings is 1.88. The CFL of full
+strength, 1.8, uses margin relative to the unfiltered working CFL of 0.9.
+The script also samples intermediate configured CFLs along the ramp. These
+periodic estimates omit gravity, unequal spacing, panel geometry,
+nonlinear weights, clipping and phase changes. They give no universal
+stability bound for realistic meshes.
 
 With VIC, the three stage matrices differ. The script evaluates their
 RK combination directly for a dry resting fluid. It samples 389,376
@@ -911,7 +933,8 @@ filter coefficients fixed. The maximum spectral radius was one to
 within :math:`10^{-11}`. This separate calculation omits
 wind, explicit diffusion, particle transport and passive tracers.
 It also applies the filter after a single column solve and leaves out the
-second one, so its result does not cover the current stage with VIC.
+second one, so its result does not cover the current stage with VIC. With the
+second solve, thin cells do grow at 1.8 (see :ref:`acoustic-filter-limit`).
 
 Horizontal momentum regression
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -942,8 +965,8 @@ horizontal momentum component divided by the reference density, take
 over both components and the four 4-by-4 corners of each panel fell
 from 0.001269 to 0.000636 m/s in 16 steps at CFL 1.5 on CPU and CUDA.
 The original solver exceeded twice its initial RMS on step nine. The
-regression also runs 30 steps at CFL 1.8, where the RMS fell to
-0.000596 m/s on both devices. Both runs must take the
+regression also runs 30 steps at CFL 1.7, where the RMS fell to
+0.000597 m/s on CPU. Both runs must take the
 expected acoustic step, stay below twice the initial RMS throughout
 and end below the initial RMS.
 
@@ -989,7 +1012,7 @@ At CFL 1.35 the two water errors agree to the displayed precision.
 Raising the configured CFL to 1.8 saves 16 steps but increases the water
 error by 40% and the ammonia error by 35%. For moisture-sensitive runs,
 start at 1.35 and check the quantities of interest against a smaller step
-before adopting 1.8.
+before adopting a larger one.
 
 To separate the timestep from the configured filter, a second test
 advanced the timing benchmark's restart from hour 24 to hour 27. Both
@@ -1432,7 +1455,7 @@ from the checkout containing the filter.
        python docs/derivations/acoustic_cases.py --case "$c" --build build-main \
            --cfl 0.9 --output "runs/main/$c/$c.yaml"
        python docs/derivations/acoustic_cases.py --case "$c" --build build \
-           --cfl 1.8 --acoustic-filter --output "runs/filtered/$c/$c.yaml"
+           --cfl 1.7 --acoustic-filter --output "runs/filtered/$c/$c.yaml"
        python docs/derivations/compare_acoustic.py --case "$c" \
            --reference runs/main/"$c"/*.00001.nc \
            --candidate runs/filtered/"$c"/*.00001.nc
@@ -1441,8 +1464,10 @@ from the checkout containing the filter.
    python docs/derivations/check_acoustic_filter.py
    python docs/derivations/plot_acoustic_filter.py
 
-Each run writes the deck, ``run.log``, ``run.json`` and the initial and
-final snapshots together. To repeat the bypass check, run the filtered
+The filtered runs reported above used ``--cfl 1.8``, which is now rejected.
+At 1.7 these commands take about 6% more filtered steps. Each run writes the
+deck, ``run.log``, ``run.json`` and the initial and final snapshots
+together. To repeat the bypass check, run the filtered
 Straka command at ``--cfl 0.9`` in a separate folder. To repeat the short
 two-block tests add ``--blocks 2 --tlim 8`` and select ``--solver lmars``
 or ``--solver hllc`` together with ``--recon weno5`` or ``--recon wenoz``.
