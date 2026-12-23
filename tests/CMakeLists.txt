@@ -27,6 +27,17 @@ set_tests_properties(${acoustic_mesh_tests}
   PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
   ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
 
+# The filter increment itself, not just the state it is added to, must be
+# bitwise equal on one rank and two ranks. One rank repeats its own run.
+setup_test(test_acoustic_filter_increment)
+add_test(NAME test_acoustic_filter_increment_mp.${buildl}
+  COMMAND torchrun --standalone --no-python --nproc-per-node=2
+    $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
+set_tests_properties(test_acoustic_filter_increment.${buildl}
+  test_acoustic_filter_increment_mp.${buildl}
+  PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
+  ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
+
 setup_test(test_eos)
 # shallow water: the primitive limiter has no pressure or species row
 setup_test(test_shallow_water_limiter)
@@ -633,6 +644,8 @@ snapy_add_python_test(test_outflow_stale_ghosts TIMEOUT 120
 snapy_add_python_test(test_tracer_dry_convention TIMEOUT 120 LABELS "python;scalar;implicit;forcing")
 snapy_add_python_test(test_mps_matches_cpu TIMEOUT 300 LABELS "python;mps")
 set_tests_properties(test_mps_matches_cpu_python PROPERTIES SKIP_RETURN_CODE 125)
+snapy_add_python_test(test_cpu_vic_dtype SCRIPT test_mps_matches_cpu.py
+  ARGS --cpu-vic TIMEOUT 120 LABELS "python;hydro;implicit")
 snapy_add_python_test(test_eos_species_registry TIMEOUT 120 LABELS "python;eos")
 snapy_add_python_test(test_stage_forcing_dry_tracer TIMEOUT 60 LABELS "python;forcing;scalar")
 snapy_add_python_test(test_forcing_species_clip TIMEOUT 120 LABELS "python;forcing;positivity")
@@ -751,6 +764,17 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+# #443: FP32 LMARS under dynamics.perturbation, one case per promise (admission,
+# no-cast on CUDA, Cartesian rest); nocast skips (125) without a CUDA build
+foreach(case admission nocast rest)
+  snapy_add_python_test(test_lmars_fp32_${case} SCRIPT test_lmars_fp32_perturbation.py
+    ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
+endforeach()
+set_tests_properties(test_lmars_fp32_nocast_python PROPERTIES SKIP_RETURN_CODE 125)
+# R2-1: key-on tracers default to FP64 and hold their total; FP32 tracers are the opt-in
+snapy_add_python_test(test_perturbation_tracer_precision TIMEOUT 300
+                      LABELS "python;hydro;perturbation;fp32-dynamics")
+snapy_add_python_test(test_perturbation_kinetics TIMEOUT 300 LABELS "python;hydro;perturbation;eos")
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240

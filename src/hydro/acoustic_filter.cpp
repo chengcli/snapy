@@ -313,6 +313,14 @@ REGISTER_ALL_CPU_DISPATCH(call_acoustic_filter_double, &acoustic_cpu<double>);
 
 namespace snap {
 
+std::function<void(MeshBlockImpl const *, Tensor const &, Tensor const &)> &
+acoustic_filter_capture() {
+  static std::function<void(MeshBlockImpl const *, Tensor const &,
+                            Tensor const &)>
+      sink;
+  return sink;
+}
+
 void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
                                           Variables const &vars, Tensor ds) {
   auto coord = pmb->pcoord;
@@ -373,19 +381,22 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
       torch::zeros({nv + 3 + nt, co->nc3(), co->nc2(), co->nc1()}, w.options());
   Tensor tracer_change;
   if (nt) {
-    TORCH_CHECK(ds.defined() && ds.is_contiguous() &&
-                    ds.device() == w.device() && ds.dtype() == w.dtype() &&
-                    ds.sizes() == packet.narrow(0, nv + 3, nt).sizes(),
-                "acoustic-filter needs a tracer increment matching the state "
-                "precision");
+    TORCH_CHECK(
+        ds.defined() && ds.is_contiguous() && ds.device() == w.device() &&
+            (ds.dtype() == torch::kFloat32 || ds.dtype() == torch::kFloat64) &&
+            ds.sizes() == packet.narrow(0, nv + 3, nt).sizes(),
+        "acoustic-filter needs an FP32 or FP64 tracer increment "
+        "matching the state layout");
     // All transport, the vertical implicit correction and native dry
     // sources must have updated both provisional states before this ratio.
     auto dry = dry_density(vars.at("hydro_u")) + delta[IDN];
     auto held = vars.at("scalar_s") + ds;
     packet.narrow(0, nv + 3, nt).copy_(torch::where(dry > 0., held / dry, 0.));
     // Sum the small pair contributions before adding them to an increment
-    // that may already remove almost all of a donor's tracer.
-    tracer_change = torch::zeros_like(ds);
+    // that may already remove almost all of a donor's tracer. The kernel
+    // writes in the state's dtype; a wide tracer increment (R2-1) takes the
+    // change back in ds.add_ below.
+    tracer_change = torch::zeros_like(ds, w.options());
   }
   auto change = torch::zeros_like(w);
   auto mass = torch::zeros_like(w[IDN]);
@@ -499,6 +510,8 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   // All transfers stay on one height when x1 is implicit. The column
   // solver has already accounted for the vertical mass and its work.
   if (horizontal_only || !radial_exact_work()) {
+    if (auto &sink = acoustic_filter_capture(); sink)
+      sink(pmb, change, tracer_change);
     du.add_(change);
     return;
   }
@@ -513,6 +526,8 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
         Exchange(pmb).x1_rows(rows, 1, false, kTagAcousticMass);
       },
       &_pe_work)[0];
+  if (auto &sink = acoustic_filter_capture(); sink)
+    sink(pmb, change, tracer_change);
   du.add_(change);
 }
 }  // namespace snap
