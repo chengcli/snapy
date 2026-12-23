@@ -440,7 +440,11 @@ and FP64. An FP32 threshold at the FP32 epsilon would also release cells with
 a thin real cloud. The floor therefore does not cover larger FP32 residues:
 when the reference column itself holds cloud, the saturation write-back of a
 ``perturbation`` run can leave fractions near :math:`10^{-10}`, about one
-FP32 rounding step of the reference cloud.
+FP32 rounding step of the reference cloud. Nor does it cover a share just
+above :math:`\varepsilon`, in FP64 as well as FP32. If such a species is
+decreasing, it can still limit :math:`B_i` to a small part of
+:math:`\rho_i`, or to zero, and so close the cell as a donor. A share of
+:math:`5.9\times10^{-16}` has been observed to do so in FP64.
 
 Take the sign of the weight **before** selecting the donor. A positive
 :math:`M_{ij}` uses donor :math:`d=j`, a negative one uses :math:`d=i`.
