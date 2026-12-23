@@ -33,10 +33,10 @@ setup_test(test_acoustic_filter_increment)
 add_test(NAME test_acoustic_filter_increment_mp.${buildl}
   COMMAND torchrun --standalone --no-python --nproc-per-node=2
     $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
-# a rounding-size change of the initial state must stay at rounding size, with
-# dynamics.perturbation on and off (#469), and a cloud of rounding size must not
-# close its donor, on the CPU and on CUDA
-foreach(case rounding rounding_total trace_donor)
+# a rounding-size change of the initial state must stay at rounding size (#469),
+# a trace cloud must not change the pressure with dynamics.perturbation off, and
+# a cloud of rounding size must not close its donor, on the CPU and on CUDA
+foreach(case rounding trace_cloud trace_donor)
   add_test(NAME test_acoustic_filter_increment_${case}.${buildl}
     COMMAND test_acoustic_filter_increment.${buildl} --case ${case})
   add_test(NAME test_acoustic_filter_increment_${case}_cuda.${buildl}
@@ -48,7 +48,7 @@ endforeach()
 set_tests_properties(test_acoustic_filter_increment.${buildl}
   test_acoustic_filter_increment_mp.${buildl}
   test_acoustic_filter_increment_rounding.${buildl}
-  test_acoustic_filter_increment_rounding_total.${buildl}
+  test_acoustic_filter_increment_trace_cloud.${buildl}
   test_acoustic_filter_increment_trace_donor.${buildl}
   PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
   ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
