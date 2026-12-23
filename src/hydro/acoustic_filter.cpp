@@ -322,7 +322,8 @@ acoustic_filter_capture() {
 }
 
 void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
-                                          Variables const &vars, Tensor ds) {
+                                          Variables const &vars, Tensor ds,
+                                          StepDt dt) {
   auto coord = pmb->pcoord;
   auto co = coord->options;
   int nz = co->nx1(), nx = co->nx2(), ny = co->nx3(), ng = co->nghost();
@@ -508,11 +509,15 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
     sph_cart_to_contra_(change.narrow(0, IVX, 3), alpha, beta);
   }
   // All transfers stay on one height when x1 is implicit. The column
-  // solver has already accounted for the vertical mass and its work.
+  // solver has accounted for its own vertical mass and work, and it solves
+  // the exchange again so that the vertical momentum follows the new pressure.
   if (horizontal_only || !radial_exact_work()) {
     if (auto &sink = acoustic_filter_capture(); sink)
       sink(pmb, change, tracer_change);
-    du.add_(change);
+    if (picorr && (dt.on_device() || dt.value() > 0.))
+      _add_filter_change(w_in, du, change, vars, ds, dt);
+    else
+      du.add_(change);
     return;
   }
   // Each pair carries the cell potential. Match the parent's higher moment

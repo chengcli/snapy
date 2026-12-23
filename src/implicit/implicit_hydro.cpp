@@ -310,7 +310,8 @@ torch::Tensor ImplicitHydroImpl::forward(torch::Tensor du, torch::Tensor w,
 
 torch::Tensor ImplicitHydroImpl::forward_stage(
     torch::Tensor du, torch::Tensor w, torch::Tensor gamma, StepDt dt,
-    FluxRegister* reg, StepDt post_dt, torch::Tensor const& retry) {
+    FluxRegister* reg, StepDt post_dt, torch::Tensor const& retry,
+    torch::Tensor const& base) {
   auto eb = phydro->pmb->eb_geometry();
   TORCH_CHECK(eb || phydro->options->grav(),
               "[ImplicitHydro] forcing does not have const-gravity");
@@ -554,6 +555,27 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
                   .build();
     at::native::vic_stage(du.device().type(), it,
                           stage(VicStage::solve, 0, /*woodbury=*/true));
+  }
+
+  // #470: the solve is linear in its right-hand side, so the solution for
+  // base + du is base plus the solution for du. Shifting the solution and the
+  // right-hand side together leaves the requested transfers those of du, and
+  // the clamps below see what a donor really holds.
+  if (base.defined()) {
+    auto shift = base.clone();
+    coord_vec_raise_(shift.narrow(0, IVX, 3), cos_theta);
+    pcoord->prim2local1_(shift);
+    auto cells = shift.index(interior);
+    auto total = cells[IDN].clone();
+    if (du.size(0) > ICY)
+      total += cells.narrow(0, ICY, du.size(0) - ICY).sum(0);
+    auto solved = vectors(_delta);
+    solved[0].add_(total);
+    solved.narrow(0, 1, m - 2).add_(cells.narrow(0, IVX, m - 2));
+    solved[m - 1].add_(cells[IPR]);
+    if (rx_mass0.defined()) rx_mass0 += total;
+    du.add_(shift);
+    _du0.add_(base);
   }
 
   if (eb) {

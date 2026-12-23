@@ -195,9 +195,26 @@ and source terms, including the balanced pressure force and gravity work,
 Here :math:`F_{if}` is outward and includes the usual face corrections.
 The filter reads the completed native increment after flux limiting,
 diffusion, sedimentation and any vertical implicit correction. With
-tracers it waits for the matching scalar increment. User stage forcings
-and RK combination follow the filter. The last stage then applies
-saturation adjustment and any registered kinetics.
+tracers it waits for the matching scalar increment.
+
+With the vertical implicit correction on, the filter's exchange goes through
+the same column solve again. Let :math:`X` be the increment after the solve,
+:math:`\mathcal F` the filter and :math:`\mathcal V` the solve with this
+stage's matrix. The stage uses
+
+.. math::
+
+   X + \mathcal V\left(\mathcal F(X) - X\right) .
+
+Without the second solve the vertical momentum still matches the pressure
+before filtering, and in a stratified column that mismatch feeds short
+gravity waves at every step. The second solve moves tracers and species with
+its vertical mass transfer, and its transfers, clamps and failures are booked
+like those of the first. Coriolis and metric terms use the first solve's mass
+transfer only. Each filtered stage therefore costs two column solves.
+
+User stage forcings and RK combination follow the filter. The last stage
+then applies saturation adjustment and any registered kinetics.
 Each RK stage uses its own current primitive state.
 The stage's Euler candidate becomes :math:`U'_i+\delta U_i+\Delta U_i`,
 with the additional exchange :math:`\Delta U_i` defined below. The method

@@ -94,10 +94,14 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   //! V3 I-6: with retry ([nc3, nc2] bool) defined, the predicated FP64
   //! stage: only those columns are solved, every other one is left as it
   //! came in (and posts -0)
+  //! #470: with base (the shape of du) defined, du is a change on top of the
+  //! already solved increment base. The solve sees du alone. The availability
+  //! clamps, the work of the moved mass and the returned du see base + du.
   torch::Tensor forward_stage(torch::Tensor du, torch::Tensor w,
                               torch::Tensor gamma, StepDt dt,
                               FluxRegister* reg = nullptr, StepDt post_dt = 0.,
-                              torch::Tensor const& retry = {});
+                              torch::Tensor const& retry = {},
+                              torch::Tensor const& base = {});
 
   //! V3 C1: allocates the solve's scratch, the step status and the FP64
   //! stage's predicate for a state of `shape` on `device`, the solve in
