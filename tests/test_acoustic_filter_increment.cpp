@@ -312,9 +312,9 @@ double largest(std::vector<torch::Tensor> const &a,
 // The cloud evaporates in the first cycle and leaves residues of about
 // 1e-19 in cells that rounding selects. They must not steer the filter.
 void rounding(torch::Device device) {
-  auto worst = largest(
-      pressures(device, true, 0.),
-      pressures(device, true, std::numeric_limits<double>::epsilon()));
+  auto worst =
+      largest(pressures(device, true, 0.),
+              pressures(device, true, std::numeric_limits<double>::epsilon()));
   TORCH_CHECK(worst > 0., "the initial pressure change was lost");
   TORCH_CHECK(worst < 1.e-6, "a rounding-size change grew to ", worst, " Pa");
 }
