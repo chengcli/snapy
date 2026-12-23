@@ -316,7 +316,8 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! hydro.ref and the reference u0 from it
   void build_reference_column(torch::Tensor const& hydro_w);
   //! fill kintera's per-reference cache with the rows and energy a stage
-  //! passes (outside capture); refuses an unequilibrated reference
+  //! passes (outside capture); refuses an unequilibrated reference. With
+  //! phase-precision: float32, build that solve's reference rows instead
   void prime_reference_increment();
   //! build the anomaly reference (hydro.ref) from the initial hydro_w;
   //! called by finalize_initialization and by a restart without one
@@ -394,7 +395,9 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! R2-5: true when the two species rows are a vapour and its own
   //! condensate (the thermo holds the dry gas, one vapour and one cloud, and
   //! a nucleation reaction turns that vapour into that cloud); any other
-  //! two-row layout keeps the plain stage and write-back. Decided once.
+  //! two-row layout keeps the plain stage and write-back. False with
+  //! phase-precision: float32, whose stages convert nothing to FP64 (#463).
+  //! Decided once.
   bool water_pair_rows_();
   int pair_rows_cache_ = -1;
   std::shared_ptr<EBGeometry> _eb;

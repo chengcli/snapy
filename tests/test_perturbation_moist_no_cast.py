@@ -25,7 +25,9 @@ conversion in any stage. CPU, and CUDA when built. On CUDA the same deck
 without the tracer (strict capture admits the limiter on a state without
 scalars) runs four captured steps: one capture per stage, replayed after that
 (the phase step leaves kintera's buffers where prepare_thermo put them, so no
-step recaptures), and bitwise with the eager block.
+step recaptures), and bitwise with the eager block. With
+dynamics.phase-precision: float32 (option B) the water pair takes the plain path
+and the same probe finds no conversion in any stage.
 
   python test_perturbation_moist_no_cast.py
 """
@@ -70,7 +72,8 @@ class CastProbe(TorchDispatchMode):
         return out
 
 
-def make_case(device, execution="eager", tracer=True, pair=True):
+def make_case(device, execution="eager", tracer=True, phase="auto", outputs=(),
+              pair=True):
     os.environ["DEVICE"] = device.type
     os.environ["DEVICE_ID"] = "0"
     cfg = yaml.safe_load(Path(HERE, "test_reference_column.yaml").read_text())
@@ -86,12 +89,14 @@ def make_case(device, execution="eager", tracer=True, pair=True):
         for species in cfg["species"][1:]:
             species["phase"] = "gas"
         cfg.pop("reactions", None)
+    if phase != "auto":
+        cfg["dynamics"]["phase-precision"] = phase
     if tracer:
         cfg["scalar"] = {"nvar": 1, "names": ["tracer"]}
         # R2-1: key-on tracers are FP64 by default; this probe keeps the FP32
         # lane's promise through the opt-in
         cfg["dynamics"]["tracer-precision"] = "float32"
-    cfg["outputs"] = []
+    cfg["outputs"] = list(outputs)
     cfg["integration"].update({"execution": execution,
                                "execution-strict": execution != "eager"})
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
@@ -121,10 +126,10 @@ def make_case(device, execution="eager", tracer=True, pair=True):
     return block, state
 
 
-def check_capture():
+def check_capture(phase="auto"):
     cuda = torch.device("cuda")
-    graph, gs = make_case(cuda, "cuda-graph", tracer=False)
-    eager, es = make_case(cuda, tracer=False)
+    graph, gs = make_case(cuda, "cuda-graph", tracer=False, phase=phase)
+    eager, es = make_case(cuda, tracer=False, phase=phase)
     nst, dt = len(graph.intg.stages), 0.2
     for n in range(4):
         for b, st in ((graph, gs), (eager, es)):
@@ -135,12 +140,12 @@ def check_capture():
             assert torch.equal(gs[k], es[k]), (n, k)
     report = graph.execution_report()
     assert report["eager"] == 0 and report["captures"] == nst, report
-    print("cuda: four captured moist FP32 steps, one capture per stage, "
+    print(f"cuda, phase-precision {phase}: four captured moist FP32 steps, one capture per stage, "
           "bitwise with eager:", report, flush=True)
 
 
-def check(device):
-    block, state = make_case(device)
+def check(device, phase="auto"):
+    block, state = make_case(device, phase=phase)
     nst, dt = len(block.intg.stages), 0.2
     # the first step converts the FP64 masters into their FP32 copies once
     for s in range(nst):
@@ -153,6 +158,8 @@ def check(device):
     inner = (cells["nx3"], cells["nx2"], cells["nx1"])
     rows = (1 + state["hydro_u"].shape[0] - kICY,) + inner
     solve = Counter({("aten._to_copy", rows): 2, ("aten._to_copy", inner): 1})
+    if phase == "float32":  # option B: the solve itself is FP32
+        solve = Counter()
     # R2-5: the water pair (vapour, condensate) is combined in FP64 every
     # stage over the whole block, and written back in FP32 after the solve
     full = tuple(state["hydro_u"].shape[1:])
@@ -160,6 +167,8 @@ def check(device):
                           ("aten._to_copy", full): 2,
                           ("aten.copy_", (2,) + full): 1})
     pair_write_back = Counter({("aten._to_copy", inner): 4})
+    if phase == "float32":  # option B takes the plain path for the pair
+        pair_stage = pair_write_back = Counter()
     counts = []
     for s in range(nst):
         probe = CastProbe()
@@ -173,9 +182,10 @@ def check(device):
     assert block.check_redo(state) == 0
     for k in KEYS:
         assert state[k].dtype == torch.float32, (k, state[k].dtype)
-    print(f"{device}: cross-dtype ops per stage {counts} (the water pair's "
-          "FP64 combine every stage; the last adds the phase step's FP64 "
-          "solve and the pair write-back); stored rows FP32", flush=True)
+    print(f"{device}, phase-precision {phase}: cross-dtype ops per stage "
+          f"{counts} (auto: the water pair's FP64 combine every stage; the last "
+          "adds the phase step's FP64 solve and the pair write-back); stored "
+          "rows FP32", flush=True)
 
 
 def check_non_pair(device):
@@ -203,12 +213,14 @@ def check_non_pair(device):
 
 
 def main():
-    check(torch.device("cpu"))
+    for phase in ("auto", "float32"):
+        check(torch.device("cpu"), phase)
+        if build_has_cuda():
+            check(torch.device("cuda"), phase)
+            check_capture(phase)
     check_non_pair(torch.device("cpu"))
     if build_has_cuda():
-        check(torch.device("cuda"))
         check_non_pair(torch.device("cuda"))
-        check_capture()
 
 
 if __name__ == "__main__":

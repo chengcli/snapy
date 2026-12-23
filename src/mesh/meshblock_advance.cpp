@@ -388,8 +388,9 @@ bool MeshBlockImpl::water_pair_rows_() {
     // populated when the EOS was built
     auto eos = phydro->options->eos();
     auto th = eos ? eos->thermo() : nullptr;
-    if (th && th->vapor_ids().size() == 2 && th->cloud_ids().size() == 1 &&
-        th->names().size() == 3 && th->nucleation()) {
+    if (th && !phydro->fp32_phase() && th->vapor_ids().size() == 2 &&
+        th->cloud_ids().size() == 1 && th->names().size() == 3 &&
+        th->nucleation()) {
       auto const& names = th->names();
       for (auto const& reaction : th->nucleation()->reactions()) {
         if (reaction.reactants().count(names[1]) &&
@@ -535,18 +536,25 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
       auto [rho_ref, e_ref] = phydro->reference_for(de.sizes());
       auto sub = part({0, 0, 0}, PartOptions().exterior(false));
       auto sub3 = part({0, 0, 0}, PartOptions().exterior(false).ndim(3));
-      // R2-5 (happysky19/snapy#12): a zero density at a level where the
-      // reference holds c_ref is stored as fl32(-c_ref); its FP64 total
-      // c_ref - fl32(c_ref) can be an O(1e-10) negative that kintera prints
-      // and clamps per cell. Clamp the upcast departure at -rho_ref so that
-      // total is exactly zero, and cast the increment back to the stored dtype
-      auto rho_ref_i = rho_ref.index(sub);
-      auto drho64 =
-          torch::maximum(drho.index(sub).to(torch::kFloat64), -rho_ref_i);
-      auto inc = pthermo
-                     ->forward_increments(rho_ref_i, e_ref.index(sub3), drho64,
-                                          de.index(sub3))
-                     .to(hydro_u.scalar_type());
+      // phase-precision float32 (option B): the same increments, solved in the
+      // stored FP32 for the departures themselves
+      auto d = drho.index(sub), q = de.index(sub3);
+      torch::Tensor inc;
+      if (phydro->fp32_phase()) {
+        inc = pthermo->saturation_increments(phydro->phase_ref_as(q), d, q);
+      } else {
+        // R2-5 (happysky19/snapy#12): a zero density at a level where the
+        // reference holds c_ref is stored as fl32(-c_ref); its FP64 total
+        // c_ref - fl32(c_ref) can be an O(1e-10) negative that kintera prints
+        // and clamps per cell. Clamp the upcast departure at -rho_ref so that
+        // total is exactly zero, and cast the increment back to the stored
+        // dtype
+        auto rho_ref_i = rho_ref.index(sub);
+        auto drho64 = torch::maximum(d.to(torch::kFloat64), -rho_ref_i);
+        inc =
+            pthermo->forward_increments(rho_ref_i, e_ref.index(sub3), drho64, q)
+                .to(hydro_u.scalar_type());
+      }
       // R2-5: an FP32 vapour and its condensate: conserve the stored pair;
       // any other two species rows keep the plain write-back
       if (ny == 2 && hydro_u.scalar_type() == torch::kFloat32 &&
