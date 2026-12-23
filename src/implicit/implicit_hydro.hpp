@@ -97,6 +97,9 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   //! #470: with base (the shape of du) defined, du is a change on top of the
   //! already solved increment base. The solve sees du alone. The availability
   //! clamps, the work of the moved mass and the returned du see base + du.
+  //! w, gamma and dt must be those of the solve of base, called just before:
+  //! with the filter on, the full matrix keeps that solve's factors and uses
+  //! them here. The FP64 stage (retry) always builds its own, for its columns.
   torch::Tensor forward_stage(torch::Tensor du, torch::Tensor w,
                               torch::Tensor gamma, StepDt dt,
                               FluxRegister* reg = nullptr, StepDt post_dt = 0.,
@@ -166,6 +169,12 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
   torch::Tensor _a64, _b64, _c64, _delta64, _du064, _corr64, _mass_corr64,
       _stage_status64;
   void swap_scratch_();
+  //! the kept factors: the pivots and row scales, and the Woodbury solves.
+  //! _factored: _a, _b, _c hold the last solve's factors, not yet used
+  bool keeps_factors() const;
+  void ensure_factors_();
+  torch::Tensor _pivot, _z0, _z1;
+  bool _factored = false;
 
   torch::Tensor _a, _b, _c, _delta, _du0, _corr, _mass_corr, _clamp_residual,
       _dry_clamp_step;

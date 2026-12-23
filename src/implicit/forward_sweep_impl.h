@@ -26,14 +26,20 @@ namespace snap {
 // K = 2 (Woodbury): the same factorisation also sweeps two unit right-hand
 // sides, e_E at cells k0 and k1, into z0 and z1 (forward-eliminated; the
 // caller back-substitutes them with a, as for delta)
+//
+// With pivot set (N = 5; 2 N values per cell), the factors stay for
+// ResolveSweep: a[i] holds the eliminated upper block as always, c[i] the LU
+// factors of the pivoted diagonal block, pivot its row permutation and row
+// scales. They depend on the matrix alone: a right-hand side that fails does
+// not stop the factorisation. pivot[0] < 0 marks a matrix that failed.
 template <int K = 0, typename T, int N>
-bool DISPATCH_MACRO
-ForwardSweep(Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
-             Eigen::Matrix<T, N, N>* c, Eigen::Matrix<T, N, 1>* delta, T* du,
-             double dt, int il, int iu, int dir, int ny, int stride1,
-             int stride2, bool first_block, bool last_block,
-             bool rhs_in_delta = false, Eigen::Matrix<T, N, 1>* z0 = nullptr,
-             Eigen::Matrix<T, N, 1>* z1 = nullptr, int k0 = 0, int k1 = 0) {
+bool DISPATCH_MACRO ForwardSweep(
+    Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
+    Eigen::Matrix<T, N, N>* c, Eigen::Matrix<T, N, 1>* delta, T* du, double dt,
+    int il, int iu, int dir, int ny, int stride1, int stride2, bool first_block,
+    bool last_block, bool rhs_in_delta = false,
+    Eigen::Matrix<T, N, 1>* z0 = nullptr, Eigen::Matrix<T, N, 1>* z1 = nullptr,
+    int k0 = 0, int k1 = 0, T* pivot = nullptr) {
   Eigen::Matrix<T, N, 1> rhs;
   auto unit = [&](int i, int k) {
     Eigen::Matrix<T, N, 1> e = Eigen::Matrix<T, N, 1>::Zero();
@@ -41,6 +47,11 @@ ForwardSweep(Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
     return e;
   };
   int indx[N];
+  bool rhs_ok = true;
+  auto fail = [&] {
+    if (pivot) pivot[2 * N * il] = -1;
+    return vic_fail_column(delta, il, iu);
+  };
   Eigen::Matrix<T, N, N, Eigen::RowMajor> A;
   Eigen::Matrix<T, N, N + 1 + K, Eigen::RowMajor> solved;
 
@@ -79,8 +90,7 @@ ForwardSweep(Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
     if constexpr (N > 4) {
       for (int n = 0; n < N; ++n) indx[n] = n;
       if constexpr (rowscale) A = s.asDiagonal() * A;
-      if (ludcmp<T, N, !rowscale>(A, indx) == 0)
-        return vic_fail_column(delta, il, iu);
+      if (ludcmp<T, N, !rowscale>(A, indx) == 0) return fail();
       solved.template leftCols<N>() = c[i];
       if (i > il) {
         solved.col(N) = rhs - b[i] * delta[i - 1];
@@ -99,12 +109,21 @@ ForwardSweep(Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
       lubksb(A, indx, solved);
       for (int row = 0; row < N; ++row)
         for (int col = 0; col < N + 1 + K; ++col)
-          if (!std::isfinite(solved(row, col)))
-            return vic_fail_column(delta, il, iu);
+          if (!std::isfinite(solved(row, col))) {
+            if (!pivot || col != N) return fail();
+            rhs_ok = false;
+          }
       a[i] = solved.template leftCols<N>();
       delta[i] = solved.col(N);
       if constexpr (K == 2)
         z0[i] = solved.col(N + 1), z1[i] = solved.col(N + 2);
+      if (pivot) {
+        c[i] = A;
+        for (int n = 0; n < N; ++n) {
+          pivot[2 * N * i + n] = T(indx[n]);
+          if constexpr (rowscale) pivot[2 * N * i + N + n] = s(n);
+        }
+      }
     } else {  // retain the nonsingular small-matrix arithmetic
       if (ludcmp(A, indx) == 0) return vic_fail_column(delta, il, iu);
       a[i] = a[i].inverse().eval();
@@ -122,11 +141,52 @@ ForwardSweep(Eigen::Matrix<T, N, N>* a, Eigen::Matrix<T, N, N>* b,
       a[i] = a[i] * c[i];
     }
     for (int row = 0; row < N; ++row) {
-      if (!std::isfinite(delta[i](row))) return vic_fail_column(delta, il, iu);
+      if (!pivot && !std::isfinite(delta[i](row)))
+        return vic_fail_column(delta, il, iu);
       for (int col = 0; col < N; ++col)
-        if (!std::isfinite(a[i](row, col)))
-          return vic_fail_column(delta, il, iu);
+        if (!std::isfinite(a[i](row, col))) return fail();
     }
+  }
+  return rhs_ok || vic_fail_column(delta, il, iu);
+}
+
+// The forward sweep of another right-hand side with the factors that
+// ForwardSweep kept, the same operations in the same order. Full matrix only.
+template <typename T, int N>
+bool DISPATCH_MACRO ResolveSweep(Eigen::Matrix<T, N, N> const* b,
+                                 Eigen::Matrix<T, N, N> const* lu,
+                                 Eigen::Matrix<T, N, 1>* delta, T const* du,
+                                 double dt, int il, int iu, int dir, int ny,
+                                 int stride1, int stride2, T const* pivot) {
+  static_assert(N == 5, "only the full matrix keeps its factors");
+  if (pivot[2 * N * il] < 0) return vic_fail_column(delta, il, iu);
+  for (int i = il; i <= iu; ++i) {
+    Eigen::Matrix<T, N, 1> rhs;
+    rhs(0) = DU(IDN, i);
+    for (int n = 0; n < ny; ++n) rhs(0) += DU(ICY + n, i);
+    rhs(0) /= dt;
+    rhs(1) = DU(IVX + dir, i) / dt;
+    rhs(2) = DU(IVX + (IVY - IVX + dir) % 3, i) / dt;
+    rhs(3) = DU(IVX + (IVZ - IVX + dir) % 3, i) / dt;
+    rhs(4) = DU(IPR, i) / dt;
+    if (i > il) rhs = (rhs - b[i] * delta[i - 1]).eval();
+    if constexpr (std::is_same_v<T, float>)
+      for (int n = 0; n < N; ++n) rhs(n) *= pivot[2 * N * i + N + n];
+    // lubksb with one right-hand side, on the kept factors
+    for (int r = 0; r < N; ++r) {
+      int ip = static_cast<int>(pivot[2 * N * i + r]);
+      T top = rhs(ip);
+      rhs(ip) = rhs(r);
+      rhs(r) = top;
+      for (int j = 0; j < r; ++j) rhs(r) -= lu[i](r, j) * rhs(j);
+    }
+    for (int r = N - 1; r >= 0; --r) {
+      for (int j = r + 1; j < N; ++j) rhs(r) -= lu[i](r, j) * rhs(j);
+      rhs(r) /= lu[i](r, r);
+    }
+    for (int r = 0; r < N; ++r)
+      if (!std::isfinite(rhs(r))) return vic_fail_column(delta, il, iu);
+    delta[i] = rhs;
   }
   return true;
 }
