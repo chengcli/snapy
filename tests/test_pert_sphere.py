@@ -44,6 +44,7 @@ Case -> promise (#419 Lane 5):
 """
 import argparse
 import copy
+import math
 import os
 import sys
 import tempfile
@@ -216,6 +217,16 @@ def interior(block, t):
     return t[..., NG:-NG, NG:-NG, NG:-NG]
 
 
+def largest(values):
+    """the maximum of plain numbers, NaN if any is NaN: Python's max() can
+    drop one"""
+    return torch.tensor(list(values), dtype=torch.float64).max().item()
+
+
+def within(value, bound):
+    return math.isfinite(value) and math.isfinite(bound) and value <= bound
+
+
 # --------------------------------------------------------------------------
 def case_admission():
     build_or_red(deck(), what="gnomonic + cubed-sphere with the key")
@@ -322,14 +333,14 @@ def departure_rows(runs, cells=lambda e: [e]):
                                runs["float64"][0].blocks):
             a = interior(b, v64["hydro_u"][row].double())
             e = a - interior(b, v32["hydro_u"][row].double())
-            top = max(top, a.abs().max().item())
-            worst = max([worst] + [c.abs().max().item() for c in cells(e)])
+            top = largest([top, a.abs().max().item()])
+            worst = largest([worst] + [c.abs().max().item() for c in cells(e)])
         out[name] = (worst, 8 * EPS32 * top)
     return out
 
 
 def check_rows(rows, where):
-    bad = [f"{n}: {w:.3e} > {b:.3e}" for n, (w, b) in rows.items() if not w <= b]
+    bad = [f"{n}: {w:.3e} > {b:.3e}" for n, (w, b) in rows.items() if not within(w, b)]
     assert not bad, f"{where}: " + "; ".join(bad)
     return "; ".join(f"{n} {w:.3e} <= {b:.3e}" for n, (w, b) in rows.items())
 
@@ -367,9 +378,9 @@ def case_x1face():
     for v64, v32, b in zip(runs["float64"][1], runs["float32"][1], runs["float64"][0].blocks):
         m64 = interior(b, v64["hydro_u"][kIV1:kIV3 + 1].double())
         m32 = interior(b, v32["hydro_u"][kIV1:kIV3 + 1].double())
-        top = max(top, m64.abs().max().item())
-        worst = max(worst, (m32[1:] - m64[1:]).abs().max().item())
-    assert worst <= 8 * EPS32 * top, \
+        top = largest([top, m64.abs().max().item()])
+        worst = largest([worst, (m32[1:] - m64[1:]).abs().max().item()])
+    assert within(worst, 8 * EPS32 * top), \
         f"lateral momentum {worst:.3e} > 8 eps32 max|rho u| {8 * EPS32 * top:.3e}"
     print(f"x1 p'*: {msg}; lateral momentum {worst:.3e} <= {8 * EPS32 * top:.3e}")
 
@@ -485,9 +496,10 @@ def case_gravity_work():
     scale = s0
     for _ in range(10):
         step(mesh, state, 5.0)
-        scale = max(scale, budget()[1])
+        scale = largest([scale, budget()[1]])
     drift = abs(budget()[0] - e0) / scale
-    assert drift <= 1.0e-12, f"sum((E' + P') V) drift {drift:.3e} of sum(|E'| + |P'|) V"
+    assert math.isfinite(scale) and within(drift, 1.0e-12), \
+        f"sum((E' + P') V) drift {drift:.3e} of sum(|E'| + |P'|) V"
     print(f"face-mass work: energy budget drift {drift:.3e}")
 
 
@@ -516,9 +528,10 @@ def case_total_sources():
             -buf(b, "coord.x_ov_rD_kji").double() * rho * v3 * v3 * sin2,
             -buf(b, "coord.y_ov_rC_kji").double() * rho * v2 * v2 * sin2])
         got = div[kIV1:kIV3 + 1]
-        worst.append(max(((interior(b, got[k]) - interior(b, want[k])).abs().max()
-                          / interior(b, want[k]).abs().max()).item() for k in range(3)))
-    assert max(worst) <= 1.0e-9, f"metric sources on totals: {max(worst):.3e}"
+        worst += [((interior(b, got[k]) - interior(b, want[k])).abs().max()
+                   / interior(b, want[k]).abs().max()).item() for k in range(3)]
+    metric = largest(worst)
+    assert within(metric, 1.0e-9), f"metric sources on totals: {metric:.3e}"
 
     coriolis = {"type": "xyz", "traditional": True, "omega1": 7.29212e-5}
 
@@ -546,9 +559,9 @@ def case_total_sources():
             change[key, cor] = [interior(b, v["hydro_u"][kIV1:kIV3 + 1].double() - u0)
                                 for b, v, u0 in zip(m.blocks, state, before)]
     inc = {k: [a - b for a, b in zip(change[k, True], change[k, False])] for k in (False, True)}
-    scale = max(t.abs().max().item() for t in inc[False])
-    diff = max((a - b).abs().max().item() for a, b in zip(inc[False], inc[True]))
-    assert diff <= 1.0e-9 * scale, f"Coriolis key on vs off {diff:.3e} (max {scale:.3e})"
+    scale = largest(t.abs().max().item() for t in inc[False])
+    diff = largest((a - b).abs().max().item() for a, b in zip(inc[False], inc[True]))
+    assert within(diff, 1.0e-9 * scale), f"Coriolis key on vs off {diff:.3e} (max {scale:.3e})"
     # (c) the FP32 key-on Coriolis increment against the FP64 one, under the
     # fp32 one-step rule on the momentum rows (8 eps32 max|rho u|)
     change32, top = {}, 0.0
@@ -565,16 +578,16 @@ def case_total_sources():
             state.append({"hydro_w": w})
         state, _ = m.initialize(state)
         before = [v["hydro_u"][kIV1:kIV3 + 1].double().clone() for v in state]
-        top = max(top, max(interior(b, u0).abs().max().item()
-                           for b, u0 in zip(m.blocks, before)))
+        top = largest([top] + [interior(b, u0).abs().max().item()
+                               for b, u0 in zip(m.blocks, before)])
         m.forward(state, 1.0, 0)
         change32[cor] = [interior(b, v["hydro_u"][kIV1:kIV3 + 1].double() - u0)
                          for b, v, u0 in zip(m.blocks, state, before)]
     inc32 = [a - b for a, b in zip(change32[True], change32[False])]
-    diff32 = max((a - b).abs().max().item() for a, b in zip(inc32, inc[True]))
-    assert diff32 <= 8 * EPS32 * top, \
+    diff32 = largest((a - b).abs().max().item() for a, b in zip(inc32, inc[True]))
+    assert within(diff32, 8 * EPS32 * top), \
         f"FP32 Coriolis {diff32:.3e} > 8 eps32 max|rho u| {8 * EPS32 * top:.3e}"
-    print(f"total-momentum sources: metric {max(worst):.3e}; Coriolis {diff:.3e} "
+    print(f"total-momentum sources: metric {metric:.3e}; Coriolis {diff:.3e} "
           f"<= 1e-9 * {scale:.3e}; FP32 Coriolis {diff32:.3e} <= {8 * EPS32 * top:.3e}")
 
 
