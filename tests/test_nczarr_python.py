@@ -7,7 +7,8 @@ NetCDF file per step. zarr-python (>= 3) and xarray (engine zarr) open every
 store, and every variable, coordinate and the time must equal the block's
 NetCDF file bit for bit; the stores are Zarr v2, carry `_ARRAY_DIMENSIONS`
 and the units/long_name of the NetCDF variables, and chunk each field as
-(1, nx1, <= 256, <= 256) (CANOE-115). Nothing is combined (CANOE-118).
+(1, nx1, <= 256, <= 256) (CANOE-115). A store holds the same variables as its
+NetCDF file, no more and no fewer. Nothing is combined (CANOE-118).
 
   slab     straka, two processes with two blocks each (x2 split in four)
   wide     straka, one block 600 cells wide in x2 (chunks capped at 256)
@@ -21,13 +22,18 @@ backend of that device: gloo on cpu, ucx on cuda (gloo carries cpu tensors
 only). On cuda without ucx (the build's USE_UCX and commux's CUDA library) the
 two-process slab case is skipped by name and the test exits 125.
 
+On a machine with one GPU set DEVICE_ID=0: without it each process takes the
+GPU of its local rank, and the slab case fails on cuda:1 with "invalid device
+ordinal". With it both processes share cuda:0.
+
+    DEVICE=cuda DEVICE_ID=0 ctest -R '^test_nczarr_python$'
+
     python tests/test_nczarr_python.py --build-dir <build> --build-type release
 
 Skips (exit 125) without NCZarr in the build, the example binaries, torchrun,
 or zarr / xarray / netCDF4.
 """
 import argparse
-import glob
 import os
 import re
 import shutil
@@ -61,78 +67,141 @@ def commux_has_cuda_support():
     return out.returncode == 0 and "libc10_cuda" in out.stdout
 
 
-def run_case(name, exe, torchrun, deck, edit, nproc, work, bad, device, backend):
-    import netCDF4
-    import xarray as xr
+def launch(name, exe, torchrun, deck, edit, nproc, work, device, backend,
+           selections=({},), types=("nczarr", "netcdf"), dirname=None, stem="case",
+           stale=False, **kwargs):
+    """Run `deck` for two steps in a directory of its own, with an entry of each of
+    `types` for every selection (the slice keys of an output entry)."""
     import yaml
-    import zarr
 
     cfg = yaml.safe_load((ROOT / "examples" / deck).read_text())
     edit(cfg)
     cfg["distribute"]["backend"] = backend
     cfg["integration"].update({"nlim": 2, "tlim": 1.0e30, "ncycle_out": 1})
     cfg["output_dir"] = "."
-    cfg["outputs"] = [
-        {"type": "nczarr", "dt": 1.0e-3, "variables": ["prim"]},
-        {"type": "netcdf", "dt": 1.0e-3, "variables": ["prim"], "combine": False},
-    ]
-    case = work / name
+    cfg["outputs"] = []
+    for selection in selections:
+        for kind in types:
+            entry = {"type": kind, "dt": 1.0e-3, "variables": ["prim"], **selection}
+            if kind == "netcdf":
+                entry["combine"] = False
+            cfg["outputs"].append(entry)
+    case = work / (dirname or name)
     case.mkdir()
-    (case / "case.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
-    # a stale store at the first step's path, as a crashed run would leave it
-    stale = case / "case.block0.out0.00000.zarr" / "stale"
-    stale.mkdir(parents=True)
-    (stale / ".zarray").write_text("{}")
+    (case / f"{stem}.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    if stale:
+        # a stale store at the first step's path, as a crashed run would leave it
+        old = case / f"{stem}.block0.out0.00000.zarr" / "stale"
+        old.mkdir(parents=True)
+        (old / ".zarray").write_text("{}")
     cmd = [torchrun, "--standalone", "--no-python", f"--nproc-per-node={nproc}",
-           str(exe), "case.yaml"]
+           str(exe), f"{stem}.yaml"]
     print(f"+ [{name}: DEVICE={device} BACKEND={backend}]", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=case, check=True,
-                   env=dict(os.environ, DEVICE=device, BACKEND=backend))
+    run = subprocess.run(cmd, cwd=case, env=dict(os.environ, DEVICE=device, BACKEND=backend),
+                         **kwargs)
+    return case, run
 
-    stores = sorted(glob.glob(str(case / "case.block*.out0.*.zarr")))
-    ncs = sorted(glob.glob(str(case / "case.block*.out1.*.nc")))
-    if not stores or len(stores) != len(ncs):
-        bad.append(f"{name}: {len(stores)} stores for {len(ncs)} netcdf files")
-        return
-    if glob.glob(str(case / "case.out0.*")):
-        bad.append(f"{name}: a combined nczarr output exists")
-    if (case / "case.block0.out0.00000.zarr" / "stale").exists():
-        bad.append(f"{name}: the stale store was not replaced")
+
+def outputs_of(case, stem, fid, suffix):
+    """{(block, file number): path} of the per-block outputs of entry `fid`."""
+    found = {}
+    for path in case.iterdir():
+        m = re.fullmatch(re.escape(stem) + rf"\.block(\d+)\.out{fid}\.(\d+)\.{suffix}",
+                         path.name)
+        if m:
+            found[int(m.group(1)), int(m.group(2))] = path
+    return found
+
+
+def compare_store(store, nc_path, bad):
+    """Append to `bad` every difference between a store and its NetCDF file."""
+    import netCDF4
+    import xarray as xr
+    import zarr
+
     nvalues = nvars = 0
-    for store in stores:
-        m = re.search(r"\.block(\d+)\.out0\.(\d+)\.zarr$", store)
-        nc_path = case / f"case.block{m.group(1)}.out1.{m.group(2)}.nc"
-        group = zarr.open_group(store, mode="r")
-        ds = xr.open_dataset(store, engine="zarr", consolidated=False,
-                             mask_and_scale=False, decode_times=False)
-        with netCDF4.Dataset(nc_path) as nc:
-            nc.set_auto_mask(False)
-            for vname, var in nc.variables.items():
-                ref = np.asarray(var[:])
-                arr = group[vname]
-                if arr.metadata.zarr_format != 2:
-                    bad.append(f"{store}: {vname} is not Zarr v2")
-                dims = list(arr.attrs.get("_ARRAY_DIMENSIONS", []))
-                if dims != list(var.dimensions):
-                    bad.append(f"{store}: {vname} dims {dims} != {list(var.dimensions)}")
-                for key in ("units", "long_name"):
-                    if key in var.ncattrs() and arr.attrs.get(key) != var.getncattr(key):
-                        bad.append(f"{store}: {vname}.{key} {arr.attrs.get(key)!r}")
-                for got, who in ((np.asarray(arr[...]), "zarr"),
-                                 (ds[vname].values, "xarray")):
-                    if got.dtype != ref.dtype or got.shape != ref.shape or \
-                            not np.array_equal(got.view(np.uint8), ref.view(np.uint8)):
-                        bad.append(f"{store}: {vname} ({who}) {got.dtype}{got.shape} "
-                                   f"differs from {nc_path.name} {ref.dtype}{ref.shape}")
-                if var.ndim == 4:  # a field: (time, x1, x3, x2)
-                    want = (1, ref.shape[1], min(ref.shape[2], 256), min(ref.shape[3], 256))
-                    if tuple(arr.chunks) != want:
-                        bad.append(f"{store}: {vname} chunks {arr.chunks} != {want}")
-                nvalues += ref.size
-                nvars += 1
-        ds.close()
-    print(f"{name}: {len(stores)} block stores ({nproc} processes), {nvars} variables, "
-          f"{nvalues} values bitwise equal to the per-block netcdf at float32", flush=True)
+    group = zarr.open_group(str(store), mode="r")
+    with netCDF4.Dataset(nc_path) as nc, \
+            xr.open_dataset(str(store), engine="zarr", consolidated=False,
+                            mask_and_scale=False, decode_times=False) as ds:
+        nc.set_auto_mask(False)
+        want_names = set(nc.variables)
+        for got_names, who in ((set(group.array_keys()), "zarr"),
+                               (set(ds.variables), "xarray")):
+            if got_names != want_names:
+                bad.append(f"{store} ({who}): variables missing "
+                           f"{sorted(want_names - got_names)}, not in {nc_path.name} "
+                           f"{sorted(got_names - want_names)}")
+        for vname, var in nc.variables.items():
+            if vname not in group or vname not in ds.variables:
+                continue
+            ref = np.asarray(var[:])
+            arr = group[vname]
+            if arr.metadata.zarr_format != 2:
+                bad.append(f"{store}: {vname} is not Zarr v2")
+            dims = list(arr.attrs.get("_ARRAY_DIMENSIONS", []))
+            if dims != list(var.dimensions):
+                bad.append(f"{store}: {vname} dims {dims} != {list(var.dimensions)}")
+            for key in ("units", "long_name"):
+                if key in var.ncattrs() and arr.attrs.get(key) != var.getncattr(key):
+                    bad.append(f"{store}: {vname}.{key} {arr.attrs.get(key)!r}")
+            for got, who in ((np.asarray(arr[...]), "zarr"),
+                             (ds[vname].values, "xarray")):
+                if got.dtype != ref.dtype or got.shape != ref.shape or \
+                        not np.array_equal(got.view(np.uint8), ref.view(np.uint8)):
+                    bad.append(f"{store}: {vname} ({who}) {got.dtype}{got.shape} "
+                               f"differs from {nc_path.name} {ref.dtype}{ref.shape}")
+            if var.ndim == 4:  # a field: (time, x1, x3, x2)
+                want = (1, ref.shape[1], min(ref.shape[2], 256), min(ref.shape[3], 256))
+                if tuple(arr.chunks) != want:
+                    bad.append(f"{store}: {vname} chunks {arr.chunks} != {want}")
+            nvalues += ref.size
+            nvars += 1
+    return nvars, nvalues
+
+
+def run_case(name, exe, torchrun, deck, edit, nproc, work, bad, device, backend,
+             selections=({},), blocks=(None,), stem="case", dirname=None):
+    """Run and compare; `blocks` lists the blocks each selection must write."""
+    case, _ = launch(name, exe, torchrun, deck, edit, nproc, work, device, backend,
+                     selections, dirname=dirname, stem=stem, stale=True, check=True)
+    if (case / f"{stem}.block0.out0.00000.zarr" / "stale").exists():
+        bad.append(f"{name}: the stale store was not replaced")
+    for i, (selection, want) in enumerate(zip(selections, blocks)):
+        label = " ".join([name, *(f"{k}={v}" for k, v in selection.items())])
+        stores = outputs_of(case, stem, 2 * i, "zarr")
+        ncs = outputs_of(case, stem, 2 * i + 1, "nc")
+        if not stores or set(stores) != set(ncs):
+            bad.append(f"{label}: stores {sorted(stores)} for netcdf files {sorted(ncs)}")
+            continue
+        if want is not None and {block for block, _ in stores} != set(want):
+            bad.append(f"{label}: blocks {sorted({b for b, _ in stores})} wrote, not {want}")
+        if list(case.glob(f"{stem}.out{2 * i}.*")):
+            bad.append(f"{label}: a combined nczarr output exists")
+        counts = [compare_store(stores[key], ncs[key], bad) for key in sorted(stores)]
+        print(f"{label}: {len(stores)} block stores ({nproc} processes), "
+              f"{sum(c[0] for c in counts)} variables, {sum(c[1] for c in counts)} values "
+              "compared with the per-block netcdf at float32", flush=True)
+    return case
+
+
+def check_variable_sets(case, work, bad):
+    """compare_store must report a variable dropped from either side."""
+    store, nc_path = (case / f"case.block0.{tail}" for tail in ("out0.00000.zarr",
+                                                                "out1.00000.nc"))
+    for what in ("dropped", "extra"):
+        copy = work / f"{what}.zarr"
+        shutil.copytree(store, copy)
+        if what == "dropped":
+            shutil.rmtree(copy / "rho")
+        else:
+            shutil.copytree(copy / "rho", copy / "rho_extra")
+        found = []
+        compare_store(copy, nc_path, found)
+        name = "missing ['rho']" if what == "dropped" else "['rho_extra']"
+        if not any(name in f for f in found):
+            bad.append(f"variable set: a store with a {what} variable passed: {found}")
+        print(f"variable set, {what} variable: {found}", flush=True)
 
 
 def main():
@@ -186,8 +255,9 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="nczarr_", dir=os.environ.get("TMPDIR", "/tmp")))
     bad = []
     if not skipped:
-        run_case("slab", exes["straka"], torchrun, "straka.yaml", slab, 2, work, bad,
-                 device, backend)
+        case = run_case("slab", exes["straka"], torchrun, "straka.yaml", slab, 2, work,
+                        bad, device, backend)
+        check_variable_sets(case, work, bad)
     run_case("wide", exes["straka"], torchrun, "straka.yaml", wide, 1, work, bad,
              device, backend)
     run_case("sphere", exes["shallow_splash"], torchrun, "shallow_splash_mesh6.yaml",
