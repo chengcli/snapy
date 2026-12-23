@@ -53,13 +53,15 @@ The curvature sources $v_t^2/r$ and $v_r v_t/r$ stay explicit.
 
 **Budgets.** On the dry test deck, mass and $E+P$ close to about
 $10^{-14}$ per step in FP32. On the moist deck (vapour and cloud), mass
-closes to about $1.5\times10^{-11}$ per step in FP32. $E+P$ leaves about
-$2\times10^{-7}$ per step, the same in FP64, which is within the #419 limit of
-$10^{-6}$. With the VIC off, the moist $E+P$ closes to round-off. The
-residual also falls with $\Delta t$ and $\Delta r$, so it comes from the VIC
-step on moist columns and not from precision. **Hypothesis:** the VIC
-books the water's share of the gravity work less exactly than the dry air's;
-this has not been isolated.
+and $E+P$ close to about $2\times10^{-11}$ per step in FP32, and $E+P$ to
+about $2\times10^{-15}$ in FP64. Before #450, $E+P$ left about
+$2\times10^{-7}$ per step in both precisions. With only #450's
+reflecting-wall change turned off, the moist $E+P$ residual returns to
+$2.1\times10^{-7}$ per step (CPU, FP32 and FP64), so the earlier linearization
+of the reflecting walls caused it. **Hypothesis:** energy crossed the walls
+because the VIC linearized them about ghost cells that mirror departures on a
+different hydrostatic background. The energy flux through the walls has not
+been measured.
 
 ## Precision policy
 
@@ -74,8 +76,13 @@ the sphere. A failed FP64 column still asks for a redo.
 
 **Why the FP32 solve is refused.** It was forced on locally, with the guard
 relaxed. On the test deck ($r = 6.371\times10^6$ m, $\Delta r = 1.5$ km) it
-misses the #419 gate: $E'$ relative $L_2$ is $3.45\times10^{-4}$, against
-the limit of $2\times10^{-4}$. Its error grows with planet radius.
+misses the #419 gate. For dry air with VIC 9, the relative $L_2$ error of $E'$,
+against the limit of $2\times10^{-4}$, is
+
+- CPU: $5.6\times10^{-4}$ (dungeon3, `51ee21563b3167d2ed3f15ca756b0b8598dd2309`)
+- CUDA: $8.1\times10^{-4}$ (dungeon3, `51ee21563b3167d2ed3f15ca756b0b8598dd2309`)
+
+The growth of the error with planet radius was measured before #450.
 
 **Hypothesis (H1):** the cause is the area difference in $a_i$. Two FP32
 areas differ by only $2\Delta r/r \approx 4.7\times10^{-4}$, so their
