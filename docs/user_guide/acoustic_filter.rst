@@ -553,6 +553,10 @@ stress is recovered at :math:`s\geq0.10`, on vertical faces and for
 onset of alternating growth near CFL 1.32 in the C48 test. It gives
 :math:`\beta_0=0.8` at CFL 1.5, the largest accepted value.
 
+The cap does not depend on ``dynamics.perturbation``: with VIC and the
+acoustic filter both on and a configured CFL above 1.2, HLLC and LMARS
+results with ``perturbation: false`` also change.
+
 The filter strength and :math:`\beta_0` stay fixed across ranks, RK stages
 and retries. A shorter step due to vertical advection, settling, an output
 time or a retry reduces the impulse, but retains the same fraction of the

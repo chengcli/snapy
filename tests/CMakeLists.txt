@@ -12,7 +12,7 @@ endforeach()
 # The mesh executable defaults to the partition comparison.
 setup_test(test_acoustic_mesh)
 set(acoustic_mesh_tests test_acoustic_mesh.${buildl})
-foreach(case conservation seam bypass_3d horizontal_vic)
+foreach(case conservation seam bypass_3d horizontal_vic stress_cap)
   add_test(NAME test_acoustic_mesh_${case}.${buildl}
     COMMAND test_acoustic_mesh.${buildl} --case ${case})
   list(APPEND acoustic_mesh_tests test_acoustic_mesh_${case}.${buildl})
