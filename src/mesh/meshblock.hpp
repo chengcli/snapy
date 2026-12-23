@@ -290,6 +290,13 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
                                  torch::Tensor& state,
                                  torch::Tensor const& tendency, double w0,
                                  double w1, double w2);
+  //! R2-5, test hook: false turns the water pair off in this block, so the RK
+  //! combine and the phase write-back take the plain FP32 paths, as they do
+  //! with phase-precision: float32; true restores the default decision
+  void set_water_pair(bool on) {
+    pair_rows_cache_ = on ? -1 : 0;
+    bump_config_generation();
+  }
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
   void stage_boundaries(Variables& vars, StepDt dt, int stage);
