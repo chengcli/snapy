@@ -910,6 +910,8 @@ At configured CFL 1.35, 1.5 and 1.8 it also checks steps shortened to
 filter coefficients fixed. The maximum spectral radius was one to
 within :math:`10^{-11}`. This separate calculation omits
 wind, explicit diffusion, particle transport and passive tracers.
+It also applies the filter after a single column solve and leaves out the
+second one, so its result does not cover the current stage with VIC.
 
 Horizontal momentum regression
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -920,6 +922,8 @@ The initial condition adds uniform random velocity perturbations between
 0 and 0.01 m/s to the radial and second velocity components (seed 446).
 Saturation adjustment runs on the last RK3 stage. Kinetics and settling
 are off. Each run stops at the first retry or its specified step count.
+The C48 results in this section and the next were measured before the
+second column solve was added, and have not been repeated with it.
 
 .. csv-table:: Moist C48 test on a Quadro RTX 4000
    :header: "CFL", "Before the correction", "With the correction", "Initial step (s)"
