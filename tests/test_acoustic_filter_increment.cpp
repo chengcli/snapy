@@ -6,10 +6,11 @@
 // regions; neither may reach the owned cells of the increment it adds to du.
 //
 // --case rounding, one rank: a rounding-size change of the initial pressure
-// must stay at rounding size over five cycles (#469).
+// must stay at rounding size over five cycles (#469). --case rounding_total
+// is the same with dynamics.perturbation off.
 // --case trace_donor: the library's kernel must give the same transfer with
 // and without a rounding-level cloud, in FP64 and FP32.
-// Both run on the device named by DEVICE and exit with 125 without CUDA.
+// All run on the device named by DEVICE and exit with 125 without CUDA.
 #include <snap/snap.h>
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
@@ -40,7 +41,8 @@ constexpr double gravity = -9.8;
 
 // The case the #453 measurement used: six cubed-sphere panels, the implicit
 // column solve, FP64 data and a CFL that activates the filter.
-Mesh build(int processes, torch::Device device = torch::kCPU) {
+Mesh build(int processes, torch::Device device = torch::kCPU,
+           bool perturbation = true) {
   auto cfg = YAML::Load(R"(
 reference-state: {Tref: 0., Pref: 1.e5}
 species:
@@ -75,6 +77,10 @@ sedimentation: {radius: {}, density: {}, const-vsed: {H2O(l): -2.}}
 forcing: {const-gravity: {grav1: -9.8}, diffusion: {nu_iso: 2., kappa_iso: 1.}}
 )");
   cfg["distribute"]["blocks_per_process"] = 6 / processes;
+  if (!perturbation) {
+    cfg["dynamics"]["perturbation"] = false;
+    cfg["dynamics"].remove("reference-column");
+  }
 
   char path[] = "/tmp/snapy-acoustic-increment-XXXXXX";
   int fd = mkstemp(path);
@@ -256,8 +262,11 @@ bool require_equal(torch::Tensor const &local, torch::Tensor const &split,
 }
 
 // The owned pressure of every block after each of five RK3 cycles.
-std::vector<torch::Tensor> pressures(double nudge, torch::Device device) {
-  auto mesh = build(1, device);
+std::vector<torch::Tensor> pressures(double nudge, torch::Device device,
+                                     bool perturbation) {
+  auto mesh = build(1, device, perturbation);
+  TORCH_CHECK(mesh->blocks.front()->phydro->options->perturbation() ==
+              perturbation);
   auto state = initial(mesh, nudge);
   std::vector<torch::Tensor> result;
   for (int cycle = 1; cycle <= 5; ++cycle) {
@@ -277,9 +286,10 @@ std::vector<torch::Tensor> pressures(double nudge, torch::Device device) {
 
 // The cloud evaporates in the first cycle and leaves residues of about
 // 1e-19 in cells that rounding selects. They must not steer the filter.
-void rounding(torch::Device device) {
-  auto a = pressures(0., device);
-  auto b = pressures(std::numeric_limits<double>::epsilon(), device);
+void rounding(torch::Device device, bool perturbation) {
+  auto a = pressures(0., device, perturbation);
+  auto b = pressures(std::numeric_limits<double>::epsilon(), device,
+                     perturbation);
   double worst = 0.;
   for (size_t c = 0; c < a.size(); ++c) {
     TORCH_CHECK(a[c].isfinite().all().item<bool>());
@@ -382,7 +392,9 @@ int main(int argc, char **argv) {
   torch::set_num_interop_threads(1);
   if (argc == 3 && std::string(argv[1]) == "--case") {
     std::string name = argv[2];
-    TORCH_CHECK(name == "rounding" || name == "trace_donor", "no case ", name);
+    bool total = name == "rounding_total";
+    TORCH_CHECK(total || name == "rounding" || name == "trace_donor",
+                "no case ", name);
     TORCH_CHECK(get_world_size() == 1, "run one case with one rank");
     auto wanted = std::getenv("DEVICE");
     auto device = torch::Device(wanted ? wanted : "cpu");
@@ -390,15 +402,16 @@ int main(int argc, char **argv) {
       std::cout << "SKIP: no CUDA build or device" << std::endl;
       return 125;
     }
-    if (name == "rounding") {
-      rounding(device);
+    if (total || name == "rounding") {
+      rounding(device, !total);
     } else {
       trace_donor<double>(device);
       trace_donor<float>(device);
     }
     return 0;
   }
-  TORCH_CHECK(argc == 1, "usage: ", argv[0], " [--case rounding|trace_donor]");
+  TORCH_CHECK(argc == 1, "usage: ", argv[0],
+              " [--case rounding|rounding_total|trace_donor]");
   TORCH_CHECK(get_world_size() == 1 || get_world_size() == 2,
               "run with one or two ranks");
   bool ok = true;
