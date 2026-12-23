@@ -568,6 +568,48 @@ TEST(OutputKeys, nczarr_needs_the_nczarr_build_option) {
 #endif
 }
 
+// #466: '#' ends the path in netCDF-C's file:// URL, so an nczarr entry whose
+// directory or basename has one is refused when the block is built, by name;
+// the other formats take such a path, and nczarr takes '%' and spaces
+TEST(OutputKeys, nczarr_refuses_a_hash_in_the_output_path_at_setup) {
+  auto build = [](std::string const& entry, std::string const& dir,
+                  std::string const& basename) {
+    return setup_error([&] {
+      auto op =
+          MeshBlockOptionsImpl::from_yaml(find_deck("test_forcing_3d.yaml"));
+      op->coord()->repartition(op->layout());
+      op->output_dir(dir);
+      op->basename(basename);
+      op->outputs().push_back(
+          OutputOptionsImpl::from_yaml(YAML::Load(entry), 7));
+      std::make_shared<MeshBlockImpl>(op);
+    });
+  };
+  auto tmp = std::filesystem::temp_directory_path().string();
+  std::vector<std::pair<std::string, std::string>> hashed = {
+      {tmp + "/out#dir", "stream"}, {tmp + "/out", "str#eam"}};
+  for (auto const& [dir, basename] : hashed) {
+#ifdef NCZARROUTPUT
+    auto msg = build("{type: nczarr, variables: [d]}", dir, basename);
+    EXPECT_NE(msg.find("Output type 'nczarr' cannot write to '" + dir + "/" +
+                       basename + "' (outputs/7)"),
+              std::string::npos)
+        << dir << "/" << basename << ": '" << msg << "'";
+#endif
+    EXPECT_EQ(build("{type: netcdf, variables: [d]}", dir, basename), "");
+#ifdef PNETCDFOUTPUT
+    EXPECT_EQ(build("{type: pnetcdf, variables: [d]}", dir, basename), "");
+#endif
+    EXPECT_EQ(build("{type: restart}", dir, basename), "");
+    EXPECT_EQ(build("{type: budget}", dir, basename), "");
+  }
+#ifdef NCZARROUTPUT
+  EXPECT_EQ(build("{type: nczarr, variables: [d]}", tmp + "/out %20 %dir",
+                  "str %20 %eam"),
+            "");
+#endif
+}
+
 TEST(OutputKeys, an_unknown_type_is_refused_by_name) {
   auto msg = setup_error([] {
     make_output_type(OutputOptionsImpl::from_yaml(YAML::Load("{type: hdf5}")));

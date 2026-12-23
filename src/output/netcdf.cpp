@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -140,10 +139,7 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
   OpenFile file;
   make_output_dir(pmb);
   std::string const path =
-      zarr_ ? "file://" +
-                  std::filesystem::absolute(fname).lexically_normal().string() +
-                  "#mode=zarr,file"
-            : fname;
+      zarr_ ? "file://" + nczarr_path(op, fname) + "#mode=zarr,file" : fname;
   SNAP_NETCDF_CHECK(nc_create(path.c_str(), NC_NETCDF4, &file.id), fname);
   int const ifile = file.id;
 

@@ -117,6 +117,11 @@ std::shared_ptr<OutputType> make_output_type(OutputOptions const& op);
 //! `precision` / `double_precision` conflict on netcdf (which names both).
 void check_output_keys(OutputOptionsImpl const& op);
 
+//! the absolute path of an nczarr output as it goes into netCDF-C's
+//! `file://<path>#mode=zarr,file` URL; throws, naming the entry and the path,
+//! when it contains '#', which would end the path there (#466)
+std::string nczarr_path(OutputOptionsImpl const& op, std::string const& fname);
+
 //! the resolved precision of a gridded output: true for float64
 bool stream_is_double(OutputOptionsImpl const& op);
 

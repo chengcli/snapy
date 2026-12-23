@@ -368,6 +368,17 @@ void check_output_keys(OutputOptionsImpl const& op) {
   }
 }
 
+std::string nczarr_path(OutputOptionsImpl const& op, std::string const& fname) {
+  auto path = std::filesystem::absolute(fname).lexically_normal().string();
+  // netCDF-C 4.8.1 does not decode %23, so escaping is no way around it
+  TORCH_CHECK(path.find('#') == std::string::npos,
+              "Output type 'nczarr' cannot write to '", path, "' (outputs/",
+              op.fid(),
+              "): netCDF-C reads a '#' in the path as the end of the path. "
+              "Use an output directory and a basename without '#'.");
+  return path;
+}
+
 std::shared_ptr<OutputType> make_output_type(OutputOptions const& op) {
   check_output_keys(*op);
   return find_output_type(op->file_type())->make(op);

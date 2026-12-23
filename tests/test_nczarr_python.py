@@ -18,6 +18,9 @@ NetCDF file, no more and no fewer. Nothing is combined (CANOE-118).
            holds none of the x2 slices writes neither
   split    the same slices with the blocks split in x1 and x2 (two by two), so
            the upper blocks hold none of the x1 slices
+  paths    a run directory and a deck name with '%20', '%' and a space write
+           as usual; one with '#' is refused by name before anything is
+           written, while a netcdf entry still writes there (#466)
 
 A stale store left at the first step's path (a crashed run) is replaced as a
 whole, so a reader sees only the new variables.
@@ -209,6 +212,27 @@ def check_variable_sets(case, work, bad):
         print(f"variable set, {what} variable: {found}", flush=True)
 
 
+def check_hash_refused(exe, torchrun, edit, work, bad, device, backend):
+    """#466: '#' in the directory or the basename, refused before any output."""
+    args = (exe, torchrun, "straka.yaml", edit, 1, work, device, backend)
+    for name, dirname, stem in (("hash in the directory", "out#dir", "case"),
+                                ("hash in the basename", "hash", "ca#se")):
+        # the netcdf entry comes first, so a refusal at the first write is late
+        case, run = launch(name, *args, types=("netcdf", "nczarr"), dirname=dirname,
+                           stem=stem, text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT)
+        want = f"Output type 'nczarr' cannot write to '{case / stem}' (outputs/1)"
+        written = sorted(p.name for p in case.iterdir() if p.name != f"{stem}.yaml")
+        reason = next((ln.strip() for ln in run.stdout.splitlines() if "what()" in ln), "")
+        print(f"{name}: exit {run.returncode}, wrote {written}, {reason}", flush=True)
+        if run.returncode == 0 or want not in run.stdout or written:
+            bad.append(f"{name}: not refused by name at setup (wrote {written}): {reason}")
+        case, _ = launch(name + ", netcdf only", *args, types=("netcdf",),
+                         dirname=dirname + "_nc", stem=stem, check=True)
+        if len(outputs_of(case, stem, 0, "nc")) != 3:
+            bad.append(f"{name}: the netcdf entry did not write its three files")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", required=True)
@@ -256,6 +280,11 @@ def main():
         small(cfg)
         cfg["distribute"].update({"layout": "cubed", "nb1": 2, "nb2": 2})
 
+    def single(cfg):
+        cfg["geometry"]["cells"].update({"nx1": 16, "nx2": 32})
+        cfg["distribute"].update({"layout": "slab", "nb2": 1, "nb3": 1,
+                                  "blocks_per_process": 1})
+
     # x1 is [0, 6.4e3), x2 and x3 are [0, 25.6e3)
     slices = [{"x1_slice": [1050.0, 3050.0]},
               {"x2_slice": [3000.0, 9000.0, 21000.0]},
@@ -286,6 +315,9 @@ def main():
              device, backend, slices, [[0, 1, 2, 3], [0, 1, 3], [0, 1, 2, 3], [0, 1]])
     run_case("split", exes["straka"], torchrun, "straka.yaml", split, 1, work, bad,
              device, backend, slices, [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3], [0]])
+    run_case("paths", exes["straka"], torchrun, "straka.yaml", single, 1, work, bad,
+             device, backend, dirname="out %20 %dir", stem="ca %20 %se")
+    check_hash_refused(exes["straka"], torchrun, single, work, bad, device, backend)
     for b in bad[:40]:
         print("FAIL", b, flush=True)
     if bad:
