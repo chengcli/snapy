@@ -132,6 +132,9 @@ class ColumnSettling:
             or self.faces.dtype != torch.float64
         ):
             raise ValueError("expected matching FP64 block and hydro_u")
+        # A reference can be installed by initialize() after construction.
+        if self.block.anomaly():
+            raise ValueError("settling requires total-state hydro_u, not departures")
         if self.block.has_embedded_boundary():
             raise ValueError("cut cells require native sedimentation")
         active = hydro_u[self.sl]
@@ -140,8 +143,10 @@ class ColumnSettling:
         if distance == 0:
             return export
         u = active.clone()
-        if not torch.isfinite(u).all() or (u[self.row] < 0).any():
-            raise ValueError("invalid input to settling")
+        if not torch.isfinite(u).all():
+            raise ValueError("nonfinite input to settling")
+        if (u[self.row] < 0).any():
+            raise ValueError("negative condensate density in settling")
         if self.method == "semi-lagrangian":
             steps = 1
             weights = _remap(self.faces, distance, self.radius)
