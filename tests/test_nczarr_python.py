@@ -13,6 +13,11 @@ NetCDF file, no more and no fewer. Nothing is combined (CANOE-118).
   slab     straka, two processes with two blocks each (x2 split in four)
   wide     straka, one block 600 cells wide in x2 (chunks capped at 256)
   sphere   shallow_splash_mesh6, one process with the six panels
+  slices   3-D straka, one process with four blocks in x2: x1, x2, x3 and
+           x1+x2 slices, one nczarr and one netcdf entry each; a block that
+           holds none of the x2 slices writes neither
+  split    the same slices with the blocks split in x1 and x2 (two by two), so
+           the upper blocks hold none of the x1 slices
 
 A stale store left at the first step's path (a crashed run) is replaced as a
 whole, so a reader sees only the new variables.
@@ -242,6 +247,21 @@ def main():
     def sphere(cfg):
         cfg["distribute"].update({"blocks_per_process": 6})
 
+    def small(cfg):  # 3-D, so every axis has planes to select
+        cfg["geometry"]["cells"].update({"nx1": 16, "nx2": 64, "nx3": 8})
+        cfg["distribute"].update({"layout": "slab", "nb2": 4, "nb3": 1,
+                                  "blocks_per_process": 4})
+
+    def split(cfg):
+        small(cfg)
+        cfg["distribute"].update({"layout": "cubed", "nb1": 2, "nb2": 2})
+
+    # x1 is [0, 6.4e3), x2 and x3 are [0, 25.6e3)
+    slices = [{"x1_slice": [1050.0, 3050.0]},
+              {"x2_slice": [3000.0, 9000.0, 21000.0]},
+              {"x3_slice": [4000.0, 20000.0]},
+              {"x1_slice": [1050.0, 3050.0], "x2_slice": [3000.0, 9000.0]}]
+
     device = os.environ.get("DEVICE", "cpu")
     backend = "ucx" if device == "cuda" else "gloo"
     skipped = []
@@ -262,6 +282,10 @@ def main():
              device, backend)
     run_case("sphere", exes["shallow_splash"], torchrun, "shallow_splash_mesh6.yaml",
              sphere, 1, work, bad, device, backend)
+    run_case("slices", exes["straka"], torchrun, "straka.yaml", small, 1, work, bad,
+             device, backend, slices, [[0, 1, 2, 3], [0, 1, 3], [0, 1, 2, 3], [0, 1]])
+    run_case("split", exes["straka"], torchrun, "straka.yaml", split, 1, work, bad,
+             device, backend, slices, [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3], [0]])
     for b in bad[:40]:
         print("FAIL", b, flush=True)
     if bad:
