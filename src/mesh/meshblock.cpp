@@ -209,6 +209,9 @@ void MeshBlockImpl::reset() {
   _eb.reset();
   _eb_regular.reset();
   _eb_update.reset();
+  if (phydro->picorr)
+    phydro->picorr->counterflow_enabled(
+        policy.row(Quantity::kImplicit).compute);
 
   // dimensions
   int nc1 = options->coord()->nc1();
