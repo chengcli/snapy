@@ -23,6 +23,7 @@ dt = 20 s (vertical acoustic Courant number about 4), 20 steps, from the
 key's column plus a 1e-3 pressure pulse on panel 1.
 """
 import argparse
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -186,7 +187,9 @@ def score(tag, p32, h32, p64, h64, rows):
               f"{'ok' if ok else 'FAIL'}", flush=True)
     for arm, history in (("P32", h32), ("P64", h64)):
         ms, mw, es, ew = residuals(history)
-        ok = max(ms, es) <= STEP_TOL and max(mw, ew) <= WINDOW_TOL
+        # each value on its own: Python's max() can drop a NaN
+        ok = all(math.isfinite(r) and r <= tol for r, tol in (
+            (ms, STEP_TOL), (es, STEP_TOL), (mw, WINDOW_TOL), (ew, WINDOW_TOL)))
         failures += [] if ok else [f"{tag} {arm} budget"]
         print(f"  {arm} mass {ms:.3e}/step {mw:.3e}/window; E+P {es:.3e}/step "
               f"{ew:.3e}/window {'ok' if ok else 'FAIL'}", flush=True)
