@@ -212,15 +212,29 @@ before filtering, and in a stratified column that mismatch feeds short
 gravity waves at every step. The second solve moves tracers and species with
 its vertical mass transfer, and its transfers, clamps and failures are booked
 like those of the first. Coriolis and metric terms use the first solve's mass
-transfer only. Each filtered stage therefore costs two column solves.
+transfer only.
+
+Each filtered stage therefore solves every column twice, with the same matrix.
+With ``implicit-scheme: 9`` the first solve keeps its factors, and the second
+only substitutes its own right-hand side. With ``implicit-scheme: 1`` the
+second solve assembles and factors the matrix again. Each solve decides on its
+own which columns need the FP64 retry of an FP32 solve, and a retried column
+always builds its own factors.
 
 User stage forcings and RK combination follow the filter. The last stage
 then applies saturation adjustment and any registered kinetics.
 Each RK stage uses its own current primitive state.
 The stage's Euler candidate becomes :math:`U'_i+\delta U_i+\Delta U_i`,
-with the additional exchange :math:`\Delta U_i` defined below. The method
-uses no elliptic solve. It leaves registered face fluxes unchanged, so a
-regional budget based only on face fluxes misses the extra transfers.
+with the additional exchange :math:`\Delta U_i` defined below. With the
+vertical implicit correction on, :math:`\mathcal V(\Delta U)_i` replaces
+:math:`\Delta U_i`. The method uses no elliptic solve.
+
+The filter's own exchange is not added to the registered face fluxes in any
+direction, so a regional budget based only on face fluxes misses it. The
+second column solve does change the registered :math:`x_1` flux. It adds its
+vertical transfers of dry air, species and tangential momentum to those of the
+first solve. Its changes in vertical momentum and energy are recorded as cell
+sources, like the first solve's.
 
 For the ideal-moist EOS, let :math:`Y_s=\rho_s/\rho`,
 :math:`\rho=\sum_s\rho_s`, :math:`\boldsymbol u=\boldsymbol m/\rho`
@@ -391,9 +405,11 @@ linearized column update is
 
 Only the matrix uses the weighted time step. The filter projects the
 completed increment, including the column update and subsequent native
-sources, and exchanges mass **at fixed height**. The RK combination
-then weights the result. This ordering preserves the native vertical
-transport, its work and its tracer correction.
+sources, and exchanges mass **at fixed height**. A second column solve with
+the same matrix then takes this exchange as its right-hand side, so that the
+vertical momentum follows the filtered pressure. The RK combination weights
+the result. The first solve's vertical transport, its work and its tracer
+correction stay in the increment, and the second solve adds its own.
 
 In a vertical plane, sum the coefficients over the vertical offsets.
 Writing :math:`L` for a shift by one horizontal cell gives
@@ -406,8 +422,9 @@ Writing :math:`L` for a shift by one horizontal cell gives
 In 3D, restrict :math:`Q` and the final pair transfers to the four
 horizontal face neighbors. The original strength ramp still applies.
 The response to any purely vertical wave is unity, and a single
-column bypasses the filter. No vertical packet exchange or additional
-vertical gravity work is needed in this mode.
+column bypasses the filter. The filter itself needs no vertical packet
+exchange or gravity work in this mode. The second column solve accounts for
+the work of the mass it moves vertically.
 
 Horizontal momentum at large CFL
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1456,7 +1473,9 @@ Implementation map
   ``src/mesh/meshblock_advance.cpp`` applies it once both increments
   are complete. ``src/hydro/acoustic_filter.cpp`` selects the
   operator, exchanges fields, transforms velocities and adds gravity work.
-* ``src/hydro/hydro.cpp`` combines the acoustic and source step limits.
+* ``src/hydro/hydro.cpp`` passes the exchange through the second column solve
+  and combines the acoustic and source step limits.
+  ``src/implicit/implicit_hydro.cpp`` keeps the first solve's factors for it.
   ``src/sedimentation/sed_hydro.cpp`` supplies the terminal speed bound.
 * ``src/hydro/acoustic_filter.h`` defines ``AcousticFilter<Real>`` once for
   both precisions and devices. The host selects ``float`` or ``double``
