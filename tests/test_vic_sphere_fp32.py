@@ -7,11 +7,11 @@ under dynamics.perturbation with precision: float32
                 selects on the sphere, the key-on FP32 run (P32) reproduces
                 the key-on FP64 run (P64) within the #419 row "Dry moving flow
                 and closed-domain budgets": per scored field relative L2 <=
-                2e-4 and normalized Linf <= 1e-3; P32 mass and E + P
-                residuals <= 1e-6 per step and <= 1e-5 over the window,
-                normalized by the initial totals. Mass and P count dry air
-                and all water; P is the corrected potential energy the x1
-                gravity work keeps exact (test_pert_sphere.corrected_pe).
+                2e-4 and normalized Linf <= 1e-3; mass and E + P residuals
+                of P32 and of P64 <= 1e-6 per step and <= 1e-5 over the
+                window, normalized by the initial totals. Mass and P count
+                dry air and all water; P is the corrected potential energy the
+                x1 gravity work keeps exact (test_pert_sphere.corrected_pe).
                 Momentum rows share the momentum scale. Arms: dry VIC 9 and 1, moist VIC 9 (H2O vapor
                 and cloud, LMARS, limiter on), and dry VIC 9 with P32 on two
                 ranks under torchrun (Gloo; UCX on two CUDA devices); CPU and,
@@ -187,7 +187,7 @@ def score(tag, p32, h32, p64, h64, rows):
     for arm, history in (("P32", h32), ("P64", h64)):
         ms, mw, es, ew = residuals(history)
         ok = max(ms, es) <= STEP_TOL and max(mw, ew) <= WINDOW_TOL
-        failures += [] if ok or arm == "P64" else [f"{tag} {arm} budget"]
+        failures += [] if ok else [f"{tag} {arm} budget"]
         print(f"  {arm} mass {ms:.3e}/step {mw:.3e}/window; E+P {es:.3e}/step "
               f"{ew:.3e}/window {'ok' if ok else 'FAIL'}", flush=True)
     return failures
