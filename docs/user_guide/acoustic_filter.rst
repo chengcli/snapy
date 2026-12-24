@@ -365,12 +365,16 @@ steady.
 high and :math:`N\Delta t\approx0.2`, a wave of three cells along each horizontal
 direction grows by 6% per step at a CFL of 1.8 and decays at 1.7.
 
-**Growth in uniform wind, on both codes.** Longer waves, mostly of about 6 cells,
-also grow in wide cells at a CFL of 1.5, with the second column solve (#480) and
-without it (main ``26c5f0c8``). The table gives the growth per step (the factor
-minus 1) of the fastest wave over all winds run, at an aspect ratio of 20 and
-:math:`N\Delta t=0.2`, with the same step on both codes. The layer thickness
-depends on the wind; the depth is for the wind of the #480 column:
+**Growth in uniform wind, on both codes.** The limit of 1.5 is set by the wave of
+three cells. It does not remove a second growth, mostly in waves of about 6 cells,
+which occurs with the second column solve (#480) and without it (main).
+
+Setup: aspect ratio 20, :math:`N\Delta t=0.2`, uniform wind, dry isothermal
+column, CPU, FP64, #480 at ``68685e3e`` against main ``26c5f0c8``, the same step
+on both codes. Each rate is the growth per step (the factor minus 1) of the
+fastest wave over the winds run. At 144 and 192 levels only the three fastest
+winds were run. The layer thickness depends on the wind; the depth is for the
+wind of the #480 column.
 
 ====== ========== ====== ====== =====
 Levels Depth (km) #480   main   Ratio
@@ -384,11 +388,11 @@ Levels Depth (km) #480   main   Ratio
 ====== ========== ====== ====== =====
 
 In columns of 60 and 72 levels (9 to 11 km) the second column solve makes the
-fastest wave grow more than twice as fast. In tall columns both codes reach 6 to
-7% per step, and the rates were still rising at 192 levels. At rest, in the same
-columns of 48, 72 and 96 levels, only main grows, by 0.0012 to 0.0018 per step.
-The cause is unknown. These runs cover uniform wind along x2 and at 45 degrees,
-up to Mach 0.6, on CPU in FP64, see
+fastest wave grow more than twice as fast. At 192 levels both codes reach 6 to 7%
+per step and the rates were still rising, so this is not an upper bound. Only the
+ratio has converged, to about 1.07. At rest, in the same columns of 48, 72 and 96
+levels, only main grows, by 0.0012 to 0.0018 per step. The cause is unknown. The
+winds were along x2 and at 45 degrees, up to Mach 0.6, see
 `this comment on #486 <https://github.com/chengcli/snapy/issues/486#issuecomment-8019233617>`__.
 
 **Slow growth at rest.** On a C24 sphere with 8 levels at rest,
