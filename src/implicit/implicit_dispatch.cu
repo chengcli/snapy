@@ -81,16 +81,23 @@ void donor_cap_cuda(at::Tensor &P, at::Tensor const &held, int is, int ie) {
       scalar_t inflow = 0;
       for (int i = ie; i >= is + 1; --i) {
         if (qc[i] < 0) {
-          qc[i] = ::max(qc[i], -(hc[i] + inflow));
+          scalar_t room = ::max(hc[i] + inflow, scalar_t(0));
+          if (i < ie) {  // share the room with an upward send through the face
+                         // above
+            scalar_t up = ::max(qc[i + 1], scalar_t(0));
+            if (up > 0 && up - qc[i] > room)
+              room = room * (-qc[i] / (up - qc[i]));
+          }
+          qc[i] = ::max(qc[i], -room);
           inflow = -qc[i];
         } else {
           inflow = 0;
         }
       }
-      scalar_t avail = hc[is];
+      scalar_t avail = ::max(hc[is], scalar_t(0));
       for (int i = is + 1; i <= ie; ++i) {
         if (qc[i] > 0) qc[i] = ::min(qc[i], avail);
-        avail = hc[i] + qc[i];
+        avail = ::max(hc[i] + qc[i], scalar_t(0));
       }
     });
   });

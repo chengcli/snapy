@@ -125,16 +125,16 @@ TEST(vic_clamp_inflow,
      negative_species_fraction_keys_on_the_requested_transfer) {
   Column c;
   double const explicit_du[kCell] = {0.0, 0.0, 0.0};
-  double const phi[kCell] = {-0.5, 0.5,
-                             0.0};  // the solve sends 0.5 up from cell 0
+  double const phi[kCell] = {-0.9, 0.9,
+                             0.0};  // the solve sends 0.9 up from cell 0
   c.set(explicit_du, phi);
   c.w[snap::ICY * kStride1 + 0] = -0.2;  // donor species fraction below zero
   c.w[snap::ICY * kStride1 + 1] = 0.1;   // the upper cell holds 0.1 of species
   c.w[snap::ICY * kStride1 + 2] = 0.1;
   c.run(1);
-  EXPECT_NEAR(c.face(1), 0.5 * 1.2, 1e-12);  // dry goes up with dryfrac 1.2
+  EXPECT_NEAR(c.face(1), 0.9 * 1.2, 1e-12);  // dry goes up with dryfrac 1.2
   EXPECT_EQ(c.mark(0), 0.);
-  // species: requested 0.5 * (-0.2) = -0.1 downward out of cell 1, which
+  // species: requested 0.9 * (-0.2) = -0.18 downward out of cell 1, which
   // holds 0.1 (less the 4096 ulp margin): limited to just under 0.1
   EXPECT_LE(c.species(1), 0.);
   EXPECT_NEAR(c.species(1), -0.1, 1e-9);

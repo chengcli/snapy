@@ -100,6 +100,7 @@ if(CUDA)
 endif()
 setup_test(test_backward_substitution)
 setup_test(test_vic_clamp_inflow)
+setup_test(test_donor_cap)
 setup_test(test_lu_failure)
 setup_test(test_redo_causes)
 setup_test(test_scalar)
@@ -688,6 +689,7 @@ endif()
 snapy_add_python_test(test_outflow_stale_ghosts TIMEOUT 120
                       LABELS "python;boundary;implicit;cubed-sphere")
 snapy_add_python_test(test_tracer_dry_convention TIMEOUT 120 LABELS "python;scalar;implicit;forcing")
+snapy_add_python_test(test_tracer_shortfall TIMEOUT 300 LABELS "python;scalar;implicit;positivity")
 snapy_add_python_test(test_mps_matches_cpu TIMEOUT 300 LABELS "python;mps")
 set_tests_properties(test_mps_matches_cpu_python PROPERTIES SKIP_RETURN_CODE 125)
 snapy_add_python_test(test_cpu_vic_dtype SCRIPT test_mps_matches_cpu.py
@@ -956,6 +958,9 @@ if(CUDA)
   snapy_add_python_test(test_tracer_dry_convention_cuda
     SCRIPT test_tracer_dry_convention.py ARGS --device cuda
     TIMEOUT 120 LABELS "python;scalar;implicit;forcing;cuda")
+  snapy_add_python_test(test_tracer_shortfall_cuda
+    SCRIPT test_tracer_shortfall.py ARGS --device cuda
+    TIMEOUT 300 LABELS "python;scalar;implicit;positivity;cuda")
   set_tests_properties(
     test_anomaly_storage_cuda_python
     test_fix_vapor_reports_failure_cuda_python
