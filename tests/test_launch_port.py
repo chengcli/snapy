@@ -2,7 +2,7 @@
 """Every torchrun launch in the tests takes a port of its own (#467).
 
 Without a port or --standalone, torchrun listens on 29500, so two launches at
-once collide (EADDRINUSE). Two checks, neither of which waits for a race:
+once collide (EADDRINUSE). Three checks, none of which waits for a race:
 
 1. Each distinct set of torchrun options that ctest runs directly starts two or
    three small ranks while torchrun's default port is taken: this script holds a
@@ -10,6 +10,8 @@ once collide (EADDRINUSE). Two checks, neither of which waits for a race:
    another port.
 2. Every launch written in tests/ and cmake/, including those in the Python
    runners and those this build does not register, passes --standalone.
+3. A rank reports its port in one write, so the reports of two ranks that share
+   a pipe cannot mix and hide one.
 
 Exit 125 (skip) when torchrun is missing.
 """
@@ -26,7 +28,8 @@ from pathlib import Path
 
 SKIP_CODE = 125
 NPROC = "--nproc-per-node"
-RANK = "import os; print('rank port', os.environ['MASTER_PORT'], flush=True)"
+RANK = r"""import os
+os.write(1, f"rank port {os.environ['MASTER_PORT']}\n".encode())"""
 
 
 def ctest_launches(ctest, build_dir):
@@ -46,6 +49,26 @@ def ctest_launches(ctest, build_dir):
             options.append(arg)
         launches.setdefault(tuple(options), []).append(test["name"])
     return launches
+
+
+def report_writes():
+    """The writes one rank makes to report its port, with Python unbuffered.
+
+    The ranks share one pipe, where only a single write stays whole: a line in
+    pieces can mix with another rank's. A datagram socket keeps writes apart.
+    """
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with ours, theirs:
+        subprocess.run([sys.executable, "-u", "-c", RANK], stdout=theirs,
+                       env=dict(os.environ, MASTER_PORT="12345"), check=True,
+                       timeout=60)
+        ours.setblocking(False)
+        writes = []
+        while True:
+            try:
+                writes.append(ours.recv(4096))
+            except BlockingIOError:
+                return writes
 
 
 def starts_beside_another(torchrun, options, port):
@@ -96,6 +119,9 @@ def main():
         return SKIP_CODE
 
     failures = []
+    writes = report_writes()
+    if writes != [b"rank port 12345\n"]:
+        failures.append(f"a rank must report its port in one write: {writes}")
     launches = ctest_launches(args.ctest, args.build_dir)
     if not launches:
         failures.append("ctest lists no torchrun launch: this check is defused")
