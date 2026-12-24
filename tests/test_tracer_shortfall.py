@@ -13,6 +13,17 @@ that cap must do, and a uniform tracer cannot see:
   pairs        a cell asked to send both ways repays a short neighbour first and
                shares only the rest (tracer high on levels 2, 3, 6 and 7, a -200 Pa
                pulse and a 7000 s step).
+And one thing the cap cannot do (#489): when the inflow into a short cell is far
+smaller than its shortfall the tracer ends clearly negative, and check_redo must
+then reject the step so that it is redone at a smaller dt:
+  low_inflow   tracer high on levels 0, 5, 6 and 7, a +300 Pa pulse and a 3500 s
+               step (jihenghu, review of #488): level 6 ends near -1.25 and the
+               step is rejected (cause "tracer"); the retry at half the step is
+               accepted with no ratio below -1e-2 times the largest ratio at the
+               step's start (FP32 and FP64).
+  zero_tracer  the pairs flow with a tracer that is zero everywhere: a tracer
+               whose largest starting ratio is not above zero is not checked, the
+               step is accepted and the tracer stays exactly zero.
 Setup (jihenghu, PR #488 review): the reference column of test_pert_sphere.py at
 rest, FP32 key, acoustic filter off, implicit-scheme 9, implicit-precision auto,
 cfl 1.2, +200 Pa on one cell (second block, interior k 0, j 2, level 4), one step
@@ -33,10 +44,19 @@ import test_pert_sphere as T  # noqa: E402
 from snapy import kIDN, kIPR  # noqa: E402
 
 TOL = 1.0e-4  # the FP32 key rounds the hydro state; a uniform ratio holds to ~1e-5 there
+REJECT_FRACTION = 1.0e-2  # check_redo's tracer limit (kTracerNegativeFraction, meshblock_redo.cpp)
+CASES = {  # pulse (Pa), step (s), levels carrying 1.001 (the others 0.001)
+    "upper_half": (200.0, 5215.0, lambda lev, nx1: lev >= nx1 // 2),
+    "alternating": (200.0, 5215.0, lambda lev, nx1: lev % 2 == 0),
+    "pairs": (-200.0, 7000.0, lambda lev, nx1: (lev % 4 == 2) | (lev % 4 == 3)),
+    "low_inflow": (300.0, 3500.0, lambda lev, nx1: (lev == 0) | (lev >= 5)),
+    "zero_tracer": (-200.0, 7000.0, None),
+}
 
 
-def run_case(case, device):
-    cfg0 = T.deck(**{"dynamics/precision": "float32", "integration/implicit-scheme": 9,
+def run_case(case, device, prec="float32"):
+    pulse, dt, high = CASES[case]
+    cfg0 = T.deck(**{"dynamics/precision": prec, "integration/implicit-scheme": 9,
                      "integration/implicit-precision": "auto", "integration/cfl": 1.2})
     cfg = copy.deepcopy(cfg0)
     cfg["scalar"] = {"nvar": 2, "names": ["tracer", "uniform"],
@@ -51,39 +71,60 @@ def run_case(case, device):
         w[kIDN] = cells[0].view(1, 1, -1)
         w[kIPR] = cells[1].view(1, 1, -1)
         if bi == 1:
-            w[kIPR, ng + 0, ng + 2, ng + 4] += -200.0 if case == "pairs" else 200.0
+            w[kIPR, ng + 0, ng + 2, ng + 4] += pulse
         lev = torch.arange(w.size(-1), device=w.device) - ng
-        if case == "upper_half":
-            r = torch.where(lev >= nx1 // 2, 1.001, 0.001)
-        elif case == "pairs":  # high on levels 2, 3, 6 and 7 (gitlinffff, review 6501201679)
-            r = torch.where((lev % 4 == 2) | (lev % 4 == 3), 1.001, 0.001)
-        else:
-            r = torch.where(lev % 2 == 0, 1.001, 0.001)
+        r = torch.zeros_like(lev, dtype=torch.float64) if high is None else torch.where(high(lev, nx1), 1.001, 0.001)
         r = torch.stack([r.double(), torch.full_like(r, 0.5, dtype=torch.float64)])
         state.append({"hydro_w": w,
                       "scalar_r": r.view(2, 1, 1, -1).expand(2, w.size(1), w.size(2), w.size(3)).clone()})
     state, _ = mesh.initialize(state)
+    mesh.set_cycle(1)
     I = (slice(ng, -ng), slice(ng, -ng), slice(ng, -ng))
-    s_min, u_dev = math.inf, 0.0
     total0 = sum(float(s["scalar_s"][0][I].sum()) for s in state)
-    dt = 7000.0 if case == "pairs" else 5215.0
-    for stage in range(len(mesh.blocks[0].module("intg").stages)):
-        mesh.forward(state, dt, stage)
-        for s in state:
-            # the mixing ratios the code maintains (per dry mass), as in the review
-            s_min = min(s_min, float(s["scalar_r"][0][I].min()))
-            u_dev = max(u_dev, float((s["scalar_r"][1][I] / 0.5 - 1.0).abs().max()))
-    redo = int(mesh.check_redo(state))
-    total = sum(float(s["scalar_s"][0][I].sum()) for s in state)
-    print(f"{case:12s}: redo={redo} min scalar_r={s_min:+.4e} uniform scalar_r departs by {u_dev:.3e} "
-          f"|total change|={abs(total / total0 - 1.0):.1e}", flush=True)
+    limit = -REJECT_FRACTION * 1.001  # the largest ratio at the step's start is 1.001
     failures = []
-    if redo != 0:
-        failures.append(f"{case}: the step was rejected (redo {redo})")
-    if s_min < 0.0:
-        failures.append(f"{case}: a tracer ratio ended negative, min {s_min:.4e}")
+    # a rejected step is redone at half the dt, as the drivers do (at most four times)
+    for attempt in range(5):
+        s_min, u_dev = math.inf, 0.0
+        for stage in range(len(mesh.blocks[0].module("intg").stages)):
+            mesh.forward(state, dt, stage)
+            for s in state:
+                # the mixing ratios the code maintains (per dry mass), as in the review
+                s_min = min(s_min, float(s["scalar_r"][0][I].min()))
+                u_dev = max(u_dev, float((s["scalar_r"][1][I] / 0.5 - 1.0).abs().max()))
+        end_min = min(float(s["scalar_r"][0][I].min()) for s in state)
+        redo = int(mesh.check_redo(state))
+        total = sum(float(s["scalar_s"][0][I].sum()) for s in state)
+        change = abs(total / total0 - 1.0) if total0 != 0.0 else abs(total)  # the zero tracer has no total to divide by
+        print(f"{case:12s} {prec} dt={dt:g}: redo={redo} min scalar_r={s_min:+.4e} (end of step {end_min:+.4e}) "
+              f"uniform scalar_r departs by {u_dev:.3e} |total change|={change:.1e}", flush=True)
+        if case == "low_inflow" and attempt == 0:
+            # the step that ends clearly negative must be rejected by the tracer check
+            if end_min >= limit:
+                failures.append(f"{case} {prec}: expected a ratio below {limit:.4e} at the end of the "
+                                f"first step, got {end_min:+.4e}")
+            if redo == 0:
+                failures.append(f"{case} {prec}: the step ending at {end_min:+.4e} was accepted")
+        elif redo != 0:
+            failures.append(f"{case} {prec}: the step of {dt:g} s was rejected (redo {redo})")
+        if redo == 0:
+            break
+        dt *= 0.5
+    else:
+        failures.append(f"{case} {prec}: no step accepted after four halvings")
+        return failures
+    # the accepted step
+    if case == "low_inflow":
+        if end_min < limit:
+            failures.append(f"{case} {prec}: the accepted step of {dt:g} s ends at {end_min:+.4e}, below {limit:.4e}")
+    elif case == "zero_tracer":
+        z_max = max(float(s["scalar_r"][0][I].abs().max()) for s in state)
+        if z_max != 0.0:
+            failures.append(f"{case} {prec}: the zero tracer moved, max |scalar_r| {z_max:.3e}")
+    elif s_min < 0.0:
+        failures.append(f"{case} {prec}: a tracer ratio ended negative, min {s_min:.4e}")
     if u_dev > TOL:
-        failures.append(f"{case}: the uniform tracer departed by {u_dev:.3e}")
+        failures.append(f"{case} {prec}: the uniform tracer departed by {u_dev:.3e}")
     return failures
 
 
@@ -95,8 +136,10 @@ def main():
         print("Skipping test_tracer_shortfall: no CUDA device")
         return 0
     failures = []
-    for case in ("upper_half", "alternating", "pairs"):
+    for case in ("upper_half", "alternating", "pairs", "zero_tracer"):
         failures += run_case(case, args.device)
+    for prec in ("float32", "float64"):
+        failures += run_case("low_inflow", args.device, prec)
     for f in failures:
         print("FAIL:", f)
     print("PASS" if not failures else f"{len(failures)} failure(s)")

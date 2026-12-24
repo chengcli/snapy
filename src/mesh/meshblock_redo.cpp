@@ -29,6 +29,15 @@
 
 namespace snap {
 
+//! the tracer check of check_redo (#489): a step whose passive tracer ends
+//! below minus this fraction of the tracer's largest ratio over the whole
+//! domain at the step's start is redone at a smaller dt (cause bit 6). The
+//! domain-wide value keeps a nearly empty column from triggering it, and the
+//! decision does not depend on the rank layout. Smaller negatives, which the
+//! column transfer's donor cap cannot always repay, stay accepted, and so
+//! does a tracer whose largest starting ratio is not above zero.
+static constexpr double kTracerNegativeFraction = 1.e-2;
+
 static void refresh_accepted_primitives(HydroImpl &hydro, Variables const &vars,
                                         EBGeometry const *eb,
                                         torch::Tensor const &neutral_u) {
@@ -51,12 +60,14 @@ int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
         << "Density/pressure at or within 0.1% of the floor, the VIC dry-gas "
            "clamp emptied a cell, the limiter patched one or found a NaN, or "
            "the saturation adjustment left a cell unadjusted, or the VIC "
-           "solve rejected a singular/near-singular or nonfinite column. "
+           "solve rejected a singular/near-singular or nonfinite column, or "
+           "a passive tracer ended clearly negative (#489). "
            "Redoing the step with smaller dt (causes:"
         << (causes & 1 ? " floor" : "") << (causes & 2 ? " clamp" : "")
         << (causes & 4 ? " limiter" : "") << (causes & 8 ? " nan" : "")
         << (causes & 16 ? " saturation" : "")
-        << (causes & 32 ? " vic-solve" : "") << ")." << std::endl;
+        << (causes & 32 ? " vic-solve" : "") << (causes & 64 ? " tracer" : "")
+        << ")." << std::endl;
     pintg->current_redo += 1;
     if (pintg->current_redo > pintg->options->max_redo() && !(causes & 32)) {
       SINFO(MeshBlock)
@@ -165,6 +176,15 @@ torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {
   auto out = torch::stack(
       {floor.to(opts), clamp, marks[0], marks[1], sat, solve, vapor, heat});
   if (nfv.defined()) nfv.zero_();  // read once: after the stack, in order
+  // the tracer check (#489), after the eight flags: per tracer its largest
+  // ratio at the step's start, then minus its smallest ratio now (covered
+  // cells count as 0); both reduce with MAX, decide_retry compares them
+  if (_tracer_r_max0.defined() && vars.count("scalar_r")) {
+    auto r = vars.at("scalar_r").index(interior);
+    if (_eb) r = torch::where(fluid.unsqueeze(0), r, zero.to(r.options()));
+    auto rmin = r.amin({1, 2, 3});
+    out = torch::cat({out, _tracer_r_max0.to(opts), (-rmin).to(opts)});
+  }
   return out;
 }
 
@@ -203,18 +223,31 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
   for (auto const &t : local)
     same_device = same_device && t.device() == local.front().device();
   std::array<bool, 6> flags{};
+  // the tracer entries after the eight flags (#489), max over local blocks
+  torch::Tensor stats;
+  auto take_stats = [&](torch::Tensor const &host) {
+    if (host.size(0) <= 8) return;
+    auto s = host.slice(0, 8).to(torch::kFloat64);
+    stats = stats.defined() ? torch::maximum(stats, s) : s;
+  };
   if (same_device) {
-    flags = read_redo_flags(torch::stack(local).amax(0));
+    auto all = torch::stack(local).amax(0).cpu();  // the one host read
+    flags = read_redo_flags(all);
+    take_stats(all);
   } else {
     for (auto const &t : local) {
-      auto f = read_redo_flags(t);
+      auto host = t.cpu();
+      auto f = read_redo_flags(host);
       for (size_t j = 0; j < flags.size(); ++j) flags[j] = flags[j] || f[j];
+      take_stats(host);
     }
   }
-  auto flag = torch::zeros({static_cast<int64_t>(flags.size())},
+  int64_t nstat = stats.defined() ? stats.size(0) : 0;
+  auto flag = torch::zeros({static_cast<int64_t>(flags.size()) + nstat},
                            torch::dtype(torch::kFloat64));
   auto f = flag.accessor<double, 1>();
   for (size_t i = 0; i < flags.size(); ++i) f[i] = flags[i] ? 1. : 0.;
+  if (nstat > 0) flag.slice(0, flags.size()).copy_(stats);
   std::vector<at::Tensor> reduced = {flag};
   auto layout = blocks.front()->get_layout();
   if (layout->has_process_group())
@@ -222,6 +255,16 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
   auto global = reduced[0].accessor<double, 1>();
   int causes = 0;
   for (size_t i = 0; i < flags.size(); ++i) causes |= (global[i] > 0.) << i;
+  // the tracer check (#489): the domain-wide largest ratio at the step's
+  // start against minus the domain-wide smallest ratio at its end; a tracer
+  // whose largest starting ratio is not above zero is not checked (a
+  // round-off negative of an empty tracer, or a negative field, would
+  // otherwise reject every step)
+  int64_t ntracer = nstat / 2, base = static_cast<int64_t>(flags.size());
+  for (int64_t t = 0; t < ntracer; ++t)
+    if (global[base + t] > 0. &&
+        global[base + ntracer + t] > kTracerNegativeFraction * global[base + t])
+      causes |= 64;
   return causes;
 }
 
