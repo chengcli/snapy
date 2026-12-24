@@ -73,7 +73,8 @@ void DISPATCH_MACRO vic_backward_substitute(
 // Dry gas and every species then move by M * y_donor per face
 // (donor-upwinded, compositionally active), with exact sequential availability
 // clamping: a face never moves more than the donor holds after the explicit
-// update. Conservation is exact by construction: every face's transfer is
+// update plus what the face above delivers to it (#484).
+// Conservation is exact by construction: every face's transfer is
 // added to one cell and subtracted from its neighbour.
 //
 // Writes ONLY the mass_fix buffer (never du), so vic_redistribute_cell stays
