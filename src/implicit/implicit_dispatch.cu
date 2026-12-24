@@ -77,9 +77,19 @@ void donor_cap_cuda(at::Tensor &P, at::Tensor const &held, int is, int ie) {
     auto hd = h.data_ptr<scalar_t>();
     at::native::launch_legacy_kernel<128, 1>(ncol, [=] __device__(int col) {
       auto qc = q + col * nc1, hc = hd + col * nc1;
+      // downward sends top-down, capped at held + delivered inflow (#484)
+      scalar_t inflow = 0;
+      for (int i = ie; i >= is + 1; --i) {
+        if (qc[i] < 0) {
+          qc[i] = ::max(qc[i], -(hc[i] + inflow));
+          inflow = -qc[i];
+        } else {
+          inflow = 0;
+        }
+      }
       scalar_t avail = hc[is];
       for (int i = is + 1; i <= ie; ++i) {
-        qc[i] = ::max(::min(qc[i], avail), -hc[i]);
+        if (qc[i] > 0) qc[i] = ::min(qc[i], avail);
         avail = hc[i] + qc[i];
       }
     });

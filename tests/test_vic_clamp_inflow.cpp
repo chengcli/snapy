@@ -17,7 +17,7 @@
 namespace {
 
 constexpr int kCell = 3;
-constexpr int kVar = snap::IPR + 1;
+constexpr int kVar = snap::ICY + 1;  // room for one species
 constexpr int kStride1 = kCell;
 constexpr int kStride2 = 1;
 
@@ -35,14 +35,26 @@ struct Column {
       delta[i](0) = explicit_du[i] + phi[i];
     }
   }
-  void run() {
+  // the same with one species of uniform mass fraction y in every cell and
+  // in the explicit update, so the mixture must stay uniform
+  void set_uniform(double const* explicit_du, double const* phi, double y) {
+    for (int i = 0; i < kCell; ++i) {
+      w[snap::ICY * kStride1 + i] = y;
+      du[snap::IDN * kStride1 + i] = explicit_du[i] * (1 - y);
+      du[snap::ICY * kStride1 + i] = explicit_du[i] * y;
+      delta[i](0) = explicit_du[i] + phi[i];
+    }
+  }
+  void run(int ny = 0) {
     snap::vic_constituent_column<double, 3>(du.data(), w.data(), mass.data(),
                                             delta.data(), vol.data(), kCell, 0,
-                                            0, kStride1, kStride2);
+                                            ny, kStride1, kStride2);
   }
   double mark(int i) const { return mass[snap::IPR * kStride1 + i]; }
   double face(int f) const { return mass[(snap::IVX + 1) * kStride1 + f]; }
+  double total(int f) const { return mass[(snap::IVX + 2) * kStride1 + f]; }
   double dry(int i) const { return mass[snap::IDN * kStride1 + i]; }
+  double species(int i) const { return mass[snap::ICY * kStride1 + i]; }
 };
 
 }  // namespace
@@ -84,4 +96,23 @@ TEST(vic_clamp_inflow, upward_outflow_limited_as_before) {
   EXPECT_EQ(c.mark(1), 0.);
   EXPECT_NEAR(c.face(1), 0.1, 1e-12);
   EXPECT_NEAR(c.face(2), 0.0, 1e-12);
+}
+
+// The species pass must count the delivered inflow the same way, or dry gas
+// passes through a cell while its species are held back and the mixture
+// changes (the "through" case of test_tracer_dry_convention).
+TEST(vic_clamp_inflow, species_follow_the_dry_gas_through_a_cell) {
+  Column c;
+  double const explicit_du[kCell] = {0.5, -1.1, 0.2};
+  double const phi[kCell] = {0.3, 0.2, -0.5};
+  double const y = 0.2;
+  c.set_uniform(explicit_du, phi, y);
+  c.run(1);
+  for (int i = 0; i < kCell; ++i) EXPECT_EQ(c.mark(i), 0.) << "cell " << i;
+  EXPECT_NEAR(c.face(1), -0.3 * (1 - y), 1e-12);
+  EXPECT_NEAR(c.face(2), -0.5 * (1 - y), 1e-12);
+  EXPECT_NEAR(c.total(1), -0.3, 1e-12);
+  EXPECT_NEAR(c.total(2), -0.5, 1e-12);
+  for (int i = 0; i < kCell; ++i)
+    EXPECT_NEAR(c.species(i), c.dry(i) * y / (1 - y), 1e-12) << "cell " << i;
 }
