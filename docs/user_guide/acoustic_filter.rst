@@ -330,7 +330,7 @@ Limit on the configured CFL
 
 The code rejects a configured CFL above 1.5, at every aspect ratio. This is an
 interim limit, see `#483 <https://github.com/chengcli/snapy/issues/483>`_ and
-`#486 <https://github.com/chengcli/snapy/issues/486>`_. The aspect ratio is the
+`#486 <https://github.com/chengcli/snapy/issues/486>`__. The aspect ratio is the
 horizontal cell size divided by the vertical one, :math:`N` is the buoyancy
 frequency, and rates are factors per step.
 
@@ -355,29 +355,51 @@ Aspect ratio Rate  Result
 
 Without the second column solve of
 `#480 <https://github.com/chengcli/snapy/pull/480>`_ (main ``26c5f0c8``) the wave
-decays in all three growing cases. An earlier check at a CFL of 1.6 had put the
-lowest onset found at low aspect ratio at a CFL of 1.51, just above the limit.
-The table shows that the wave can already grow at 1.5. An aspect ratio of 0.25 at :math:`N\Delta t=0.2` has not been
-measured, because that column does not stay steady.
+decays in all three growing cases. An earlier check had put the lowest onset
+found at low aspect ratio at a CFL of 1.51, just above the limit. The table shows
+that the wave can already grow at 1.5. An aspect ratio of 0.25 at
+:math:`N\Delta t=0.2` has not been measured, because that column does not stay
+steady.
 
 **Wide cells.** At rest, in a column of 26 levels with cells 20 times wider than
 high and :math:`N\Delta t\approx0.2`, a wave of three cells along each horizontal
 direction grows by 6% per step at a CFL of 1.8 and decays at 1.7.
 
-**Slow growth in wind.** Waves of about 5 to 23 cells grow slowly in uniform
-wind, with and without the second column solve, see #486.
+**Growth in uniform wind, on both codes.** Longer waves, mostly of about 6 cells,
+also grow in wide cells at a CFL of 1.5, with the second column solve (#480) and
+without it (main ``26c5f0c8``). The table gives the growth per step (the factor
+minus 1) of the fastest wave over all winds run, at an aspect ratio of 20 and
+:math:`N\Delta t=0.2`, with the same step on both codes. The layer thickness
+depends on the wind; the depth is for the wind of the #480 column:
 
-**[PLACEHOLDER, fill in before the push: slow-growth rates at a CFL of 1.5, with
-and without the second column solve, from #486]**
+====== ========== ====== ====== =====
+Levels Depth (km) #480   main   Ratio
+====== ========== ====== ====== =====
+48     8.3        0.0090 0.0087 1.03
+60     9.2        0.021  0.0081 2.63
+72     11.1       0.033  0.016  2.12
+96     14.8       0.049  0.035  1.40
+144    22.1       0.062  0.055  1.14
+192    29.5       0.067  0.063  1.07
+====== ========== ====== ====== =====
+
+In columns of 60 and 72 levels (9 to 11 km) the second column solve makes the
+fastest wave grow more than twice as fast. In tall columns both codes reach 6 to
+7% per step, and the rates were still rising at 192 levels. At rest, in the same
+columns of 48, 72 and 96 levels, only main grows, by 0.0012 to 0.0018 per step.
+The cause is unknown. These runs cover uniform wind along x2 and at 45 degrees,
+up to Mach 0.6, on CPU in FP64, see
+`this comment on #486 <https://github.com/chengcli/snapy/issues/486#issuecomment-8019233617>`__.
 
 **Slow growth at rest.** On a C24 sphere with 8 levels at rest,
 :math:`N\Delta t` about 28 and a CFL of 1.5, a small pressure pulse grows by a
 factor of 1.033 per step with the second column solve, against 1.019 on main
 before it, see `#485 <https://github.com/chengcli/snapy/issues/485>`_.
 
-**Not tested.** Wind that varies with height, columns from real decks, moisture,
-rotation, the sphere with wind, and FP32 and CUDA with wind. Reduce the CFL if
-retries or solution differences grow.
+**Not tested.** Other wind angles, wind at an aspect ratio above 20, wind or
+temperature that varies with height, columns from real decks, moisture, rotation,
+the sphere with wind, and FP32 and CUDA with wind. Reduce the CFL if retries or
+solution differences grow.
 
 Results at a CFL of 1.8 on this page were measured before the limit was
 lowered from 1.8 to 1.5. The current code rejects that setting.
