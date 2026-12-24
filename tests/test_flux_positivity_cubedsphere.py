@@ -23,7 +23,7 @@ import yaml
 DRIFT_TOL = 1e-13
 
 
-def run_arm(yaml_file: str, limiter: bool, device: str, flux_covariance=None):
+def run_arm(yaml_file: str, limiter: bool, device: str, flux_covariance=None, redo=True):
     import snapy
     from snapy import Mesh, MeshOptions, kIDN, kIV1, kIV2, kIV3, kIPR
 
@@ -34,6 +34,9 @@ def run_arm(yaml_file: str, limiter: bool, device: str, flux_covariance=None):
         cfg["dynamics"]["flux-covariance"] = flux_covariance == "1"
     if not limiter:
         cfg["scalar"].pop("upper-bound", None)
+    # the unlimited base arm with the covariance off is there to show the negative tracer;
+    # check_redo would now reject such steps (#489), so that arm runs with the redo off
+    cfg["integration"]["redo"] = redo
     nx = cfg["geometry"]["cells"]["nx2"]
     nlim = cfg["integration"]["nlim"]
 
@@ -100,7 +103,16 @@ def run_arm(yaml_file: str, limiter: bool, device: str, flux_covariance=None):
     tot1, rmax, rmin = totals()
     hits = sum(int(dict(b.named_buffers())["scalar.positivity_hits"].item()) for b in blocks)
     drift = ((tot1 - tot0) / tot0).abs().max().item()
-    return {"drift": drift, "max": rmax, "min": rmin, "hits": hits}
+    # the final state: finite, with positive density and pressure in every interior cell
+    finite, rho_min, p_min = True, 1e300, 1e300
+    for ib, block in enumerate(blocks):
+        sl = block.part((0, 0, 0), False)[1:]
+        w = mesh_vars[ib]["hydro_w"]
+        finite = finite and bool(torch.isfinite(mesh_vars[ib]["hydro_u"]).all()) and bool(
+            torch.isfinite(mesh_vars[ib]["scalar_s"]).all())
+        rho_min, p_min = min(rho_min, float(w[kIDN][sl].min())), min(p_min, float(w[kIPR][sl].min()))
+    return {"drift": drift, "max": rmax, "min": rmin, "hits": hits, "finite": finite,
+            "rho_min": rho_min, "p_min": p_min}
 
 
 def main(argv=None):
@@ -116,13 +128,24 @@ def main(argv=None):
         print("SKIP: cuda requested but not available")
         return 125
 
-    base = run_arm(args.yaml, False, args.device, args.flux_covariance)
+    # with the covariance off nothing limits the base arm, its tracer goes negative on purpose,
+    # and check_redo would reject those steps (#489): that arm alone runs with the redo off
+    cov_off = args.flux_covariance == "0"
+    base = run_arm(args.yaml, False, args.device, args.flux_covariance, redo=not cov_off)
     lim = run_arm(args.yaml, True, args.device, args.flux_covariance)
     for name, arm in (("base", base), ("limited", lim)):
-        print("%-8s drift=%.3e max=%.12f min=%+.3e hits=%d"
-              % (name, arm["drift"], arm["max"], arm["min"], arm["hits"]))
+        print("%-8s drift=%.3e max=%.12f min=%+.3e hits=%d finite=%s rho_min=%.6g p_min=%.6g"
+              % (name, arm["drift"], arm["max"], arm["min"], arm["hits"], arm["finite"],
+                 arm["rho_min"], arm["p_min"]))
 
     failures = []
+    for name, arm in (("base", base), ("limited", lim)):
+        if not (arm["finite"] and arm["rho_min"] > 0.0 and arm["p_min"] > 0.0):
+            failures.append("%s arm: final state not finite with positive density and pressure "
+                            "(finite=%s rho_min=%g p_min=%g)" % (name, arm["finite"], arm["rho_min"], arm["p_min"]))
+    if cov_off and not base["min"] < 0.0:
+        failures.append("base arm with the covariance off no longer goes negative (min=%g): "
+                        "it shows nothing with the redo off" % base["min"])
     if not base["drift"] < DRIFT_TOL:
         failures.append("base arm does not conserve across the seam: %g" % base["drift"])
     if not lim["drift"] < DRIFT_TOL:
