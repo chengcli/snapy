@@ -434,10 +434,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! the first attempt (reaction_set, nactive buffers of the interior shape)
   std::pair<torch::Tensor, torch::Tensor> _active_set0;
   //! the tracer check of check_redo (#489): each passive tracer's largest
-  //! mixing ratio over this block's interior at the step's start, on the
-  //! device (undefined without tracers); decide_retry takes the max over
-  //! blocks and ranks
-  torch::Tensor _tracer_r_max0;
+  //! and smallest mixing ratio over this block's interior at the step's
+  //! start, on the device (undefined without tracers); decide_retry takes
+  //! the max (and the min) over blocks and ranks
+  torch::Tensor _tracer_r_max0, _tracer_r_min0;
   //! S-K4: this block's chemistry adapter (null: none registered)
   std::shared_ptr<ChemistrySource> _chemistry;
   //! K.rst 3.5: the ThermoY prepared for the interior shape (idempotent) and

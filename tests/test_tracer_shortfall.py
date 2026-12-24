@@ -24,6 +24,23 @@ then reject the step so that it is redone at a smaller dt:
   zero_tracer  the pairs flow with a tracer that is zero everywhere: a tracer
                whose largest starting ratio is not above zero is not checked, the
                step is accepted and the tracer stays exactly zero.
+  negative_start
+               a column at rest with the tracer at 1 everywhere except one cell at
+               -0.02 (gitlinffff, review 6501752256), one 100 s step in FP64: the
+               check allows for the negative a tracer already carries at the start,
+               so the step is accepted (before that it was rejected at every step
+               size) and the lowest ratio stays within -0.02 - 1e-2.
+  negative_start_rejected
+               the low_inflow flow with the same -0.02 cell present (FP64): the
+               allowance covers only the negative already there, so the step that
+               drives level 6 to about -1.25 is still rejected, and the retry at
+               half the step is accepted within the limit.
+  relay        a short cell behind a relaying neighbour (XinyueWang05, review
+               6501678664): pulses of +330, +264 and -403 Pa on levels 7, 0 and 1,
+               an 8825 s step, tracer 1.001 on levels 2, 4, 5, 6 and 7; the column
+               holds enough within the requested transfers, so the step must be
+               accepted with no negative ratio (before the relay rule level 6
+               ended at -0.948 and the step was rejected by the tracer check).
 Setup (jihenghu, PR #488 review): the reference column of test_pert_sphere.py at
 rest, FP32 key, acoustic filter off, implicit-scheme 9, implicit-precision auto,
 cfl 1.2, +200 Pa on one cell (second block, interior k 0, j 2, level 4), one step
@@ -51,6 +68,9 @@ CASES = {  # pulse (Pa), step (s), levels carrying 1.001 (the others 0.001)
     "pairs": (-200.0, 7000.0, lambda lev, nx1: (lev % 4 == 2) | (lev % 4 == 3)),
     "low_inflow": (300.0, 3500.0, lambda lev, nx1: (lev == 0) | (lev >= 5)),
     "zero_tracer": (-200.0, 7000.0, None),
+    "relay": (((7, 330.0), (0, 264.0), (1, -403.0)), 8825.0, lambda lev, nx1: (lev == 2) | (lev >= 4)),
+    "negative_start": (0.0, 100.0, "ones"),
+    "negative_start_rejected": (300.0, 3500.0, "low_inflow_neg"),
 }
 
 
@@ -71,17 +91,28 @@ def run_case(case, device, prec="float32"):
         w[kIDN] = cells[0].view(1, 1, -1)
         w[kIPR] = cells[1].view(1, 1, -1)
         if bi == 1:
-            w[kIPR, ng + 0, ng + 2, ng + 4] += pulse
+            for level, amount in ((4, pulse),) if isinstance(pulse, float) else pulse:
+                w[kIPR, ng + 0, ng + 2, ng + level] += amount
         lev = torch.arange(w.size(-1), device=w.device) - ng
-        r = torch.zeros_like(lev, dtype=torch.float64) if high is None else torch.where(high(lev, nx1), 1.001, 0.001)
+        if high is None:
+            r = torch.zeros_like(lev, dtype=torch.float64)
+        elif high == "ones":
+            r = torch.ones_like(lev, dtype=torch.float64)
+        elif high == "low_inflow_neg":
+            r = torch.where(CASES["low_inflow"][2](lev, nx1), 1.001, 0.001)
+        else:
+            r = torch.where(high(lev, nx1), 1.001, 0.001)
         r = torch.stack([r.double(), torch.full_like(r, 0.5, dtype=torch.float64)])
-        state.append({"hydro_w": w,
-                      "scalar_r": r.view(2, 1, 1, -1).expand(2, w.size(1), w.size(2), w.size(3)).clone()})
+        r = r.view(2, 1, 1, -1).expand(2, w.size(1), w.size(2), w.size(3)).clone()
+        if high in ("ones", "low_inflow_neg") and bi == 1:
+            r[0, ng + 0, ng + 2, ng + 3] = -0.02  # one negative cell already present
+        state.append({"hydro_w": w, "scalar_r": r})
     state, _ = mesh.initialize(state)
     mesh.set_cycle(1)
     I = (slice(ng, -ng), slice(ng, -ng), slice(ng, -ng))
     total0 = sum(float(s["scalar_s"][0][I].sum()) for s in state)
-    limit = -REJECT_FRACTION * 1.001  # the largest ratio at the step's start is 1.001
+    start_max, start_min = {"negative_start": (1.0, -0.02), "negative_start_rejected": (1.001, -0.02)}.get(case, (1.001, 0.001))
+    limit = min(start_min, 0.0) - REJECT_FRACTION * start_max  # the check's limit for this tracer
     failures = []
     # a rejected step is redone at half the dt, as the drivers do (at most four times)
     for attempt in range(5):
@@ -98,7 +129,7 @@ def run_case(case, device, prec="float32"):
         change = abs(total / total0 - 1.0) if total0 != 0.0 else abs(total)  # the zero tracer has no total to divide by
         print(f"{case:12s} {prec} dt={dt:g}: redo={redo} min scalar_r={s_min:+.4e} (end of step {end_min:+.4e}) "
               f"uniform scalar_r departs by {u_dev:.3e} |total change|={change:.1e}", flush=True)
-        if case == "low_inflow" and attempt == 0:
+        if case in ("low_inflow", "negative_start_rejected") and attempt == 0:
             # the step that ends clearly negative must be rejected by the tracer check
             if end_min >= limit:
                 failures.append(f"{case} {prec}: expected a ratio below {limit:.4e} at the end of the "
@@ -114,13 +145,16 @@ def run_case(case, device, prec="float32"):
         failures.append(f"{case} {prec}: no step accepted after four halvings")
         return failures
     # the accepted step
-    if case == "low_inflow":
+    if case in ("low_inflow", "negative_start_rejected"):
         if end_min < limit:
             failures.append(f"{case} {prec}: the accepted step of {dt:g} s ends at {end_min:+.4e}, below {limit:.4e}")
     elif case == "zero_tracer":
         z_max = max(float(s["scalar_r"][0][I].abs().max()) for s in state)
         if z_max != 0.0:
             failures.append(f"{case} {prec}: the zero tracer moved, max |scalar_r| {z_max:.3e}")
+    elif case == "negative_start":
+        if end_min < limit:
+            failures.append(f"{case} {prec}: the step ends at {end_min:+.4e}, below {limit:.4e}")
     elif s_min < 0.0:
         failures.append(f"{case} {prec}: a tracer ratio ended negative, min {s_min:.4e}")
     if u_dev > TOL:
@@ -136,8 +170,10 @@ def main():
         print("Skipping test_tracer_shortfall: no CUDA device")
         return 0
     failures = []
-    for case in ("upper_half", "alternating", "pairs", "zero_tracer"):
+    for case in ("upper_half", "alternating", "pairs", "zero_tracer", "relay"):
         failures += run_case(case, args.device)
+    for case in ("negative_start", "negative_start_rejected"):
+        failures += run_case(case, args.device, "float64")
     for prec in ("float32", "float64"):
         failures += run_case("low_inflow", args.device, prec)
     for f in failures:

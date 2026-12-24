@@ -30,12 +30,15 @@
 namespace snap {
 
 //! the tracer check of check_redo (#489): a step whose passive tracer ends
-//! below minus this fraction of the tracer's largest ratio over the whole
-//! domain at the step's start is redone at a smaller dt (cause bit 6). The
-//! domain-wide value keeps a nearly empty column from triggering it, and the
-//! decision does not depend on the rank layout. Smaller negatives, which the
-//! column transfer's donor cap cannot always repay, stay accepted, and so
-//! does a tracer whose largest starting ratio is not above zero.
+//! below the tracer's smallest ratio at the step's start (if negative) minus
+//! this fraction of its largest ratio, both over the whole domain, is redone
+//! at a smaller dt (cause bit 6). The domain-wide values keep a nearly empty
+//! column from triggering it, and the decision does not depend on the rank
+//! layout. Smaller negatives, which the column transfer's donor cap cannot
+//! always repay, stay accepted; so does a tracer whose largest starting
+//! ratio is not above zero, and a negative a tracer already carries at the
+//! step's start (a signed tracer, a restart), which a smaller step could
+//! not remove.
 static constexpr double kTracerNegativeFraction = 1.e-2;
 
 static void refresh_accepted_primitives(HydroImpl &hydro, Variables const &vars,
@@ -177,13 +180,15 @@ torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {
       {floor.to(opts), clamp, marks[0], marks[1], sat, solve, vapor, heat});
   if (nfv.defined()) nfv.zero_();  // read once: after the stack, in order
   // the tracer check (#489), after the eight flags: per tracer its largest
-  // ratio at the step's start, then minus its smallest ratio now (covered
-  // cells count as 0); both reduce with MAX, decide_retry compares them
+  // ratio at the step's start, minus its smallest ratio now, and minus its
+  // smallest ratio at the start (covered cells count as 0); all reduce with
+  // MAX, decide_retry compares them
   if (_tracer_r_max0.defined() && vars.count("scalar_r")) {
     auto r = vars.at("scalar_r").index(interior);
     if (_eb) r = torch::where(fluid.unsqueeze(0), r, zero.to(r.options()));
     auto rmin = r.amin({1, 2, 3});
-    out = torch::cat({out, _tracer_r_max0.to(opts), (-rmin).to(opts)});
+    out = torch::cat({out, _tracer_r_max0.to(opts), (-rmin).to(opts),
+                      (-_tracer_r_min0).to(opts)});
   }
   return out;
 }
@@ -255,16 +260,19 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
   auto global = reduced[0].accessor<double, 1>();
   int causes = 0;
   for (size_t i = 0; i < flags.size(); ++i) causes |= (global[i] > 0.) << i;
-  // the tracer check (#489): the domain-wide largest ratio at the step's
-  // start against minus the domain-wide smallest ratio at its end; a tracer
-  // whose largest starting ratio is not above zero is not checked (a
+  // the tracer check (#489): minus the domain-wide smallest ratio at the
+  // step's end against the fraction of the domain-wide largest ratio at its
+  // start plus the negative the tracer already carried at the start; a
+  // tracer whose largest starting ratio is not above zero is not checked (a
   // round-off negative of an empty tracer, or a negative field, would
   // otherwise reject every step)
-  int64_t ntracer = nstat / 2, base = static_cast<int64_t>(flags.size());
-  for (int64_t t = 0; t < ntracer; ++t)
-    if (global[base + t] > 0. &&
-        global[base + ntracer + t] > kTracerNegativeFraction * global[base + t])
+  int64_t ntracer = nstat / 3, base = static_cast<int64_t>(flags.size());
+  for (int64_t t = 0; t < ntracer; ++t) {
+    double rmax0 = global[base + t], neg_end = global[base + ntracer + t],
+           neg0 = std::max(global[base + 2 * ntracer + t], 0.);
+    if (rmax0 > 0. && neg_end > kTracerNegativeFraction * rmax0 + neg0)
       causes |= 64;
+  }
   return causes;
 }
 

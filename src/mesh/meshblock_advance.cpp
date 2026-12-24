@@ -186,8 +186,10 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
         r = torch::where(fluid.unsqueeze(0), r, torch::zeros({}, r.options()));
       }
       _tracer_r_max0 = r.amax({1, 2, 3});
+      _tracer_r_min0 = r.amin({1, 2, 3});
     } else {
       _tracer_r_max0 = torch::Tensor();
+      _tracer_r_min0 = torch::Tensor();
     }
     // the EfStatus meters too: a rejected attempt's census is dropped
     for (int s = EfStatus::kPosHits; s < EfStatus::kNumSlots; ++s)
