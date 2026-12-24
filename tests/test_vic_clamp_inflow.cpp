@@ -116,3 +116,29 @@ TEST(vic_clamp_inflow, species_follow_the_dry_gas_through_a_cell) {
   for (int i = 0; i < kCell; ++i)
     EXPECT_NEAR(c.species(i), c.dry(i) * y / (1 - y), 1e-12) << "cell " << i;
 }
+
+// A negative species fraction in the donor cell sends the species the other
+// way from the dry gas: Mf > 0 (total mass up) with y < 0 asks for a DOWNWARD
+// species transfer, which must be limited by the upper cell's species
+// content, as main does, and not pass unchecked because Mf is positive.
+TEST(vic_clamp_inflow,
+     negative_species_fraction_keys_on_the_requested_transfer) {
+  Column c;
+  double const explicit_du[kCell] = {0.0, 0.0, 0.0};
+  double const phi[kCell] = {-0.5, 0.5,
+                             0.0};  // the solve sends 0.5 up from cell 0
+  c.set(explicit_du, phi);
+  c.w[snap::ICY * kStride1 + 0] = -0.2;  // donor species fraction below zero
+  c.w[snap::ICY * kStride1 + 1] = 0.1;   // the upper cell holds 0.1 of species
+  c.w[snap::ICY * kStride1 + 2] = 0.1;
+  c.run(1);
+  EXPECT_NEAR(c.face(1), 0.5 * 1.2, 1e-12);  // dry goes up with dryfrac 1.2
+  EXPECT_EQ(c.mark(0), 0.);
+  // species: requested 0.5 * (-0.2) = -0.1 downward out of cell 1, which
+  // holds 0.1 (less the 4096 ulp margin): limited to just under 0.1
+  EXPECT_LE(c.species(1), 0.);
+  EXPECT_NEAR(c.species(1), -0.1, 1e-9);
+  EXPECT_GE(c.species(1) + 0.1, 0.);  // never below the kept margin
+  EXPECT_NEAR(c.species(0), -c.species(1), 1e-12);
+  EXPECT_EQ(c.species(2), 0.);
+}
