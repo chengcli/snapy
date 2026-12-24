@@ -400,6 +400,35 @@ levels, only main grows, by 0.0012 to 0.0018 per step. The cause is unknown. The
 winds were along x2 and at 45 degrees, up to Mach 0.6, see
 `this comment on #486 <https://github.com/chengcli/snapy/issues/486#issuecomment-8019233617>`__.
 
+**Growth at aspect ratios of 1.25 to 10.** The growth in uniform wind also occurs
+here, with the second column solve (#480) and without it (main). At a CFL of 1.5
+and 72 levels, the largest growth per step in percent at each :math:`N\Delta t`
+is:
+
+================= ======= ======= ======= ======= ======= =======
+:math:`N\Delta t` 0.2             0.1             0.05
+----------------- --------------- --------------- ---------------
+Aspect ratio      with    without with    without with    without
+================= ======= ======= ======= ======= ======= =======
+1.25              7.98    7.88    3.41    3.39    1.38    1.38
+1.5               7.98    7.89    3.40    3.38    1.37    1.37
+2                 7.92    7.80    3.38    3.35    1.36    1.36
+3                 7.78    7.64    3.32    3.29    1.33    1.32
+5                 7.50    7.24    3.16    3.10    1.24    1.22
+10                6.47    5.68    2.55    2.29    0.88    0.80
+================= ======= ======= ======= ======= ======= =======
+
+The columns are dry and isothermal, on CPU in FP64, #480 at ``25cf3931`` against
+main ``26c5f0c8``. Each rate is the largest over wind at Mach 0.5 and 0.64, along
+the grid and at 45 degrees. The fastest waves are about 6 to 10 cells long in
+each horizontal direction. Only an aspect ratio of 1.25 was run above 72 levels:
+at :math:`N\Delta t=0.2` and 96 levels the rates are 8.06% with and 7.92% without
+the second column solve. Taller columns at aspect ratios of 3 to 10 may grow
+faster. These are long-term rates, and growth from noise can be faster at first,
+about 10% per step in the 72-level column at an aspect ratio of 1.25 and
+:math:`N\Delta t=0.2`. The cause is unknown, see
+`this scan on #486 <https://github.com/chengcli/snapy/issues/486#issuecomment-8043233944>`__.
+
 **Slow growth at rest.** On a C24 sphere with 8 levels at rest,
 :math:`N\Delta t` about 28 and a CFL of 1.5, a small pressure pulse grows by a
 factor of 1.033 per step with the second column solve, against 1.019 on main
