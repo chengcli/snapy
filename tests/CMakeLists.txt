@@ -1143,6 +1143,18 @@ if (NOT APPLE)
       LABELS "output;examples"
     )
 
+    # and that test fails, not skips, when its launch dies (#467)
+    add_test(
+      NAME test_combine_root_throw_launch
+      COMMAND ${Python3_EXECUTABLE}
+              ${CMAKE_CURRENT_SOURCE_DIR}/test_combine_root_throw_launch.py
+    )
+    set_tests_properties(test_combine_root_throw_launch PROPERTIES
+      TIMEOUT 60
+      SKIP_RETURN_CODE 125
+      LABELS "output"
+    )
+
     set(restart_tests
       cycle_limit
       dt_change

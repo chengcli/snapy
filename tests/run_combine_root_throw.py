@@ -13,11 +13,13 @@ the next collective and is torn down by torchrun without a word of its own.
 
   python run_combine_root_throw.py --build-dir <build> --build-type release
 
-Exit 125 (skip) when torchrun is missing or when the build has no NetCDF, in
-which case no part file is written and there is nothing to combine.
+Exit 125 (skip) when torchrun is missing or when the build has no NetCDF
+(configure.h), so there is nothing to combine. A launch that dies before the
+combine is a failure, not a skip.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +50,10 @@ def main() -> int:
   torchrun = shutil.which("torchrun")
   if torchrun is None:
     print("Skipping test_combine_root_throw: torchrun not found")
+    return SKIP_CODE
+  if not re.search(r"^#define NETCDFOUTPUT\b", (build_dir / "configure.h").read_text(),
+                   re.MULTILINE):
+    print("Skipping test_combine_root_throw: this build writes no netcdf")
     return SKIP_CODE
 
   case_dir = tests_dir / "combine_root_throw"
@@ -94,8 +100,8 @@ def main() -> int:
 
   parts = sorted(case_dir.glob("combine_root.block*.out0.00000.nc"))
   if not parts and not any(MESSAGE in t for t in streams.values()):
-    print("Skipping test_combine_root_throw: this build writes no netcdf")
-    return SKIP_CODE
+    print(f"FAIL: the launch ended (exit {proc.returncode}) before the combine")
+    return 1
   if proc.returncode == 0:
     print("FAIL: the run finished although the root's combine failed")
     return 1
