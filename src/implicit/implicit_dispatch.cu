@@ -66,7 +66,7 @@ template void vic_stage<CudaColumns>(at::TensorIterator&, VicParams const&);
 
 // the donor sweep of MeshBlock's implicit tracer transfer, one thread per
 // column, so no host read decides whether it binds
-void donor_cap_cuda(at::Tensor &P, at::Tensor const &held, int is, int ie) {
+void donor_cap_cuda(at::Tensor& P, at::Tensor const& held, int is, int ie) {
   at::cuda::CUDAGuard device_guard(P.device());
   TORCH_CHECK(P.is_contiguous() && P.sizes() == held.sizes());
   auto h = held.contiguous();
@@ -78,19 +78,36 @@ void donor_cap_cuda(at::Tensor &P, at::Tensor const &held, int is, int ie) {
     at::native::launch_legacy_kernel<128, 1>(ncol, [=] __device__(int col) {
       auto qc = q + col * nc1, hc = hd + col * nc1;
       // downward sends top-down, capped at held + delivered inflow (#484)
-      scalar_t inflow = 0;
+      scalar_t inflow = 0, rem_up = 0;
       for (int i = ie; i >= is + 1; --i) {
-        if (qc[i] < 0) {
-          scalar_t room = ::max(hc[i] + inflow, scalar_t(0));
-          if (i < ie) {  // share the room with an upward send through the face
-                         // above
-            scalar_t up = ::max(qc[i + 1], scalar_t(0));
-            if (up > 0 && up - qc[i] > room)
-              room = room * (-qc[i] / (up - qc[i]));
+        scalar_t q = qc[i];
+        scalar_t room = ::max(hc[i] + inflow, scalar_t(0));
+        if (q < 0) {
+          // repay a short neighbour on either side first, then share the
+          // rest between the downward and the upward request
+          scalar_t down_req = -q;
+          scalar_t up_req =
+              i < ie ? ::max(qc[i + 1], scalar_t(0)) : scalar_t(0);
+          scalar_t short_dn = ::max(-hc[i - 1], scalar_t(0));
+          scalar_t short_up =
+              i < ie ? ::max(-rem_up, scalar_t(0)) : scalar_t(0);
+          scalar_t give_dn = ::min(down_req, short_dn);
+          scalar_t give_up = ::min(up_req, short_up);
+          scalar_t tot = give_dn + give_up;
+          if (tot > room) {
+            give_dn *= room / tot;
+            give_up *= room / tot;
           }
-          qc[i] = ::max(qc[i], -room);
-          inflow = -qc[i];
+          scalar_t rest = room - give_dn - give_up;
+          scalar_t d2 = down_req - give_dn;
+          scalar_t need = d2 + (up_req - give_up);
+          scalar_t share_dn = need > rest ? rest * d2 / need : d2;
+          q = ::max(q, -(give_dn + share_dn));
+          qc[i] = q;
+          rem_up = hc[i] + inflow + q;
+          inflow = -q;
         } else {
+          rem_up = hc[i] + inflow;
           inflow = 0;
         }
       }
