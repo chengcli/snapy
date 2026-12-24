@@ -9,6 +9,7 @@ option(FULL_TESTS "Include additional reference and decomposition tests" OFF)
 option(BUILD_EXAMPLES "Build examples" OFF)
 option(CUDA "Enable CUDA support" OFF)
 option(NETCDF "Build with netcdf support" ON)
+option(NCZARR "Build with NCZarr output (Zarr v2 through netCDF-C)" OFF)
 option(ADIOS2 "Build with ADIOS2 output (BP5, SST)" OFF)
 if(APPLE)
   option(UCX "Build the UCX communication backend" OFF)
@@ -125,7 +126,9 @@ find_package(Harp REQUIRED)
 # >= 2.7.4: the per-species eval_const_cv_pressure_delta (kintera #174), used
 # by IdealMoistImpl::perturbations for p' without the cancelling composition
 # products (CANOE-137)
-find_package(Kintera 2.7.4 REQUIRED)
+# >= 2.7.8: ThermoY saturation_reference() and saturation_increments() (kintera
+# #179), used by dynamics.phase-precision: float32 (#463)
+find_package(Kintera 2.7.8 REQUIRED)
 #include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/kintera.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/fmt.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/gtest.cmake)

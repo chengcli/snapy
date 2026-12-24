@@ -6,7 +6,7 @@ enable_testing()
 
 add_executable(test_acoustic_filter test_acoustic_filter.cpp)
 target_include_directories(test_acoustic_filter PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR})
-foreach(case jacobian conservation cloud_edge tracer_pair cosine panel_regions)
+foreach(case jacobian conservation cloud_edge trace_donor tracer_pair cosine panel_regions)
   add_test(NAME test_acoustic_filter_${case} COMMAND test_acoustic_filter --case ${case})
 endforeach()
 # The mesh executable defaults to the partition comparison.
@@ -33,8 +33,21 @@ setup_test(test_acoustic_filter_increment)
 add_test(NAME test_acoustic_filter_increment_mp.${buildl}
   COMMAND torchrun --standalone --no-python --nproc-per-node=2
     $<TARGET_FILE:test_acoustic_filter_increment.${buildl}>)
+# a rounding-size change of the initial state must stay at rounding size (#469)
+# and a cloud of rounding size must not close its donor, on the CPU and on CUDA
+foreach(case rounding trace_donor)
+  add_test(NAME test_acoustic_filter_increment_${case}.${buildl}
+    COMMAND test_acoustic_filter_increment.${buildl} --case ${case})
+  add_test(NAME test_acoustic_filter_increment_${case}_cuda.${buildl}
+    COMMAND test_acoustic_filter_increment.${buildl} --case ${case})
+  set_tests_properties(test_acoustic_filter_increment_${case}_cuda.${buildl}
+    PROPERTIES TIMEOUT 180 LABELS "hydro;cuda" SKIP_RETURN_CODE 125
+    ENVIRONMENT "DEVICE=cuda;BACKEND=gloo;OMP_NUM_THREADS=1")
+endforeach()
 set_tests_properties(test_acoustic_filter_increment.${buildl}
   test_acoustic_filter_increment_mp.${buildl}
+  test_acoustic_filter_increment_rounding.${buildl}
+  test_acoustic_filter_increment_trace_donor.${buildl}
   PROPERTIES TIMEOUT 180 LABELS "hydro;parallel"
   ENVIRONMENT "DEVICE=cpu;BACKEND=gloo;OMP_NUM_THREADS=1")
 
@@ -510,6 +523,24 @@ if(ADIOS2 AND BUILD_EXAMPLES)
   )
 endif()
 
+# lane 2 (nczarr output): per-block Zarr v2 stores written through netCDF-C's
+# NCZarr, opened by zarr-python and xarray and compared bit for bit with the
+# netcdf output of the same run (straka on two processes, the six-panel sphere)
+if(NCZARR AND BUILD_EXAMPLES)
+  add_test(
+    NAME test_nczarr_python
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_nczarr_python.py
+            --build-dir ${CMAKE_BINARY_DIR} --build-type ${buildl}
+  )
+  set_tests_properties(test_nczarr_python PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+    LABELS "nczarr;output;python;parallel"
+    TIMEOUT 300
+    SKIP_RETURN_CODE 125
+  )
+endif()
+
 # Every python ctest that imports snapy goes through this, so it is enrolled for
 # SNAPY_TEST_PYTHONPATH below; the raw add_test ones drive a built binary and import none.
 function(snapy_add_python_test name)
@@ -765,6 +796,11 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+# R2-3 (#463): the phase step solved in FP32, one case per promise
+foreach(case refusals accuracy restart)
+  snapy_add_python_test(test_phase_precision_${case} SCRIPT test_phase_precision.py
+    ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
+endforeach()
 # #443: FP32 LMARS under dynamics.perturbation, one case per promise (admission,
 # no-cast on CUDA, Cartesian rest); nocast skips (125) without a CUDA build
 foreach(case admission nocast rest)
@@ -785,7 +821,7 @@ snapy_add_python_test(test_fp32_init_departures TIMEOUT 300 LABELS "python;hydro
 snapy_add_python_test(test_perturbation_flux TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
 snapy_add_python_test(test_perturbation_flux_x1_mass_covariance SCRIPT test_perturbation_flux.py
   ARGS --x1-mass-covariance TIMEOUT 300 LABELS "python;hydro;fp32-foundations;fp32-dynamics")
-foreach(case rest pulse coupled vic_precision)
+foreach(case rest pulse coupled vic_precision corner_momentum)
   snapy_add_python_test(test_acoustic_sphere_${case} SCRIPT test_acoustic_sphere.py
     ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation")
 endforeach()
