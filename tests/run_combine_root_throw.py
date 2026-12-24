@@ -77,8 +77,8 @@ def main() -> int:
   env["PYTHONPATH"] = ":".join(py_paths)
 
   rank_dir = case_dir / "ranks"
-  cmd = [torchrun, "--no-python", "--nproc-per-node=2", "--log-dir",
-         str(rank_dir), "--redirects", "3", str(exe), str(yaml_path)]
+  cmd = [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+         "--nproc-per-node=2", "--log-dir", str(rank_dir), "--redirects", "3", str(exe), str(yaml_path)]
   print(f"+ (cd {case_dir} && {' '.join(cmd)})")
   proc = subprocess.run(cmd, cwd=case_dir, env=env, stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT, text=True)
