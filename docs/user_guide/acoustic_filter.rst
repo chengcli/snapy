@@ -334,24 +334,29 @@ interim limit, see `#483 <https://github.com/chengcli/snapy/issues/483>`_ and
 horizontal cell size divided by the vertical one, :math:`N` is the buoyancy
 frequency, and rates are factors per step.
 
-**Tested range.** At 1.5 the limit is tested for an aspect ratio of 1.25 or
-more, in uniform diagonal wind at a total Mach number of 0.5 to 0.64, with
-:math:`N\Delta t` of 0.05 and 0.2, on CPU in FP64. This does not cover
-:math:`N\Delta t` above 0.2 or faster wind. The code does not check the aspect
-ratio.
+**Tested range.** The limit of 1.5 is set by a wave of about three cells along
+each horizontal direction. With VIC, this wave decays at the aspect ratios
+tested from 1.25 to 20, in uniform wind at 45 degrees with a total Mach number of
+0.5 to 0.64 and :math:`N\Delta t` of 0.05 and 0.2, on CPU in FP64. Other waves can
+still grow in this range, see below. At this CFL, wind at an aspect ratio above
+20, :math:`N\Delta t` above 0.2 and faster wind were not run. The code does not
+check the aspect ratio.
 
-**Below 1.25.** With VIC, a wave of three cells can grow at the limit. At a CFL
-of 1.5, Mach 0.64 and :math:`N\Delta t=0.2` its rate is:
+**Below 1.25, three-cell wave only.** With VIC, this wave can grow at the limit.
+At a CFL of 1.5, Mach 0.64 and :math:`N\Delta t=0.2` its rate is:
 
-============ ===== =======
-Aspect ratio Rate  Result
-============ ===== =======
-0.5          1.037 grows
-0.7          1.035 grows
-1            1.008 grows
-1.1          0.995 decays
-1.25         0.973 decays
-============ ===== =======
+============ ====== ===== =======
+Aspect ratio Levels Rate  Result
+============ ====== ===== =======
+0.5          26     1.037 grows
+0.7          13     1.035 grows
+1            26     1.008 grows
+1.1          40     0.995 decays
+1.25         40     0.973 decays
+============ ====== ===== =======
+
+"Decays" refers to this wave. Other waves can grow at an aspect ratio of 1.25
+and above, see below.
 
 Without the second column solve of
 `#480 <https://github.com/chengcli/snapy/pull/480>`_ (main ``26c5f0c8``) the wave
