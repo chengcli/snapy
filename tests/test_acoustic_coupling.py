@@ -15,7 +15,7 @@ from snapy import MeshBlock, MeshBlockOptions, kICY, kIDN, kIPR, kIV1, kIV2
 HERE = Path(__file__).resolve().parent
 INNER = (..., slice(3, -3), slice(3, -3))
 R0 = 0.25
-MAX_CFL = 1.6  # kMaxCfl in src/hydro/acoustic_filter.cpp
+MAX_CFL = 1.5  # kMaxCfl in src/hydro/acoustic_filter.cpp
 
 
 def make_case(
@@ -164,6 +164,7 @@ def cfl_limit(device):
         run(device, True, 9, False, False, cfl=above)
     except RuntimeError as exc:
         assert f"configured CFL in (0, {MAX_CFL}]" in str(exc), exc
+        assert "aspect ratio of 1.25 or more" in str(exc), exc
     else:
         raise AssertionError(f"the filter accepted CFL {above!r}")
 

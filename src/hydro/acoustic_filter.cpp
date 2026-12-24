@@ -331,7 +331,7 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   bool sphere = co->type() == "gnomonic-equiangle";
   double cfl = pmb->pintg->options->cfl();
   double start = box ? .7 : .9;
-  constexpr double kMaxCfl = 1.6;  // the largest configured CFL accepted
+  constexpr double kMaxCfl = 1.5;  // the largest configured CFL accepted
   // Sets the filter strength, which is full at this CFL. It is not a limit.
   constexpr double kFullStrengthCfl = 1.8;
   bool horizontal_only = static_cast<bool>(picorr);
@@ -359,7 +359,9 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
   TORCH_CHECK(
       cfl > 0. && cfl <= kMaxCfl && pmb->options->intg()->type() == "rk3",
       "acoustic-filter requires RK3 and a configured CFL in (0, ", kMaxCfl,
-      "]");
+      "]. The limit of ", kMaxCfl,
+      " is tested for cells with a horizontal-to-vertical aspect ratio of "
+      "1.25 or more. See docs/user_guide/acoustic_filter.rst");
   if (cfl <= start || (horizontal_only && nx == 1 && ny == 1)) return;
 
   auto w = w_in.contiguous();
