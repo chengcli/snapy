@@ -1392,7 +1392,12 @@ in its key.
 
 SNAPy skips every exact-zero returned increment, including signed
 zeros, and writes any NaN increment. An all-zero cell therefore
-has no writes. Moist Gate 1 compares the stored rows bitwise.
+has no writes. For the pair that #482 (R2-5) writes under
+`phase-precision: auto` in FP32 (SNAPy §3.2), both rules apply to the
+condensate’s increment only: the vapour takes minus the condensate’s
+stored change, so an unchanged condensate leaves the vapour’s bits
+unchanged and a NaN in the condensate reaches both rows.
+Moist Gate 1 compares the stored rows bitwise.
 Zoey’s SNAPy PR must test a stored −0.0 through one full step in an
 unchanged cell. Kintera closure (ii) and its exact-rest return test
 stay as ruled. The merged call site is `apply_phase_increments_`

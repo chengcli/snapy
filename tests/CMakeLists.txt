@@ -793,7 +793,7 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 # the probe needs a CUDA build and a visible device; without one it ends with
 # tests/cuda_build.py's SKIP_RETURN_CODE, which ctest then reports as skipped
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
-# lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
+# lane 3: a moist FP32 perturbation step converts only in the water pair's FP64 steps (R2-5) and the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
 # R2-3 (#463): the phase step solved in FP32, one case per promise
 foreach(case refusals accuracy restart)

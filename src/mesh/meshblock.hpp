@@ -284,8 +284,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   static void rk_stage_delta(torch::Tensor const& initial, torch::Tensor& state,
                              torch::Tensor const& tendency, double w1,
                              double w2);
-  //! R2-5: the FP32 delta-form stage of rows ICY (vapour) and ICY + 1 (its
-  //! condensate) as a pair, conserving their stored sum; needs w0 + w1 = 1.
+  //! R2-5: the delta-form stage of the FP32 rows ICY (vapour) and ICY + 1 (its
+  //! condensate) as a pair, combined in FP64 and stored in FP32; the vapour
+  //! absorbs the condensate's cast residual, so the stored sum misses the FP64
+  //! sum by the vapour's own rounding only; needs w0 + w1 = 1.
   static void rk_stage_pair_rows(torch::Tensor const& initial,
                                  torch::Tensor& state,
                                  torch::Tensor const& tendency, double w0,
