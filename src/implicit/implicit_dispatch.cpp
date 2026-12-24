@@ -61,15 +61,26 @@ void donor_cap_cpu(at::Tensor& P, at::Tensor const& held, int is, int ie) {
   if (binds.any().item<bool>()) {
     // downward sends top-down. A cell's room is its SIGNED content plus the
     // inflow delivered from above, cut at zero (#484), so a short cell fills
-    // its own shortfall first. When the cell is also asked to send UP through
-    // the face above, it first repays a short neighbour on either side (up to
-    // that neighbour's shortfall), then shares what is left between the two
-    // requests in proportion to what each still asks; the downward cap is the
-    // repayment plus the share, the upward send is capped by the bottom-up
-    // sweep from what remains.
-    auto inflow = torch::zeros_like(held.select(-1, ie));
-    auto rem_up =
-        torch::zeros_like(inflow);        // the upper cell after its own sends
+    // its own shortfall first. The need of a short cell is passed on through
+    // the cells that relay to it, in both directions: need_dn[i] is what must
+    // go down through face i so that the cells below it, after their own
+    // content, end at zero (bottom-up, within the requests); a cell's unmet
+    // upward need is carried in rem_up, the cell after the sends it wants.
+    // The upper side is served first, since its other source has already
+    // acted while the lower cell can still be repaid from below; what is
+    // left is shared between the two requests in proportion to what each
+    // still asks. The downward cap is the repayment plus the share; the
+    // upward send is capped by the bottom-up sweep from what remains.
+    auto zero = torch::zeros_like(held.select(-1, ie));
+    std::vector<torch::Tensor> need_dn(ie + 1);
+    need_dn[is] = zero;
+    for (int i = is + 1; i <= ie; ++i) {
+      auto down_req = (-P.select(-1, i)).clamp_min(0.);
+      need_dn[i] = torch::minimum(
+          down_req, (need_dn[i - 1] - held.select(-1, i - 1)).clamp_min(0.));
+    }
+    auto inflow = zero;
+    auto rem_up = zero;                   // the upper cell after its own sends
     for (int i = ie; i >= is + 1; --i) {  // q: the face between i-1 and i
       auto q = P.select(-1, i);
       auto down = q < 0.;
@@ -78,23 +89,19 @@ void donor_cap_cpu(at::Tensor& P, at::Tensor const& held, int is, int ie) {
       auto down_req = (-q).clamp_min(0.);
       auto up_req =
           i < ie ? P.select(-1, i + 1).clamp_min(0.) : torch::zeros_like(q);
-      auto short_dn = (-held.select(-1, i - 1)).clamp_min(0.);
-      auto short_up = i < ie ? (-rem_up).clamp_min(0.) : torch::zeros_like(q);
-      auto give_dn = torch::minimum(down_req, short_dn);
-      auto give_up = torch::minimum(up_req, short_up);
-      auto tot = give_dn + give_up;
-      auto scale = torch::where(tot > room, room / tot.clamp_min(1e-300),
-                                torch::ones_like(tot));
-      give_dn = give_dn * scale;
-      give_up = give_up * scale;
-      auto rest = room - give_dn - give_up;
+      auto want_up = i < ie ? torch::minimum(up_req, (-rem_up).clamp_min(0.))
+                            : torch::zeros_like(q);
+      auto give_up = torch::minimum(want_up, room);
+      auto give_dn = torch::minimum(need_dn[i], room - give_up);
+      auto rest = (room - give_up - give_dn).clamp_min(0.);
       auto d2 = down_req - give_dn;
       auto need = d2 + (up_req - give_up);
       auto share_dn =
-          torch::where(need > rest, rest * d2 / need.clamp_min(1e-300), d2);
+          torch::where(need > rest, rest * (d2 / need.clamp_min(1e-300)), d2);
       auto cap_dn = give_dn + share_dn;
       q.copy_(torch::where(down, torch::maximum(q, -cap_dn), q));
-      rem_up = held_i + inflow + torch::where(down, q, torch::zeros_like(q));
+      rem_up = held_i + inflow + torch::where(down, q, torch::zeros_like(q)) -
+               want_up;
       inflow = torch::where(down, -q, torch::zeros_like(q));
     }
     auto avail = held.select(-1, is).clamp_min(0.);

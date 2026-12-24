@@ -92,14 +92,26 @@ def run_arm(yaml_file: str, limiter: bool, device: str, flux_covariance=None, re
             rmax, rmin = max(rmax, float(rr.max())), min(rmin, float(rr.min()))
         return tot, rmax, rmin
 
+    def cycle_min():  # the lowest ratio of each tracer over the interior, after this cycle
+        out = [1e300, 1e300]
+        for ib, block in enumerate(blocks):
+            sl = block.part((0, 0, 0), False)[1:]
+            s = mesh_vars[ib]["scalar_s"][(slice(None),) + tuple(sl)]
+            rho = mesh_vars[ib]["hydro_w"][kIDN][sl]
+            for k in (0, 1):
+                out[k] = min(out[k], float((s[k] / rho).min()))
+        return out
+
     tot0, _, _ = totals()
     intg = blocks[0].module("intg")
+    low = [1e300, 1e300]  # the lowest ratio of each tracer (hat, complement) over all cycles
     for cycle in range(1, nlim + 1):
         mesh.set_cycle(cycle)
         dt = mesh.max_time_step(mesh_vars)
         for stage in range(len(intg.stages)):
             mesh.forward(mesh_vars, dt, stage)
         assert mesh.check_redo(mesh_vars) == 0, "step rejected at cycle %d" % cycle
+        low = [min(a, b) for a, b in zip(low, cycle_min())]
     tot1, rmax, rmin = totals()
     hits = sum(int(dict(b.named_buffers())["scalar.positivity_hits"].item()) for b in blocks)
     drift = ((tot1 - tot0) / tot0).abs().max().item()
@@ -112,7 +124,7 @@ def run_arm(yaml_file: str, limiter: bool, device: str, flux_covariance=None, re
             torch.isfinite(mesh_vars[ib]["scalar_s"]).all())
         rho_min, p_min = min(rho_min, float(w[kIDN][sl].min())), min(p_min, float(w[kIPR][sl].min()))
     return {"drift": drift, "max": rmax, "min": rmin, "hits": hits, "finite": finite,
-            "rho_min": rho_min, "p_min": p_min}
+            "rho_min": rho_min, "p_min": p_min, "low_hat": low[0], "low_complement": low[1]}
 
 
 def main(argv=None):
@@ -134,18 +146,21 @@ def main(argv=None):
     base = run_arm(args.yaml, False, args.device, args.flux_covariance, redo=not cov_off)
     lim = run_arm(args.yaml, True, args.device, args.flux_covariance)
     for name, arm in (("base", base), ("limited", lim)):
-        print("%-8s drift=%.3e max=%.12f min=%+.3e hits=%d finite=%s rho_min=%.6g p_min=%.6g"
+        print("%-8s drift=%.3e max=%.12f min=%+.3e hits=%d finite=%s rho_min=%.6g p_min=%.6g "
+              "lowest over cycles: hat=%+.3e complement=%+.3e"
               % (name, arm["drift"], arm["max"], arm["min"], arm["hits"], arm["finite"],
-                 arm["rho_min"], arm["p_min"]))
+                 arm["rho_min"], arm["p_min"], arm["low_hat"], arm["low_complement"]))
 
     failures = []
     for name, arm in (("base", base), ("limited", lim)):
         if not (arm["finite"] and arm["rho_min"] > 0.0 and arm["p_min"] > 0.0):
             failures.append("%s arm: final state not finite with positive density and pressure "
                             "(finite=%s rho_min=%g p_min=%g)" % (name, arm["finite"], arm["rho_min"], arm["p_min"]))
-    if cov_off and not base["min"] < 0.0:
-        failures.append("base arm with the covariance off no longer goes negative (min=%g): "
-                        "it shows nothing with the redo off" % base["min"])
+    # the unlimited base arm takes the complement clearly negative (about -0.048 by cycle 30; the
+    # new tracer check of check_redo would reject such steps, hence the redo off there)
+    if cov_off and not base["low_complement"] < -1.0e-2:
+        failures.append("base arm with the covariance off no longer takes the complement clearly "
+                        "negative (lowest %g): it shows nothing with the redo off" % base["low_complement"])
     if not base["drift"] < DRIFT_TOL:
         failures.append("base arm does not conserve across the seam: %g" % base["drift"])
     if not lim["drift"] < DRIFT_TOL:

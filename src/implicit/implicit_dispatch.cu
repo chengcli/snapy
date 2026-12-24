@@ -77,37 +77,38 @@ void donor_cap_cuda(at::Tensor& P, at::Tensor const& held, int is, int ie) {
     auto hd = h.data_ptr<scalar_t>();
     at::native::launch_legacy_kernel<128, 1>(ncol, [=] __device__(int col) {
       auto qc = q + col * nc1, hc = hd + col * nc1;
-      // downward sends top-down, capped at held + delivered inflow (#484)
+      // downward sends top-down, capped at held + delivered inflow (#484);
+      // the need of a short cell is passed on through the relaying cells in
+      // both directions, the upper side is served first, the rest is shared
+      // by request (the CPU sweep in implicit_dispatch.cpp states the rule)
       scalar_t inflow = 0, rem_up = 0;
       for (int i = ie; i >= is + 1; --i) {
         scalar_t q = qc[i];
         scalar_t room = ::max(hc[i] + inflow, scalar_t(0));
+        scalar_t up_req = i < ie ? ::max(qc[i + 1], scalar_t(0)) : scalar_t(0);
+        scalar_t want_up =
+            i < ie ? ::min(up_req, ::max(-rem_up, scalar_t(0))) : scalar_t(0);
         if (q < 0) {
-          // repay a short neighbour on either side first, then share the
-          // rest between the downward and the upward request
+          // what must go down through this face: the cells below, after
+          // their own content, within their requests (bottom-up, recomputed
+          // here from the faces below, which the sweep has not touched yet)
+          scalar_t need_dn = 0;
+          for (int j = is + 1; j <= i; ++j)
+            need_dn = ::min(::max(-qc[j], scalar_t(0)),
+                            ::max(need_dn - hc[j - 1], scalar_t(0)));
           scalar_t down_req = -q;
-          scalar_t up_req =
-              i < ie ? ::max(qc[i + 1], scalar_t(0)) : scalar_t(0);
-          scalar_t short_dn = ::max(-hc[i - 1], scalar_t(0));
-          scalar_t short_up =
-              i < ie ? ::max(-rem_up, scalar_t(0)) : scalar_t(0);
-          scalar_t give_dn = ::min(down_req, short_dn);
-          scalar_t give_up = ::min(up_req, short_up);
-          scalar_t tot = give_dn + give_up;
-          if (tot > room) {
-            give_dn *= room / tot;
-            give_up *= room / tot;
-          }
-          scalar_t rest = room - give_dn - give_up;
+          scalar_t give_up = ::min(want_up, room);
+          scalar_t give_dn = ::min(need_dn, room - give_up);
+          scalar_t rest = ::max(room - give_up - give_dn, scalar_t(0));
           scalar_t d2 = down_req - give_dn;
           scalar_t need = d2 + (up_req - give_up);
-          scalar_t share_dn = need > rest ? rest * d2 / need : d2;
+          scalar_t share_dn = need > rest ? rest * (d2 / need) : d2;
           q = ::max(q, -(give_dn + share_dn));
           qc[i] = q;
-          rem_up = hc[i] + inflow + q;
+          rem_up = hc[i] + inflow + q - want_up;
           inflow = -q;
         } else {
-          rem_up = hc[i] + inflow;
+          rem_up = hc[i] + inflow - want_up;
           inflow = 0;
         }
       }

@@ -48,6 +48,32 @@ void downward_fills_the_shortfall_first(torch::Device dev) {
   EXPECT_GE(end[1].item<double>(), 0.0);
 }
 
+// A short cell behind a relaying neighbour (XinyueWang05, review 6501678664):
+// the donor's own neighbour is not short, but has to pass the tracer on. Four
+// cells; before the fix the donor split its content by request size and the
+// far cell ended at -0.5 (and the mirrored case too).
+void relay_passes_the_need_on(torch::Device dev) {
+  auto opt = torch::dtype(torch::kFloat64).device(dev);
+  // cell 1 holds 1, asked 1 down to cell 0 and 1 up to cell 2, which is asked
+  // to pass 1 up to the short cell 3: everything goes up
+  auto held = torch::tensor({0.0, 1.0, 0.0, -1.0}, opt).view({1, 1, 1, 4});
+  auto P = torch::tensor({0.0, -1.0, 1.0, 1.0}, opt).view({1, 1, 1, 4});
+  at::native::donor_cap(dev.type(), P, held, 0, 3);
+  auto p = P.cpu().flatten();
+  EXPECT_NEAR(p[1].item<double>(), 0.0, 1e-12);
+  EXPECT_NEAR(p[2].item<double>(), 1.0, 1e-12);
+  EXPECT_NEAR(p[3].item<double>(), 1.0, 1e-12);
+  // mirrored: cell 2 holds 1, asked 1 down to cell 1, which is asked to pass
+  // 1 down to the short cell 0, and 1 up to cell 3: everything goes down
+  held = torch::tensor({-1.0, 0.0, 1.0, 0.0}, opt).view({1, 1, 1, 4});
+  P = torch::tensor({0.0, -1.0, -1.0, 1.0}, opt).view({1, 1, 1, 4});
+  at::native::donor_cap(dev.type(), P, held, 0, 3);
+  p = P.cpu().flatten();
+  EXPECT_NEAR(p[1].item<double>(), -1.0, 1e-12);
+  EXPECT_NEAR(p[2].item<double>(), -1.0, 1e-12);
+  EXPECT_NEAR(p[3].item<double>(), 0.0, 1e-12);  // cell 2 has nothing left
+}
+
 void upward_starts_from_the_cut_content(torch::Device dev) {
   auto opt = torch::dtype(torch::kFloat64).device(dev);
   auto held = torch::tensor({-0.1, 0.2, 1.0}, opt).view({1, 1, 1, 3});
@@ -141,6 +167,15 @@ TEST(donor_cap, downward_fills_the_shortfall_first_cuda) {
 TEST(donor_cap, upward_starts_from_the_cut_content_cuda) {
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CPU build or no CUDA device";
   upward_starts_from_the_cut_content(torch::kCUDA);
+}
+
+TEST(donor_cap, relay_passes_the_need_on_cpu) {
+  relay_passes_the_need_on(torch::kCPU);
+}
+
+TEST(donor_cap, relay_passes_the_need_on_cuda) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CPU build or no CUDA device";
+  relay_passes_the_need_on(torch::kCUDA);
 }
 
 TEST(donor_cap, upward_send_nets_the_shortfall) {
