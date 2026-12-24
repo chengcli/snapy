@@ -1,0 +1,87 @@
+// external
+#include <gtest/gtest.h>
+
+// C/C++
+#include <vector>
+
+// snap
+#include <snap/implicit/vic_redistribute_impl.h>
+
+// The dry-gas clamp of the column redistribution must count a cell's inflow
+// through the face above (what that face delivers after its own limit) before
+// it limits the cell's outflow through the face below (#484). Three dry cells,
+// unit volume, unit density. The explicit update leaves cell 1 short (-0.1),
+// the solve sends 0.5 down into it from cell 2 and 0.3 down out of it into
+// cell 0: the cell ends at +0.1, so no clamp may act.
+
+namespace {
+
+constexpr int kCell = 3;
+constexpr int kVar = snap::IPR + 1;
+constexpr int kStride1 = kCell;
+constexpr int kStride2 = 1;
+
+struct Column {
+  std::vector<double> w, du, mass, vol;
+  std::vector<Eigen::Matrix<double, 3, 1>> delta;
+  Column() : w(kVar * kCell, 0.), du(kVar * kCell, 0.), mass(kVar * kCell, 0.),
+             vol(kCell, 1.), delta(kCell, Eigen::Matrix<double, 3, 1>::Zero()) {
+    for (int i = 0; i < kCell; ++i) w[snap::IDN * kStride1 + i] = 1.;
+  }
+  // explicit increments and the solve's increments (explicit + implicit transfer)
+  void set(double const* explicit_du, double const* phi) {
+    for (int i = 0; i < kCell; ++i) {
+      du[snap::IDN * kStride1 + i] = explicit_du[i];
+      delta[i](0) = explicit_du[i] + phi[i];
+    }
+  }
+  void run() {
+    snap::vic_constituent_column<double, 3>(du.data(), w.data(), mass.data(),
+                                            delta.data(), vol.data(), kCell, 0,
+                                            0, kStride1, kStride2);
+  }
+  double mark(int i) const { return mass[snap::IPR * kStride1 + i]; }
+  double face(int f) const { return mass[(snap::IVX + 1) * kStride1 + f]; }
+  double dry(int i) const { return mass[snap::IDN * kStride1 + i]; }
+};
+
+}  // namespace
+
+TEST(vic_clamp_inflow, downward_outflow_counts_delivered_inflow) {
+  Column c;
+  double const explicit_du[kCell] = {0.5, -1.1, 0.2};
+  double const phi[kCell] = {0.3, 0.2, -0.5};  // implicit transfer into each cell
+  c.set(explicit_du, phi);
+  c.run();
+  for (int i = 0; i < kCell; ++i) EXPECT_EQ(c.mark(i), 0.) << "cell " << i;
+  EXPECT_NEAR(c.face(1), -0.3, 1e-12);  // cell 1 -> cell 0
+  EXPECT_NEAR(c.face(2), -0.5, 1e-12);  // cell 2 -> cell 1
+  EXPECT_NEAR(c.dry(0), 0.3, 1e-12);
+  EXPECT_NEAR(c.dry(1), 0.2, 1e-12);
+  EXPECT_NEAR(c.dry(2), -0.5, 1e-12);
+}
+
+TEST(vic_clamp_inflow, real_shortfall_still_marks) {
+  Column c;
+  double const explicit_du[kCell] = {0.5, -1.4, 0.2};  // cell 1 at -0.4
+  double const phi[kCell] = {0.3, 0.2, -0.5};  // inflow 0.5 covers only 0.1 of the 0.3 request
+  c.set(explicit_du, phi);
+  c.run();
+  EXPECT_EQ(c.mark(1), 1.);
+  EXPECT_EQ(c.mark(0), 0.);
+  EXPECT_EQ(c.mark(2), 0.);
+  EXPECT_NEAR(c.face(1), -0.1, 1e-12);
+  EXPECT_NEAR(c.face(2), -0.5, 1e-12);
+}
+
+TEST(vic_clamp_inflow, upward_outflow_limited_as_before) {
+  Column c;
+  double const explicit_du[kCell] = {-0.9, 0.2, 0.2};  // cell 0 keeps 0.1
+  double const phi[kCell] = {-0.3, 0.3, 0.};  // the solve asks cell 0 to send 0.3 up
+  c.set(explicit_du, phi);
+  c.run();
+  EXPECT_EQ(c.mark(0), 1.);
+  EXPECT_EQ(c.mark(1), 0.);
+  EXPECT_NEAR(c.face(1), 0.1, 1e-12);
+  EXPECT_NEAR(c.face(2), 0.0, 1e-12);
+}

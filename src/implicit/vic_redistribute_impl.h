@@ -116,7 +116,38 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
   }
   // (M here is the top-face transfer: exactly zero up to roundoff)
 
-  // pass 3a: donor-upwinded dry-gas transfer with sequential availability
+  // pass 3a: donor-upwinded dry-gas transfer with sequential availability.
+  // Downward transfers are limited top-down, so that a cell's inflow through
+  // the face above (what that face delivers after its own limit, not what it
+  // asks to send) is counted before its outflow through the face below is
+  // limited (#484). Upward transfers are limited bottom-up as before. The
+  // transfers are then applied in the original bottom-up order, so a step in
+  // which no clamp acts is unchanged to the bit. The precomputed downward
+  // transfer of face f is parked in MASS(IVX+(dir+1)%3, f), which the
+  // application loop overwrites with the final value.
+  {
+    T inflow = 0;  // delivered downward inflow into the upper cell of face f
+    for (int f = nlayer - 1; f >= 1; --f) {
+      T dryfrac_up = 1;
+      for (int n = 0; n < ny; ++n) dryfrac_up -= W(ICY + n, f);
+      T Mf = MASS(IVX + dir, f);
+      T q = 0;
+      if (Mf < 0) {
+        T avail_dn =
+            (W(IDN, f) * dryfrac_up + DU(IDN, f)) * VOL(f) + inflow;
+        if (avail_dn < 0) avail_dn = 0;
+        q = Mf * dryfrac_up;
+        if (q < -avail_dn) {
+          q = -avail_dn;
+          MASS(IPR, f) = 1;
+        }
+        inflow = -q;
+      } else {
+        inflow = 0;
+      }
+      MASS(IVX + (dir + 1) % 3, f) = q;
+    }
+  }
   T dryfrac = 1;
   for (int n = 0; n < ny; ++n) dryfrac -= W(ICY + n, 0);
   T avail = (W(IDN, 0) * dryfrac + DU(IDN, 0)) * VOL(0);
@@ -128,14 +159,17 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
     if (avail_up < 0) avail_up = 0;
 
     T Mf = MASS(IVX + dir, i + 1);
-    T q = Mf > 0 ? Mf * dryfrac : Mf * dryfrac_up;
-    if (q > avail) {
-      q = avail;
-      MASS(IPR, i) = 1;
-    }
-    if (q < -avail_up) {
-      q = -avail_up;
-      MASS(IPR, i + 1) = 1;
+    T q;
+    if (Mf > 0) {
+      q = Mf * dryfrac;
+      if (q > avail) {
+        q = avail;
+        MASS(IPR, i) = 1;
+      }
+    } else if (Mf < 0) {
+      q = MASS(IVX + (dir + 1) % 3, i + 1);  // limited in the top-down sweep
+    } else {
+      q = Mf * dryfrac_up;
     }
 
     MASS(IDN, i) -= q / VOL(i);
