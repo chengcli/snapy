@@ -179,16 +179,22 @@ torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {
   auto out = torch::stack(
       {floor.to(opts), clamp, marks[0], marks[1], sat, solve, vapor, heat});
   if (nfv.defined()) nfv.zero_();  // read once: after the stack, in order
-  // the tracer check (#489), after the eight flags: per tracer its largest
+  // the tracer check (#489), beside the eight flags: per tracer its largest
   // ratio at the step's start, minus its smallest ratio now, and minus its
-  // smallest ratio at the start (covered cells count as 0); all reduce with
-  // MAX, decide_retry compares them
+  // smallest ratio at the start (covered cells count as 0), in the tracers'
+  // own dtype (no cast); all reduce with MAX, decide_retry compares them
   if (_tracer_r_max0.defined() && vars.count("scalar_r")) {
     auto r = vars.at("scalar_r").index(interior);
-    if (_eb) r = torch::where(fluid.unsqueeze(0), r, zero.to(r.options()));
+    if (_eb)
+      r = torch::where(fluid.unsqueeze(0), r, torch::zeros({}, r.options()));
     auto rmin = r.amin({1, 2, 3});
-    out = torch::cat({out, _tracer_r_max0.to(opts), (-rmin).to(opts),
-                      (-_tracer_r_min0).to(opts)});
+    // a NaN fails every comparison below, so it gets its own entry per
+    // tracer (1 where any interior cell is NaN), tested here, before the
+    // reduction and before the skip for a maximum at or below zero
+    auto nan = torch::isnan(r).flatten(1).any(1).to(r.scalar_type());
+    _tracer_stats = torch::cat({_tracer_r_max0, -rmin, -_tracer_r_min0, nan});
+  } else {
+    _tracer_stats = torch::Tensor();
   }
   return out;
 }
@@ -228,31 +234,48 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
   for (auto const &t : local)
     same_device = same_device && t.device() == local.front().device();
   std::array<bool, 6> flags{};
-  // the tracer entries after the eight flags (#489), max over local blocks
-  torch::Tensor stats;
-  auto take_stats = [&](torch::Tensor const &host) {
-    if (host.size(0) <= 8) return;
-    auto s = host.slice(0, 8).to(torch::kFloat64);
-    stats = stats.defined() ? torch::maximum(stats, s) : s;
-  };
   if (same_device) {
-    auto all = torch::stack(local).amax(0).cpu();  // the one host read
-    flags = read_redo_flags(all);
-    take_stats(all);
+    flags = read_redo_flags(torch::stack(local).amax(0));
   } else {
     for (auto const &t : local) {
-      auto host = t.cpu();
-      auto f = read_redo_flags(host);
+      auto f = read_redo_flags(t);
       for (size_t j = 0; j < flags.size(); ++j) flags[j] = flags[j] || f[j];
-      take_stats(host);
     }
   }
-  int64_t nstat = stats.defined() ? stats.size(0) : 0;
+  // the tracer entries (#489): max over the local blocks' _tracer_stats, read
+  // on the host through an accessor in their own dtype (no cross-dtype op)
+  std::vector<double> stats;
+  auto take_stats = [&](torch::Tensor const &dev) {
+    auto host = dev.cpu();
+    std::vector<double> v(host.size(0));
+    AT_DISPATCH_FLOATING_TYPES(host.scalar_type(), "tracer_stats", [&] {
+      auto acc = host.accessor<scalar_t, 1>();
+      for (int64_t i = 0; i < host.size(0); ++i) v[i] = acc[i];
+    });
+    if (stats.empty())
+      stats = v;
+    else
+      for (size_t i = 0; i < stats.size() && i < v.size(); ++i)
+        stats[i] = std::max(stats[i], v[i]);
+  };
+  std::vector<torch::Tensor> tstats;
+  for (auto const *b : blocks)
+    if (b->_tracer_stats.defined()) tstats.push_back(b->_tracer_stats);
+  if (!tstats.empty()) {
+    bool one_device = true;
+    for (auto const &t : tstats)
+      one_device = one_device && t.device() == tstats.front().device();
+    if (one_device)
+      take_stats(torch::stack(tstats).amax(0));
+    else
+      for (auto const &t : tstats) take_stats(t);
+  }
+  int64_t nstat = static_cast<int64_t>(stats.size());
   auto flag = torch::zeros({static_cast<int64_t>(flags.size()) + nstat},
                            torch::dtype(torch::kFloat64));
   auto f = flag.accessor<double, 1>();
   for (size_t i = 0; i < flags.size(); ++i) f[i] = flags[i] ? 1. : 0.;
-  if (nstat > 0) flag.slice(0, flags.size()).copy_(stats);
+  for (int64_t i = 0; i < nstat; ++i) f[flags.size() + i] = stats[i];
   std::vector<at::Tensor> reduced = {flag};
   auto layout = blocks.front()->get_layout();
   if (layout->has_process_group())
@@ -266,10 +289,12 @@ int MeshBlockImpl::decide_retry(std::vector<MeshBlockImpl *> const &blocks,
   // tracer whose largest starting ratio is not above zero is not checked (a
   // round-off negative of an empty tracer, or a negative field, would
   // otherwise reject every step)
-  int64_t ntracer = nstat / 3, base = static_cast<int64_t>(flags.size());
+  int64_t ntracer = nstat / 4, base = static_cast<int64_t>(flags.size());
   for (int64_t t = 0; t < ntracer; ++t) {
     double rmax0 = global[base + t], neg_end = global[base + ntracer + t],
-           neg0 = std::max(global[base + 2 * ntracer + t], 0.);
+           neg0 = std::max(global[base + 2 * ntracer + t], 0.),
+           nan = global[base + 3 * ntracer + t];
+    if (nan > 0.) causes |= 64;  // a NaN tracer: rejected, skip or not
     if (rmax0 > 0. && neg_end > kTracerNegativeFraction * rmax0 + neg0)
       causes |= 64;
   }

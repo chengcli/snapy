@@ -35,6 +35,15 @@ then reject the step so that it is redone at a smaller dt:
                allowance covers only the negative already there, so the step that
                drives level 6 to about -1.25 is still rejected, and the retry at
                half the step is accepted within the limit.
+  nan_tracer   the pairs flow with a NaN in one cell of the first block and a
+               -0.02 cell in the second: the NaN entry rejects the step at the
+               first attempt (CPU and CUDA); the test stops there.
+  positive_start_drop
+               a decision test: the upper_half flow with a tracer between 0.5
+               and 1 is run, then one cell is set to 0.4 and check_redo must
+               accept (the limit for a tracer with no negative start is
+               -1e-2 x its maximum), then the cell is set to -0.011 and
+               check_redo must reject.
   relay        a short cell behind a relaying neighbour (XinyueWang05, review
                6501678664): pulses of +330, +264 and -403 Pa on levels 7, 0 and 1,
                an 8825 s step, tracer 1.001 on levels 2, 4, 5, 6 and 7; the column
@@ -71,6 +80,8 @@ CASES = {  # pulse (Pa), step (s), levels carrying 1.001 (the others 0.001)
     "relay": (((7, 330.0), (0, 264.0), (1, -403.0)), 8825.0, lambda lev, nx1: (lev == 2) | (lev >= 4)),
     "negative_start": (0.0, 100.0, "ones"),
     "negative_start_rejected": (300.0, 3500.0, "low_inflow_neg"),
+    "nan_tracer": (-200.0, 7000.0, "pairs_nan"),
+    "positive_start_drop": (200.0, 5215.0, "upper_half_pos"),
 }
 
 
@@ -100,18 +111,25 @@ def run_case(case, device, prec="float32"):
             r = torch.ones_like(lev, dtype=torch.float64)
         elif high == "low_inflow_neg":
             r = torch.where(CASES["low_inflow"][2](lev, nx1), 1.001, 0.001)
+        elif high == "pairs_nan":
+            r = torch.where(CASES["pairs"][2](lev, nx1), 1.001, 0.001)
+        elif high == "upper_half_pos":
+            r = torch.where(CASES["upper_half"][2](lev, nx1), 1.0, 0.5)
         else:
             r = torch.where(high(lev, nx1), 1.001, 0.001)
         r = torch.stack([r.double(), torch.full_like(r, 0.5, dtype=torch.float64)])
         r = r.view(2, 1, 1, -1).expand(2, w.size(1), w.size(2), w.size(3)).clone()
-        if high in ("ones", "low_inflow_neg") and bi == 1:
+        if high in ("ones", "low_inflow_neg", "pairs_nan") and bi == 1:
             r[0, ng + 0, ng + 2, ng + 3] = -0.02  # one negative cell already present
+        if high == "pairs_nan" and bi == 0:
+            r[0, ng + 1, ng + 1, ng + 2] = float("nan")  # a NaN in another block
         state.append({"hydro_w": w, "scalar_r": r})
     state, _ = mesh.initialize(state)
     mesh.set_cycle(1)
     I = (slice(ng, -ng), slice(ng, -ng), slice(ng, -ng))
     total0 = sum(float(s["scalar_s"][0][I].sum()) for s in state)
-    start_max, start_min = {"negative_start": (1.0, -0.02), "negative_start_rejected": (1.001, -0.02)}.get(case, (1.001, 0.001))
+    start_max, start_min = {"negative_start": (1.0, -0.02), "negative_start_rejected": (1.001, -0.02),
+                            "positive_start_drop": (1.0, 0.5)}.get(case, (1.001, 0.001))
     limit = min(start_min, 0.0) - REJECT_FRACTION * start_max  # the check's limit for this tracer
     failures = []
     # a rejected step is redone at half the dt, as the drivers do (at most four times)
@@ -129,6 +147,28 @@ def run_case(case, device, prec="float32"):
         change = abs(total / total0 - 1.0) if total0 != 0.0 else abs(total)  # the zero tracer has no total to divide by
         print(f"{case:12s} {prec} dt={dt:g}: redo={redo} min scalar_r={s_min:+.4e} (end of step {end_min:+.4e}) "
               f"uniform scalar_r departs by {u_dev:.3e} |total change|={change:.1e}", flush=True)
+        if case == "nan_tracer":
+            if redo == 0:
+                failures.append(f"{case} {prec}: the step with a NaN tracer cell was accepted")
+            return failures  # a NaN cannot be retried away: the test stops at the first decision
+        if case == "positive_start_drop":
+            if redo != 0:
+                failures.append(f"{case} {prec}: the step was rejected (redo {redo})")
+                return failures
+            # the decision test: one interior cell set to 0.4 (accepted), then to -0.011 (rejected)
+            s1 = state[1]
+            cell = (0, ng + 0, ng + 2, ng + 3)
+            ratio = s1["scalar_s"][cell] / s1["scalar_r"][cell]  # dry density, so s stays consistent with r
+            for value, expect in ((0.4, 0), (-0.011, 1)):
+                s1["scalar_r"][cell] = value
+                s1["scalar_s"][cell] = value * ratio
+                got = int(mesh.check_redo(state))
+                print(f"{case:12s} {prec}: cell set to {value:+.3f} -> redo={got} (expected {expect})", flush=True)
+                if (got != 0) != (expect != 0):
+                    failures.append(f"{case} {prec}: a final cell at {value:+.3f} gave redo {got}, expected {expect}")
+                if got != 0:
+                    break  # the rejected attempt restored the state
+            return failures
         if case in ("low_inflow", "negative_start_rejected") and attempt == 0:
             # the step that ends clearly negative must be rejected by the tracer check
             if end_min >= limit:
@@ -165,15 +205,19 @@ def run_case(case, device, prec="float32"):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    parser.add_argument("--all-float64", action="store_true", help="run every case in float64 as well")
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
         print("Skipping test_tracer_shortfall: no CUDA device")
         return 0
     failures = []
-    for case in ("upper_half", "alternating", "pairs", "zero_tracer", "relay"):
+    for case in ("upper_half", "alternating", "pairs", "zero_tracer", "relay", "nan_tracer", "positive_start_drop"):
         failures += run_case(case, args.device)
     for case in ("negative_start", "negative_start_rejected"):
         failures += run_case(case, args.device, "float64")
+    if args.all_float64:
+        for case in ("upper_half", "alternating", "pairs", "zero_tracer", "relay", "nan_tracer", "positive_start_drop"):
+            failures += run_case(case, args.device, "float64")
     for prec in ("float32", "float64"):
         failures += run_case("low_inflow", args.device, prec)
     for f in failures:

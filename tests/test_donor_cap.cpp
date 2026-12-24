@@ -74,6 +74,65 @@ void relay_passes_the_need_on(torch::Device dev) {
   EXPECT_NEAR(p[3].item<double>(), 0.0, 1e-12);  // cell 2 has nothing left
 }
 
+// Two more columns (UCzhangxi, design thread): a donor with a short
+// neighbour on each side repays both; a need passed on through a cell that
+// is short itself.
+void two_sided_and_passed_on(torch::Device dev) {
+  auto opt = torch::dtype(torch::kFloat64).device(dev);
+  // middle cell holds 1, asked 0.1 down and 0.2 up: both neighbours repaid
+  auto held = torch::tensor({-0.1, 1.0, -0.2}, opt).view({1, 1, 1, 3});
+  auto P = torch::tensor({0.0, -0.1, 0.2}, opt).view({1, 1, 1, 3});
+  at::native::donor_cap(dev.type(), P, held, 0, 2);
+  auto p = P.cpu().flatten();
+  EXPECT_NEAR(p[1].item<double>(), -0.1, 1e-12);
+  EXPECT_NEAR(p[2].item<double>(), 0.2, 1e-12);
+  // (-0.5, -0.1, 0.7, 0): 0.5 asked down through the lower face of cell 1
+  // and 0.6 down through the lower face of cell 2; cell 1 relays the need,
+  // the cells end at 0, 0, 0.1, 0
+  held = torch::tensor({-0.5, -0.1, 0.7, 0.0}, opt).view({1, 1, 1, 4});
+  P = torch::tensor({0.0, -0.5, -0.6, 0.0}, opt).view({1, 1, 1, 4});
+  at::native::donor_cap(dev.type(), P, held, 0, 3);
+  p = P.cpu().flatten();
+  EXPECT_NEAR(p[1].item<double>(), -0.5, 1e-12);
+  EXPECT_NEAR(p[2].item<double>(), -0.6, 1e-12);
+  EXPECT_NEAR(p[3].item<double>(), 0.0, 1e-12);
+}
+
+// XinyueWang05's five-cell case (design thread): (-0.5, 0, 1.2, 0, -0.5),
+// the centre asked 2 up and 1 down, each end's neighbour asked to pass
+// exactly 0.5 on. The requests exceed what the centre holds, so this is the
+// case that tells a SIGNED held in need_dn from a clipped one: signed, 0.5
+// is reserved for each end and no cell ends negative (0, 0.05, 0, 0.15, 0,
+// sum 0.2); clipped, nothing is reserved for the bottom and it ends near
+// -0.22.
+void five_cells_reserve_both_ends(torch::Device dev) {
+  auto opt = torch::dtype(torch::kFloat64).device(dev);
+  auto held =
+      torch::tensor({-0.5, 0.0, 1.2, 0.0, -0.5}, opt).view({1, 1, 1, 5});
+  auto P = torch::tensor({0.0, -0.5, -1.0, 2.0, 0.5}, opt).view({1, 1, 1, 5});
+  at::native::donor_cap(dev.type(), P, held, 0, 4);
+  auto p = P.cpu().flatten();
+  EXPECT_NEAR(p[1].item<double>(), -0.5, 1e-12);   // the bottom repaid
+  EXPECT_NEAR(p[2].item<double>(), -0.55, 1e-12);  // 0.5 reserved + 0.05 share
+  EXPECT_NEAR(p[3].item<double>(), 0.65, 1e-12);   // what the centre has left
+  EXPECT_NEAR(p[4].item<double>(), 0.5, 1e-12);    // the top repaid
+  double end[5] = {-0.5 + 0.5, 0.0 + 0.55 - 0.5, 1.2 - 0.55 - 0.65,
+                   0.0 + 0.65 - 0.5, -0.5 + 0.5};
+  double got[5] = {
+      held.cpu().flatten()[0].item<double>() - p[1].item<double>(),
+      held.cpu().flatten()[1].item<double>() + p[1].item<double>() -
+          p[2].item<double>(),
+      held.cpu().flatten()[2].item<double>() + p[2].item<double>() -
+          p[3].item<double>(),
+      held.cpu().flatten()[3].item<double>() + p[3].item<double>() -
+          p[4].item<double>(),
+      held.cpu().flatten()[4].item<double>() + p[4].item<double>()};
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_NEAR(got[i], end[i], 1e-12);
+    EXPECT_GE(got[i], -1e-12);
+  }
+}
+
 void upward_starts_from_the_cut_content(torch::Device dev) {
   auto opt = torch::dtype(torch::kFloat64).device(dev);
   auto held = torch::tensor({-0.1, 0.2, 1.0}, opt).view({1, 1, 1, 3});
@@ -176,6 +235,24 @@ TEST(donor_cap, relay_passes_the_need_on_cpu) {
 TEST(donor_cap, relay_passes_the_need_on_cuda) {
   if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CPU build or no CUDA device";
   relay_passes_the_need_on(torch::kCUDA);
+}
+
+TEST(donor_cap, two_sided_and_passed_on_cpu) {
+  two_sided_and_passed_on(torch::kCPU);
+}
+
+TEST(donor_cap, two_sided_and_passed_on_cuda) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CPU build or no CUDA device";
+  two_sided_and_passed_on(torch::kCUDA);
+}
+
+TEST(donor_cap, five_cells_reserve_both_ends_cpu) {
+  five_cells_reserve_both_ends(torch::kCPU);
+}
+
+TEST(donor_cap, five_cells_reserve_both_ends_cuda) {
+  if (!snapy_cuda_test_enabled()) GTEST_SKIP() << "CPU build or no CUDA device";
+  five_cells_reserve_both_ends(torch::kCUDA);
 }
 
 TEST(donor_cap, upward_send_nets_the_shortfall) {

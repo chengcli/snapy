@@ -438,6 +438,12 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! start, on the device (undefined without tracers); decide_retry takes
   //! the max (and the min) over blocks and ranks
   torch::Tensor _tracer_r_max0, _tracer_r_min0;
+  //! the four per-tracer entries local_redo_flag_tensor forms for the
+  //! decision ([largest start, minus smallest end, minus smallest start,
+  //! NaN present]),
+  //! kept in the tracers' own dtype so no cross-dtype op enters an FP32
+  //! perturbation step (test_perturbation_no_cast)
+  torch::Tensor _tracer_stats;
   //! S-K4: this block's chemistry adapter (null: none registered)
   std::shared_ptr<ChemistrySource> _chemistry;
   //! K.rst 3.5: the ThermoY prepared for the interior shape (idempotent) and

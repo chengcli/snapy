@@ -185,8 +185,9 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
             part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
         r = torch::where(fluid.unsqueeze(0), r, torch::zeros({}, r.options()));
       }
-      _tracer_r_max0 = r.amax({1, 2, 3});
-      _tracer_r_min0 = r.amin({1, 2, 3});
+      // fixed slots: a captured stage rewrites the same memory on replay
+      keep_stage_tendency("tracer.r_max0", _tracer_r_max0, r.amax({1, 2, 3}));
+      keep_stage_tendency("tracer.r_min0", _tracer_r_min0, r.amin({1, 2, 3}));
     } else {
       _tracer_r_max0 = torch::Tensor();
       _tracer_r_min0 = torch::Tensor();
