@@ -68,6 +68,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
+option(SNAP_VIC_CANCEL_COUNTERFLOW
+       "Experimental paired vertical transport for FP64 moist partial VIC" OFF)
+option(SNAP_VIC_CONTACT_ENERGY "Experimental Cartesian gas contact test" OFF)
+if(SNAP_VIC_CONTACT_ENERGY)
+  set_property(SOURCE implicit/implicit_hydro.cpp hydro/hydro_forward.cpp
+               APPEND PROPERTY COMPILE_DEFINITIONS SNAP_VIC_CONTACT_ENERGY)
+endif()
+if(SNAP_VIC_CANCEL_COUNTERFLOW OR SNAP_VIC_CONTACT_ENERGY)
+  set_property(SOURCE implicit/implicit_hydro.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS SNAP_VIC_CANCEL_COUNTERFLOW)
+endif()
+
 if(NOT UCX_FOUND)
   list(REMOVE_ITEM src_files "${CMAKE_CURRENT_SOURCE_DIR}/layout/process_group_ucx.cpp")
   list(APPEND src_files layout/stubs/process_group_ucx.cpp)

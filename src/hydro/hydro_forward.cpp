@@ -35,6 +35,9 @@
 #include "x1_mass_covariance.hpp"
 
 namespace snap {
+#ifdef SNAP_VIC_CONTACT_ENERGY
+bool vic_contact_test(HydroImpl const&, torch::Tensor const&);
+#endif
 
 // #289: the x1 derivative of the pressure for the cells with both x1
 // neighbours, centred, but one-sided at the first and last interior cell so
@@ -744,7 +747,23 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
                                  w, split, pressure_base1);
       } else {
         auto input = wx1.is_same(w) ? face_w : wx1.to(face_w.scalar_type());
-        wtmp = precon1->forward(input, DIM1);
+#ifdef SNAP_VIC_CONTACT_ENERGY
+        // Reconstruct partial densities with rho. Restore face fractions
+        // for HLLC, falling back to the usual path outside the test.
+        if (vic_contact_test(*this, input)) {
+          int ny = input.size(0) - ICY;
+          auto trial = input.clone();
+          trial.narrow(0, ICY, ny).mul_(input[IDN]);
+          wtmp = precon1->forward(trial, DIM1);
+          auto total = wtmp.select(1, IDN);
+          auto y = wtmp.narrow(1, ICY, ny);
+          y.div_(torch::where(total > 0., total, 1.).unsqueeze(1));
+          y.div_(y.sum(1, true).clamp_min(1.));
+        } else
+#endif
+        {
+          wtmp = precon1->forward(input, DIM1);
+        }
         post_face_floors(*precon1, monitor);
       }
       if (grav1) {

@@ -590,6 +590,12 @@ snapy_add_python_test(test_fix_vapor_reports_failure TIMEOUT 60 LABELS "python;e
 snapy_add_python_test(test_fix_vapor_stale_count TIMEOUT 60 LABELS "python;eos;positivity;redo")
 snapy_add_python_test(test_fix_vapor_counts_every_column TIMEOUT 120 LABELS "python;eos;positivity")
 snapy_add_python_test(test_implicit_advection_cfl TIMEOUT 60 LABELS "python;hydro;implicit")
+if(SNAP_VIC_CANCEL_COUNTERFLOW OR SNAP_VIC_CONTACT_ENERGY)
+  snapy_add_python_test(test_vic_counterflow TIMEOUT 60 LABELS "python;hydro;implicit")
+endif()
+if(SNAP_VIC_CONTACT_ENERGY)
+  snapy_add_python_test(test_vic_contact_energy TIMEOUT 120 LABELS "python;hydro;implicit")
+endif()
 # axial angular momentum in flux form on six cubed-sphere panels (#314)
 # FaceFloor counts on the FP32 split path (V3 C5)
 snapy_add_python_test(test_fp32_face_floor_counts TIMEOUT 300
