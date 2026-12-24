@@ -139,8 +139,7 @@ void DISPATCH_MACRO vic_constituent_column(T* du, T* w, T* mass_fix,
       T Mf = MASS(IVX + dir, f);
       T q = Mf > 0 ? Mf * dryfrac_lo : Mf * dryfrac_up;
       if (q < 0) {
-        T avail_dn =
-            (W(IDN, f) * dryfrac_up + DU(IDN, f)) * VOL(f) + inflow;
+        T avail_dn = (W(IDN, f) * dryfrac_up + DU(IDN, f)) * VOL(f) + inflow;
         if (avail_dn < 0) avail_dn = 0;
         if (q < -avail_dn) {
           q = -avail_dn;

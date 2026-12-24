@@ -24,11 +24,16 @@ constexpr int kStride2 = 1;
 struct Column {
   std::vector<double> w, du, mass, vol;
   std::vector<Eigen::Matrix<double, 3, 1>> delta;
-  Column() : w(kVar * kCell, 0.), du(kVar * kCell, 0.), mass(kVar * kCell, 0.),
-             vol(kCell, 1.), delta(kCell, Eigen::Matrix<double, 3, 1>::Zero()) {
+  Column()
+      : w(kVar * kCell, 0.),
+        du(kVar * kCell, 0.),
+        mass(kVar * kCell, 0.),
+        vol(kCell, 1.),
+        delta(kCell, Eigen::Matrix<double, 3, 1>::Zero()) {
     for (int i = 0; i < kCell; ++i) w[snap::IDN * kStride1 + i] = 1.;
   }
-  // explicit increments and the solve's increments (explicit + implicit transfer)
+  // explicit increments and the solve's increments (explicit + implicit
+  // transfer)
   void set(double const* explicit_du, double const* phi) {
     for (int i = 0; i < kCell; ++i) {
       du[snap::IDN * kStride1 + i] = explicit_du[i];
@@ -62,7 +67,8 @@ struct Column {
 TEST(vic_clamp_inflow, downward_outflow_counts_delivered_inflow) {
   Column c;
   double const explicit_du[kCell] = {0.5, -1.1, 0.2};
-  double const phi[kCell] = {0.3, 0.2, -0.5};  // implicit transfer into each cell
+  double const phi[kCell] = {0.3, 0.2,
+                             -0.5};  // implicit transfer into each cell
   c.set(explicit_du, phi);
   c.run();
   for (int i = 0; i < kCell; ++i) EXPECT_EQ(c.mark(i), 0.) << "cell " << i;
@@ -76,7 +82,8 @@ TEST(vic_clamp_inflow, downward_outflow_counts_delivered_inflow) {
 TEST(vic_clamp_inflow, real_shortfall_still_marks) {
   Column c;
   double const explicit_du[kCell] = {0.5, -1.4, 0.2};  // cell 1 at -0.4
-  double const phi[kCell] = {0.3, 0.2, -0.5};  // inflow 0.5 covers only 0.1 of the 0.3 request
+  double const phi[kCell] = {
+      0.3, 0.2, -0.5};  // inflow 0.5 covers only 0.1 of the 0.3 request
   c.set(explicit_du, phi);
   c.run();
   EXPECT_EQ(c.mark(1), 1.);
@@ -89,7 +96,8 @@ TEST(vic_clamp_inflow, real_shortfall_still_marks) {
 TEST(vic_clamp_inflow, upward_outflow_limited_as_before) {
   Column c;
   double const explicit_du[kCell] = {-0.9, 0.2, 0.2};  // cell 0 keeps 0.1
-  double const phi[kCell] = {-0.3, 0.3, 0.};  // the solve asks cell 0 to send 0.3 up
+  double const phi[kCell] = {-0.3, 0.3,
+                             0.};  // the solve asks cell 0 to send 0.3 up
   c.set(explicit_du, phi);
   c.run();
   EXPECT_EQ(c.mark(0), 1.);

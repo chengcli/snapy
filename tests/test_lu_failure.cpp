@@ -613,9 +613,10 @@ TwoSolves two_solves(bool filter, torch::Dtype dtype, torch::Device device) {
   // its scratch, which drops the factors the FP32 solve has just kept
   ic->prepare(device, dtype, w.sizes(),
               narrow ? std::optional(torch::kFloat64) : std::nullopt);
-  // The first cell has no row above it, so no solve reads its lower block b,
-  // but every assembly writes it. A mark put there before a second solve is
-  // still there afterwards only if that solve did not build a new matrix.
+  // A solve on kept factors does not read the first cell's lower block b, as
+  // that cell has no row above it, but every assembly writes it. A mark put
+  // there before a second solve is still there afterwards only if that solve
+  // did not build a new matrix.
   double const mark = 12345.;
   auto first_lower_block = [&] {
     return ic->named_buffers(/*recurse=*/false)["b"].narrow(-1, 0, 25);
