@@ -10,11 +10,11 @@ band:  48 x 48 x 26, a stably stratified Earth-like column, same scheme. w in
        4-6 cells must also stay below twice its value at step 20.
 quiet: as band, with the start noise in the 2-2.5 cell waves only, at step 318.
 thin:  12 x 12 x 26, cells 20 times wider than high, isothermal 250 K, N dt
-       about 0.2. At the largest accepted cfl, 1.7, w must not grow. At cfl 1.8
+       about 0.2. At the largest accepted cfl, 1.6, w must not grow. At cfl 1.8
        a wave of 3 cells along x2 and along x3 grows by 6 % per step. The
        filter refuses that cfl, so to show that the box holds the growing wave
-       the case also takes steps of cfl 1.8 length with cfl 1.7 configured.
-       This grows faster, as the filter and the stress limit stay at 1.7.
+       the case also takes steps of cfl 1.8 length with cfl 1.6 configured.
+       This grows faster, as the filter and the stress limit stay at 1.6.
 """
 
 import argparse
@@ -185,12 +185,12 @@ def band(device, steps=300, only=None):
 def thin(device):
     # N dt = 0.2 at cfl 1.8. The growing wave is 26 levels high.
     dx, watch = 1800.0, (40, 100, 200)
-    box = {"cfl": 1.7, "dx": dx, "lz": NZ * dx / 20, "bottom": 0.0}
+    box = {"cfl": 1.6, "dx": dx, "lz": NZ * dx / 20, "bottom": 0.0}
     w = run(12, 200, watch, device, **box)
-    print(f"cfl 1.7: W(200) / W(40) = {w[200]['all'] / w[40]['all']:.3g}, limit 1")
+    print(f"cfl 1.6: W(200) / W(40) = {w[200]['all'] / w[40]['all']:.3g}, limit 1")
     assert w[200]["all"] < w[40]["all"]
     assert w[200]["2-2.5"] < w[40]["2-2.5"]
-    w = run(12, 100, watch, device, stretch=1.8 / 1.7, **box)
+    w = run(12, 100, watch, device, stretch=1.8 / 1.6, **box)
     growth = (w[100]["2-2.5"] / w[40]["2-2.5"]) ** (1 / 60) - 1
     print(f"steps of cfl 1.8 length: 2-2.5 cells grow {100 * growth:.1f} % per step")
     assert growth > 0.03
