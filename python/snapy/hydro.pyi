@@ -168,7 +168,8 @@ class HydroOptions:
     def precision(self) -> str:
         """Dynamics precision. float32 uses FP32 reconstruction and face fluxes
         with FP64 conserved state, updates and hydrostatic reference on CPU
-        and CUDA. Deck key `dynamics/precision`."""
+        and CUDA. With dynamics.perturbation the hydro state is FP32 too;
+        tracer-precision sets the tracers. Deck key `dynamics/precision`."""
         ...
 
     @overload
@@ -177,9 +178,10 @@ class HydroOptions:
     @overload
     def tracer_precision(self) -> str:
         """Tracer precision under dynamics.perturbation with precision:
-        float32. auto keeps the tracer state and its stage tendency in FP64
-        while hydro stays FP32; float32 opts back into plain FP32 tracers.
-        Deck key `dynamics/tracer-precision`."""
+        float32. auto keeps the tracer state, its stage tendency, limited
+        face fluxes and wall bookings in FP64 while hydro stays FP32;
+        float32 opts back into plain FP32 tracers. Deck key
+        `dynamics/tracer-precision`."""
         ...
 
     @overload
@@ -190,8 +192,12 @@ class HydroOptions:
         """Precision of the phase step's solve under dynamics.perturbation.
         auto solves in FP64; float32 solves in FP32 for the departures
         themselves (kintera's saturation_increments) and needs precision:
-        float32 and one vapor-cloud reaction. Deck key `dynamics/phase-
-        precision`."""
+        float32 and one vapor-cloud reaction. float32 also turns off the
+        water-pair conservation (R2-5): the vapor and its cloud take the
+        plain FP32 updates, whose rounding can change total water. A whole
+        step with float32 therefore differs from one with auto by rounding
+        in the other rows too, not only in the vapor and cloud rows. Deck
+        key `dynamics/phase-precision`."""
         ...
 
     @overload

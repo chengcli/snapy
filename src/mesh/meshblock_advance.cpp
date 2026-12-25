@@ -155,6 +155,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
 
   _state.adopt(vars);  // a rebound hydro_u/scalar_s is copied in
   if (_wall_batch) _wall_batch->begin_stage();
+  if (_scalar_wall_batch) _scalar_wall_batch->begin_stage();
   auto hydro_u = vars.at("hydro_u");
   auto scalar_s =
       vars.count("scalar_s") ? vars.at("scalar_s") : torch::Tensor();
@@ -166,6 +167,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
     // survive into the step
     freg.begin_step();
     if (_wall_batch) _wall_batch->clear();  // a rejected attempt's bookings
+    if (_scalar_wall_batch) _scalar_wall_batch->clear();
     auto splits = phydro->sources.splits();
     for (auto& s : splits) s->begin_split(hydro_u, dt, freg);
     if (!splits.empty()) {
@@ -173,6 +175,23 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
       exchange_ghost_zones(vars);
     }
     _state.backup();
+    // the tracer check of check_redo (#489): each tracer's largest ratio over
+    // this block's interior at the step's start; covered cells count as 0
+    if (vars.count("scalar_r") && pscalar->nvar() > 0) {
+      auto interior = part({0, 0, 0}, PartOptions().exterior(false));
+      auto r = vars.at("scalar_r").index(interior);
+      if (_eb) {
+        auto fluid = _eb->flags.ne(2).index(
+            part({0, 0, 0}, PartOptions().exterior(false).ndim(3)));
+        r = torch::where(fluid.unsqueeze(0), r, torch::zeros({}, r.options()));
+      }
+      // fixed slots: a captured stage rewrites the same memory on replay
+      keep_stage_tendency("tracer.r_max0", _tracer_r_max0, r.amax({1, 2, 3}));
+      keep_stage_tendency("tracer.r_min0", _tracer_r_min0, r.amin({1, 2, 3}));
+    } else {
+      _tracer_r_max0 = torch::Tensor();
+      _tracer_r_min0 = torch::Tensor();
+    }
     // the EfStatus meters too: a rejected attempt's census is dropped
     for (int s = EfStatus::kPosHits; s < EfStatus::kNumSlots; ++s)
       if (pefs->slot(EfStatus::Slot(s)).defined())
@@ -213,28 +232,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
   if (pscalar->nvar() > 0) {
     keep_stage_tendency("stage.ds", _stage_ds,
                         pscalar->forward(dt, scalar_s, vars));
-    auto mass_corr = phydro->implicit_mass_correction();
-    if (mass_corr.defined() && mass_corr.numel() > 0 &&
-        vars.count("scalar_r")) {
-      // r is per dry air: move it with the clamped dry transfer, not total M
-      auto M = mass_corr[IVY];  // slot IVX+(dir+1)%3 with dir == 0 (x1 only)
-      auto r = vars.at("scalar_r");
-      int nc1 = r.size(-1);
-      // V3 S4: the shifted copies in one pad each, no zero fill
-      auto r_below = torch::constant_pad_nd(r.slice(-1, 0, nc1 - 1), {1, 0});
-      auto P = torch::where(M > 0., r_below, r) * M;
-      // cap each donor at held + inflow below, as in vic_constituent_column
-      auto held =
-          ((scalar_s + fut_scalar_ds).clamp_min(0.) * pcoord->cell_volume())
-              .to(P.options());
-      at::native::donor_cap(P.device().type(), P, held, pcoord->il(),
-                            pcoord->iu());
-      auto P_above = torch::zeros_like(P);
-      P_above.slice(-1, 0, nc1 - 1) = P.slice(-1, 1, nc1);
-      auto vol = pcoord->cell_volume();
-      if (_eb) vol = torch::where(vol > 0., vol, 1.);
-      fut_scalar_ds.add_((P - P_above) / vol);
-    }
+    phydro->carry_implicit_transfer(vars, fut_scalar_ds);
   }
   if (_eb) {
     auto const& weight = pintg->stages[stage];
@@ -265,7 +263,7 @@ void MeshBlockImpl::stage_advance(Variables& vars, StepDt dt, int stage) {
                      fut_scalar_ds);
     if (phydro->options->acoustic_filter())
       phydro->filter_acoustic_increment(vars.at("hydro_w"), fut_hydro_du, vars,
-                                        fut_scalar_ds);
+                                        fut_scalar_ds, dt);
   }
 }
 
@@ -351,6 +349,59 @@ void MeshBlockImpl::rk_stage_delta(torch::Tensor const& initial,
   state.copy_(initial.add(d, w1).add(tendency, w2));
 }
 
+void MeshBlockImpl::rk_stage_pair_rows(torch::Tensor const& initial,
+                                       torch::Tensor& state,
+                                       torch::Tensor const& tendency, double w0,
+                                       double w1, double w2) {
+  TORCH_CHECK(state.size(0) == ICY + 2,
+              "rk_stage_pair_rows: needs ICY + 2 rows, got ", state.size(0));
+  TORCH_CHECK(std::abs(w0 + w1 - 1.) < 1.e-14,
+              "rk_stage_pair_rows: the delta form needs w0 + w1 = 1, got ",
+              w0 + w1);
+  // FP32 rows only: an FP64 initial or tendency would alias the FP64 work
+  // buffers below and be overwritten in place
+  TORCH_CHECK(state.scalar_type() == torch::kFloat32 &&
+                  initial.scalar_type() == torch::kFloat32 &&
+                  tendency.scalar_type() == torch::kFloat32,
+              "rk_stage_pair_rows: FP32 rows only, got state ",
+              state.scalar_type(), ", initial ", initial.scalar_type(),
+              ", tendency ", tendency.scalar_type());
+  // both rows at once in FP64 from the pre-stage FP32 rows, in place in one
+  // buffer; the condensate is cast first and the vapour absorbs its residual
+  auto f64 = torch::kFloat64;
+  auto pair = state.narrow(0, ICY, 2);
+  auto v = initial.narrow(0, ICY, 2).to(f64);
+  auto d = pair.to(f64).sub_(v).mul_(w1);
+  v.add_(d).add_(tendency.narrow(0, ICY, 2).to(f64).mul_(w2));
+  auto r = v[1].to(state.scalar_type()).to(f64).sub_(v[1]);
+  v[0].sub_(r);
+  pair.copy_(v);
+}
+
+bool MeshBlockImpl::water_pair_rows_() {
+  if (pair_rows_cache_ < 0) {
+    pair_rows_cache_ = 0;
+    // the thermo card (kintera ThermoOptions): vapor_ids() holds the dry gas
+    // in slot 0; names() is its own species table (vapours, then clouds),
+    // populated when the EOS was built
+    auto eos = phydro->options->eos();
+    auto th = eos ? eos->thermo() : nullptr;
+    if (th && !phydro->fp32_phase() && th->vapor_ids().size() == 2 &&
+        th->cloud_ids().size() == 1 && th->names().size() == 3 &&
+        th->nucleation()) {
+      auto const& names = th->names();
+      for (auto const& reaction : th->nucleation()->reactions()) {
+        if (reaction.reactants().count(names[1]) &&
+            reaction.products().count(names[2])) {
+          pair_rows_cache_ = 1;
+          break;
+        }
+      }
+    }
+  }
+  return pair_rows_cache_ == 1;
+}
+
 void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   DeferVaporCheck defer(phydro->peos.get());
   auto& freg = phydro->flux_register();
@@ -360,8 +411,9 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   auto& fut_hydro_du = _stage_du;
   auto& fut_scalar_ds = _stage_ds;
 
-  // the stage's prescribed-wall rates, hydro and scalar, in one batch
+  // the stage's prescribed-wall rates, one batch per register
   if (_wall_batch) _wall_batch->flush();
+  if (_scalar_wall_batch) _scalar_wall_batch->flush();
   // the stage total is final: S_d <- w1 S_d + w2 dt T_d
   freg.end_stage(dt);
 
@@ -387,8 +439,22 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
         !tendency._fw_grad(0).defined() &&
         at::native::call_rk_stage.is_device_supported(at::kCUDA)) {
       auto const& weight = pintg->stages.at(stage);
-      at::native::call_rk_stage(at::kCUDA, initial, state, tendency,
-                                weight.wght0(), weight.wght1(), weight.wght2());
+      if (state.scalar_type() == torch::kFloat32 && state.is_same(hydro_u) &&
+          state.size(0) == ICY + 2 && water_pair_rows_()) {
+        // R2-5: the water pair conserved (rk_stage_pair_rows), the fused
+        // stage on the other rows; two rows that are not a vapour and its
+        // condensate take the plain path below
+        rk_stage_pair_rows(initial, state, tendency, weight.wght0(),
+                           weight.wght1(), weight.wght2());
+        auto head = state.narrow(0, 0, ICY);
+        at::native::call_rk_stage(at::kCUDA, initial.narrow(0, 0, ICY), head,
+                                  tendency.narrow(0, 0, ICY), weight.wght0(),
+                                  weight.wght1(), weight.wght2());
+      } else {
+        at::native::call_rk_stage(at::kCUDA, initial, state, tendency,
+                                  weight.wght0(), weight.wght1(),
+                                  weight.wght2());
+      }
       torch::autograd::increment_version(state);
     } else if (state.scalar_type() == torch::kFloat32 &&
                phydro->options->perturbation() &&
@@ -401,7 +467,21 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
       // rest exactly unchanged. Without the key an FP32 state (MPS, which
       // has no FP64) keeps the integrator's weighted form as before.
       auto const& weight = pintg->stages.at(stage);
-      rk_stage_delta(initial, state, tendency, weight.wght1(), weight.wght2());
+      if (state.is_same(hydro_u) && state.size(0) == ICY + 2 &&
+          water_pair_rows_()) {
+        // R2-5: the water pair conserved, the delta form on the other rows;
+        // two rows that are not a vapour and its condensate take the plain
+        // delta form below
+        rk_stage_pair_rows(initial, state, tendency, weight.wght0(),
+                           weight.wght1(), weight.wght2());
+        auto head = state.narrow(0, 0, ICY);
+        rk_stage_delta(initial.narrow(0, 0, ICY), head,
+                       tendency.narrow(0, 0, ICY), weight.wght1(),
+                       weight.wght2());
+      } else {
+        rk_stage_delta(initial, state, tendency, weight.wght1(),
+                       weight.wght2());
+      }
     } else {
       pintg->forward(stage, initial, state, tendency, state);
     }
@@ -458,13 +538,31 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
       // phase-precision float32 (option B): the same increments, solved in the
       // stored FP32 for the departures themselves
       auto d = drho.index(sub), q = de.index(sub3);
-      auto inc =
-          phydro->fp32_phase()
-              ? pthermo->saturation_increments(phydro->phase_ref_as(q), d, q)
-              : pthermo->forward_increments(rho_ref.index(sub),
-                                            e_ref.index(sub3), d, q);
-      apply_phase_increments_(hydro_u.narrow(0, ICY, ny).index(sub),
-                              inc.narrow(0, 1, ny));
+      torch::Tensor inc;
+      if (phydro->fp32_phase()) {
+        inc = pthermo->saturation_increments(phydro->phase_ref_as(q), d, q);
+      } else {
+        // R2-5 (happysky19/snapy#12): a zero density at a level where the
+        // reference holds c_ref is stored as fl32(-c_ref); its FP64 total
+        // c_ref - fl32(c_ref) can be an O(1e-10) negative that kintera prints
+        // and clamps per cell. Clamp the upcast departure at -rho_ref so that
+        // total is exactly zero, and cast the increment back to the stored
+        // dtype
+        auto rho_ref_i = rho_ref.index(sub);
+        auto drho64 = torch::maximum(d.to(torch::kFloat64), -rho_ref_i);
+        inc =
+            pthermo->forward_increments(rho_ref_i, e_ref.index(sub3), drho64, q)
+                .to(hydro_u.scalar_type());
+      }
+      // R2-5: an FP32 vapour and its condensate: conserve the stored pair;
+      // any other two species rows keep the plain write-back
+      if (ny == 2 && hydro_u.scalar_type() == torch::kFloat32 &&
+          water_pair_rows_())
+        apply_phase_increments_pair_(hydro_u.narrow(0, ICY, ny).index(sub),
+                                     inc.narrow(0, 1, ny));
+      else
+        apply_phase_increments_(hydro_u.narrow(0, ICY, ny).index(sub),
+                                inc.narrow(0, 1, ny));
     } else if (_eb) {
       // Kintera stores one warm-start active set per adjusted cell. Its
       // ordering agrees with prepare_thermo and stays fixed across retries.
@@ -512,6 +610,18 @@ void apply_phase_increments_(torch::Tensor rows, torch::Tensor const& inc) {
   // zero (+0.0 and -0.0 alike, so a stored -0.0 survives); NaN is not zero
   // and is written
   rows.copy_(torch::where(inc.eq(0), rows, rows + inc));
+}
+
+void apply_phase_increments_pair_(torch::Tensor rows,
+                                  torch::Tensor const& inc) {
+  // rows = [vapour, condensate]: the condensate takes its increment as above;
+  // the vapour takes minus the change actually stored in the condensate
+  auto vap = rows[0], cloud = rows[1];
+  auto cloud_old = cloud.to(torch::kFloat64);
+  auto cloud_new = torch::where(inc[1].eq(0), cloud, cloud + inc[1]);
+  auto stored = cloud_new.to(torch::kFloat64) - cloud_old;
+  vap.copy_((vap.to(torch::kFloat64) - stored).to(vap.scalar_type()));
+  cloud.copy_(cloud_new);
 }
 
 void MeshBlockImpl::stage_chemistry(Variables& vars, StepDt dt, int stage) {

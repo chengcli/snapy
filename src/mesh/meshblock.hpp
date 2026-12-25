@@ -284,6 +284,21 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   static void rk_stage_delta(torch::Tensor const& initial, torch::Tensor& state,
                              torch::Tensor const& tendency, double w1,
                              double w2);
+  //! R2-5: the delta-form stage of the FP32 rows ICY (vapour) and ICY + 1 (its
+  //! condensate) as a pair, combined in FP64 and stored in FP32; the vapour
+  //! absorbs the condensate's cast residual, so the stored sum misses the FP64
+  //! sum by the vapour's own rounding only; needs w0 + w1 = 1.
+  static void rk_stage_pair_rows(torch::Tensor const& initial,
+                                 torch::Tensor& state,
+                                 torch::Tensor const& tendency, double w0,
+                                 double w1, double w2);
+  //! R2-5, test hook: false turns the water pair off in this block, so the RK
+  //! combine and the phase write-back take the plain FP32 paths, as they do
+  //! with phase-precision: float32; true restores the default decision
+  void set_water_pair(bool on) {
+    pair_rows_cache_ = on ? -1 : 0;
+    bump_config_generation();
+  }
   void stage_saturation(Variables& vars, StepDt dt, int stage);
   void stage_chemistry(Variables& vars, StepDt dt, int stage);
   void stage_boundaries(Variables& vars, StepDt dt, int stage);
@@ -386,6 +401,14 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   double _init_from_restart(Variables& vars, std::string fname);
 
  private:
+  //! R2-5: true when the two species rows are a vapour and its own
+  //! condensate (the thermo holds the dry gas, one vapour and one cloud, and
+  //! a nucleation reaction turns that vapour into that cloud); any other
+  //! two-row layout keeps the plain stage and write-back. False with
+  //! phase-precision: float32, whose stages convert nothing to FP64 (#463).
+  //! Decided once.
+  bool water_pair_rows_();
+  int pair_rows_cache_ = -1;
   std::shared_ptr<EBGeometry> _eb;
   uint64_t _eb_generation = 0;
   //! an installed all-regular cubed-sphere geometry while suspended
@@ -410,6 +433,17 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! stage 0 of each attempt and restored on a retry, so a retry repeats
   //! the first attempt (reaction_set, nactive buffers of the interior shape)
   std::pair<torch::Tensor, torch::Tensor> _active_set0;
+  //! the tracer check of check_redo (#489): each passive tracer's largest
+  //! and smallest mixing ratio over this block's interior at the step's
+  //! start, on the device (undefined without tracers); decide_retry takes
+  //! the max (and the min) over blocks and ranks
+  torch::Tensor _tracer_r_max0, _tracer_r_min0;
+  //! the four per-tracer entries local_redo_flag_tensor forms for the
+  //! decision ([largest start, minus smallest end, minus smallest start,
+  //! NaN present]),
+  //! kept in the tracers' own dtype so no cross-dtype op enters an FP32
+  //! perturbation step (test_perturbation_no_cast)
+  torch::Tensor _tracer_stats;
   //! S-K4: this block's chemistry adapter (null: none registered)
   std::shared_ptr<ChemistrySource> _chemistry;
   //! K.rst 3.5: the ThermoY prepared for the interior shape (idempotent) and
@@ -427,6 +461,7 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! V3 S4: the stage's prescribed-wall bookings of the hydro and
   //! scalar registers, flushed once per stage in stage_combine
   std::shared_ptr<WallBatch> _wall_batch;
+  std::shared_ptr<WallBatch> _scalar_wall_batch;
 
   //! registers the flux register's tensors in _state (a moved one bumps
   //! the store generation)
@@ -457,6 +492,7 @@ TORCH_MODULE(MeshBlock);
 //! dynamics.perturbation's phase write-back: rows += inc where inc != 0
 //! (a -0.0 increment is zero, a NaN one is written)
 void apply_phase_increments_(torch::Tensor rows, torch::Tensor const& inc);
+void apply_phase_increments_pair_(torch::Tensor rows, torch::Tensor const& inc);
 }  // namespace snap
 
 #undef ADD_ARG

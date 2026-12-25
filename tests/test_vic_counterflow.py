@@ -1,6 +1,6 @@
 """Regression for integration/vic-cancel-counterflow.
 
-Run as a single rank. No reactions, gravity, sedimentation or external heat.
+Run as a single rank. No reactions, sedimentation or external heat.
 The two sides of a stationary contact have the same temperature and pressure.
 """
 import os
@@ -56,9 +56,7 @@ def make_mesh(cfg):
         return snapy.Mesh(snapy.MeshOptions.from_yaml(deck.name))
 
 
-@torch.no_grad()
-def check_contact(device, trace=None, enabled=True):
-    cfg = yaml.safe_load(CASE)
+def contact(device, cfg, trace=None, enabled=True):
     if enabled is not None:
         cfg["integration"][KEY] = enabled
     if trace is not None:
@@ -82,11 +80,22 @@ def check_contact(device, trace=None, enabled=True):
     eos = block.module("hydro.eos")
     w[0] = 1.0
     w[0] = eos.compute("W->T", (w,)) / 348.0
+    return mesh, block, sl, w
+
+
+def initialize(mesh, w):
+    seed = torch.nn.functional.pad(w, (3, 3, 3, 3, 0, 0), mode="replicate")
+    return mesh.initialize([{"hydro_w": seed}])[0]
+
+
+@torch.no_grad()
+def check_contact(device, trace=None, enabled=True):
+    mesh, block, sl, w = contact(device, yaml.safe_load(CASE), trace, enabled)
+    eos = block.module("hydro.eos")
     w[1:4] = 5.0e-5 * torch.randn(
         w[1:4].shape, dtype=w.dtype, generator=torch.Generator().manual_seed(12)
     )
-    seed = torch.nn.functional.pad(w, (3, 3, 3, 3, 0, 0), mode="replicate")
-    state, _ = mesh.initialize([{"hydro_w": seed}])
+    state = initialize(mesh, w)
     rows = [0, *range(5, w.shape[0])]
     initial_u = state[0]["hydro_u"][sl][rows]
 
@@ -123,6 +132,38 @@ def check_contact(device, trace=None, enabled=True):
         torch.testing.assert_close(totals(), initial, atol=0.0, rtol=1.0e-11)
     print(device, enabled, trace, "max temperature error (K)", peak)
     return u[sl].clone()
+
+
+@torch.no_grad()
+def check_filter_exchange(device):
+    # At CFL 1.2 the filter is active but the horizontal stress is unchanged,
+    # so both runs have the same first solve in this RK stage.
+    def flux(active):
+        cfg = yaml.safe_load(CASE)
+        cfg["integration"]["cfl"] = 1.2
+        cfg["dynamics"]["acoustic-filter"] = active
+        cfg["forcing"]["const-gravity"]["grav1"] = -10.0
+        cfg["geometry"]["bounds"]["x2max"] = 8 * 18000.0
+        mesh, block, sl, w = contact(device, cfg)
+        w = snapy.balance_column(w, w.new_full((48,), 500.0), 10.0)[0]
+        w[1] = 0.1
+        w[2, ..., ::4, :24] = 0.5
+        w[2, ..., 2::4, :24] = -0.5
+        state = initialize(mesh, w)
+        mesh.set_cycle(1)
+        assert mesh.max_time_step(state) >= 10.0
+        mesh.forward(state, 10.0, 0)
+        _, k, j, i = sl
+        return block.buffer("hydro.F1")[[0, 5, 6], k, j, i.start + 24].clone()
+
+    first = flux(False)
+    delta = flux(True) - first
+    # The horizontal filter posts no x1 flux. At this unclamped contact the
+    # extra x1 transfer must carry the upwind water fraction of the second solve.
+    mass = delta.sum(0)
+    assert ((mass * first.sum(0) < 0) & (mass.abs() > 1e-6)).any()
+    expected = torch.where(mass > 0, 0.65 * mass, 0.05 * mass)
+    torch.testing.assert_close(delta[2], expected, rtol=1e-8, atol=1e-13)
 
 
 class Guards(unittest.TestCase):
@@ -218,6 +259,7 @@ def test_contact():
     )
     for trace in (None, 1.0e-6, 1.0e-3):
         check_contact(device, trace)
+    check_filter_exchange(device)
 
 
 if __name__ == "__main__":

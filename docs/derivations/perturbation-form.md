@@ -110,7 +110,7 @@ PR merges and start from Zoey’s §3.3b.
 Skip exact-zero species increments and write NaN increments.
 The SNAPy lane 3 test must show a stored −0.0 survives a full
 step in an unchanged cell. CANOE-89 set Kintera v2.7.0 as
-SNAPy’s planned floor; main now requires `kintera>=2.7.4`
+SNAPy’s planned floor; main now requires `kintera>=2.7.8`
 (Kintera §3.7). Xinyue owns the dependency bump in lane 1.
 [CANOE-89](https://fridica.atlassian.net/browse/CANOE-89) ·
 [Xi’s floor confirmation](https://app.slack.com/archives/C0C2D3PCW20/p1796784419989689)
@@ -754,7 +754,14 @@ With `dynamics.perturbation: true` and `precision: float32`,
 RK backups, primitives and flux register: every state row is FP32,
 the grid masters and the reference are cast once into FP32 buffers,
 the flux register books in the flux dtype, and an FP32 stage performs
-no dtype conversion. The FP64 reference masters stay, read through
+no dtype conversion. #482 (R2-5) adds an exception: with the default
+`phase-precision: auto`, when the two species rows are a vapour and its
+own condensate, each stage combines those two rows in FP64 from the
+stored FP32 rows and casts them back (`MeshBlockImpl::rk_stage_pair_rows`).
+(Since #448 and #479 the all-FP32 statement holds for hydro and for
+`tracer-precision: float32`. By default the tracer state, flux register
+and bookings are FP64, and the FP32 face values are converted when they
+enter that register.) The FP64 reference masters stay, read through
 one-time cast caches. The lane 1 builder supplies the
 cell reference and face pressures. Under A2 it derives x1 face
 density or fallback face enthalpy only when a reader requires it.
@@ -1129,7 +1136,8 @@ once at setup from the deck, equilibrated through kintera’s
 `equilibrate_reference`, stored in FP64 and read through one-time cast caches;
 the #367 restart contract with the saved column; FP32 storage of every state
 row, with the flux register in the flux dtype and no dtype conversion inside an
-FP32 stage; the fused CUDA RK stage instantiated per scalar type with the delta
+FP32 stage (since #482, except the FP64 combine of a vapour and its condensate,
+L2.1); the fused CUDA RK stage instantiated per scalar type with the delta
 combine `u0 + w1 (u1 − u0) + w2 du` whenever `w0 + w1 = 1`, under the key only,
 and the same branch on the eager CPU path (`MeshBlockImpl::rk_stage_delta`);
 initial departures formed from the FP64 primitives, within one ulp32 at t = 0;
@@ -1387,14 +1395,19 @@ in its key.
 
 SNAPy skips every exact-zero returned increment, including signed
 zeros, and writes any NaN increment. An all-zero cell therefore
-has no writes. Moist Gate 1 compares the stored rows bitwise.
+has no writes. For the pair that #482 (R2-5) writes under
+`phase-precision: auto` in FP32 (SNAPy §3.2), both rules apply to the
+condensate’s increment only: the vapour takes minus the condensate’s
+stored change, so an unchanged condensate leaves the vapour’s bits
+unchanged and a NaN in the condensate reaches both rows.
+Moist Gate 1 compares the stored rows bitwise.
 Zoey’s SNAPy PR must test a stored −0.0 through one full step in an
 unchanged cell. Kintera closure (ii) and its exact-rest return test
 stay as ruled. The merged call site is `apply_phase_increments_`
 (`src/mesh/meshblock_advance.cpp:502-507` at `0a080867`):
 `rows.copy_(torch::where(inc.eq(0), rows, rows + inc))`, so a stored
 −0.0 survives and a NaN increment is written. SNAPy’s floor is
-Kintera 2.7.4 (§3.7).
+Kintera 2.7.8 (§3.7).
 [Merged increment and flush](https://github.com/chengcli/kintera/blob/134aabb906651e0d509b3d9af4860529a8809f69/src/thermo/thermo_y.cpp#L349-L412) ·
 [Sihe’s rev 3 option (b)](https://github.com/cshsgy/snapy/blob/01b42553ff29d910ed3186813907cb2d95ad1ad4/docs/derivations/perturbation-form-kintera-section.md#L60-L72)
 
@@ -1458,11 +1471,12 @@ GitHub resolves `v2.7.0` to
 the #165 merge and whose grandparent is the #164 merge.
 Cheng’s agent verified the PyPI publication of 2.7.0 and recorded
 it in CANOE-89 comment 10313. CANOE-89 set 2.7.0 as the dependency
-floor. The floor at main is now 2.7.4: `CMakeLists.txt:127` at
-`0a080867` has `find_package(Kintera 2.7.4 REQUIRED)` and
-`pyproject.toml:7` has `kintera>=2.7.4`, both for the per-species
-`eval_const_cv_pressure_delta` of kintera #174 (CANOE-137).
-Rebuild SNAPy consumers against v2.7.4 or
+floor. The floor at main is now 2.7.8: `CMakeLists.txt:131` has
+`find_package(Kintera 2.7.8 REQUIRED)` and `pyproject.toml:7` has
+`kintera>=2.7.8`, for `saturation_reference()` and
+`saturation_increments()` of kintera #179, used by
+`dynamics.phase-precision: float32` (#463).
+Rebuild SNAPy consumers against v2.7.8 or
 the corresponding pinned source because the private Kintera
 layout changed.
 [Verified v2.7.0 tag](https://github.com/chengcli/kintera/tree/v2.7.0) ·
@@ -1661,6 +1675,11 @@ The Newton step on δ is scalar: F′(δ) = −1 − ρ_sat,h·e^D·D′(τ)·�
 rho_v' -= delta,   rho_l' += delta     (the same T_w value of delta in both rows)
 ```
 
+This is the write-back of option B (`phase-precision: float32`). With
+the default `auto` and FP32 storage, #482 (R2-5) writes a vapour and its
+own condensate as a pair: ρ_l′ takes its increment, and ρ_v′ takes minus
+the change actually stored in ρ_l′ (`apply_phase_increments_pair_`).
+
 **Round 1 call and write-back (CANOE-79).** SNAPy uses
 Kintera option A with closure (ii). The existing FP64 solve runs
 once per timestep after the last RK stage. The call forms the
@@ -1682,9 +1701,12 @@ departures, it returns the cached saturation residual $S_h$.
 The source check below explains the distinction between a
 reference-relative residual and subtracting a cached transfer.
 B’s increment bound is $4096\,\epsilon_{64}$ for FP32 and FP64
-solves alike (`kReferenceIncrementBound`). The reference treatment,
-phase bounds, and energy-closure validation for B belong to the
-follow-up.
+solves alike (`kReferenceIncrementBound`). B’s reference
+treatment and phase bounds are in kintera 2.7.8 and
+[#464](https://github.com/chengcli/snapy/pull/464), under
+`dynamics.phase-precision: float32`. The reference rows are built
+in FP64 at setup and at restart, then cast once. The reviews of
+#464 record the energy-closure check.
 
 ##### SNAPy 3.3 Sedimentation: potential energy enters the face work once
 
@@ -1973,7 +1995,7 @@ momentum, IPR, species) changes by exactly 0. The decks are FP64:
 `make_block` casts the block to `torch::kFloat64` (`:54-59`). The P32
 coverage that landed is the moist no-cast/capture test
 (`tests/test_perturbation_moist_no_cast.py`, 0 / 0 / 3 cross-dtype ops
-per stage, four captured steps in 3 captures bitwise with eager) and
+per stage, 6 / 6 / 13 since #482, four captured steps in 3 captures bitwise with eager) and
 the limiter write-back test
 (`PerturbationMoist.limiter_write_back_of_a_repair`, FP64 and FP32
 storage, CPU and CUDA), not a P32 rest gate. The −0.0 and NaN
@@ -2029,8 +2051,8 @@ Not counted (tests, examples, docs): a Bryan perturbation deck and test script, 
   FP32-vs-FP64 unit tests under CANOE-74. SNAPy’s use of the
   new API and option (b) use the planned v2.7.0 floor. Captured
   `forward_increments` still depends on the merge and release
-  of #170 (§3.7). **As merged**, main requires `kintera>=2.7.4`
-  (`CMakeLists.txt:127`, `pyproject.toml:7` at `0a080867`), which carries
+  of #170 (§3.7). **As merged**, main requires `kintera>=2.7.8`
+  (`CMakeLists.txt:131`, `pyproject.toml:7`), which carries
   #170 as `v2.7.3` and the per-species overload as kintera #174; #437 ran
   its Bryan rows on kintera 2.7.4 and records four captured steps taking
   3 captures, bitwise with eager, so the capture is no longer gated on a
@@ -2299,7 +2321,7 @@ key-on rest; `PhaseWriteBack.skips_exact_zero_writes_nan`,
 `PerturbationMoist.minus_zero_departure_survives_the_adjustment` and
 `PerturbationMoist.nan_increment_is_written` for option (b), RED/GREEN at
 `95135712` on CPU and CUDA; `test_perturbation_moist_no_cast.py` for the
-0 / 0 / 3 cross-dtype ops per stage and four captured steps taking 3
+0 / 0 / 3 cross-dtype ops per stage (6 / 6 / 13 since #482) and four captured steps taking 3
 captures bitwise with eager; `Gate1/MoistRest.*/clear_with_fallout` for
 §3.3a; and `PerturbationMoist.limiter_write_back_of_a_repair` for the limiter
 write-back, in FP64 and FP32 storage on CPU and CUDA. At `a20bc6aa`, whose
@@ -3134,7 +3156,7 @@ remaining lane PRs supply their ruled counts.
   CANOE-89. Run the two CANOE-78 moist Gate 1 variants with the
   option (b) −0.0 case. Keep captured `forward_increments`
   gated on #170’s merge and release. **Merged:** the floor at main is
-  `kintera>=2.7.4` (`CMakeLists.txt:127`, `pyproject.toml:7` at `0a080867`),
+  `kintera>=2.7.8` (`CMakeLists.txt:131`, `pyproject.toml:7`),
   which carries #170 as `v2.7.3`; #437 ran both CANOE-78 Gate 1 variants and
   the −0.0 case on CPU and CUDA, and four captured steps take 3 captures
   bitwise with eager, so the capture is no longer gated. What remains is the
