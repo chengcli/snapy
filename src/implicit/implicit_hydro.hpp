@@ -45,6 +45,8 @@ struct ImplicitOptionsImpl {
   ADD_ARG(int, scheme) = 0;
   ADD_ARG(std::string, precision) = "auto";
   ADD_ARG(bool, fallback_fp64) = true;
+  //! Opt in to paired species transport (integration/vic-cancel-counterflow).
+  ADD_ARG(bool, cancel_counterflow) = false;
   ADD_ARG(double, advection_cfl) = 1.0;
   ADD_ARG(double, shear_cfl) = 0.0;
 };
@@ -73,6 +75,9 @@ class ImplicitHydroImpl : public torch::nn::Cloneable<ImplicitHydroImpl> {
 
   //! non-owning pointer to parent
   HydroImpl const* phydro = nullptr;
+
+  // Check at setup and again at use (options and precision can change).
+  bool counterflow_enabled(torch::Dtype solve_type) const;
 
   //! Constructor to initialize the layer
   ImplicitHydroImpl() : options(ImplicitOptionsImpl::create()) {}

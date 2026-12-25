@@ -182,6 +182,7 @@ time-step bound, set an implicit scheme under ``integration``:
     integration:
       implicit-scheme: 1          # 0 none, 1 vic-partial, 9 vic-full
       implicit-advection-cfl: 1.0 # optional, > 0: advective bound in x1
+      vic-cancel-counterflow: false # optional, partial VIC species correction
       shear-cfl: 0.0              # optional, >= 0; 0 switches it off
 
 See :class:`~snapy.ImplicitOptions` for what each key does.

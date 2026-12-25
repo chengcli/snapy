@@ -23,6 +23,87 @@
 #include "implicit_hydro.hpp"
 
 namespace snap {
+bool ImplicitHydroImpl::counterflow_enabled(torch::Dtype solve_type) const {
+  if (!options->cancel_counterflow()) return false;
+  auto const& h = *phydro;
+  auto const& block = *h.pmb;
+  if (block.pcoord->options->nx1() == 1 || h.peos->nvar() <= ICY) return false;
+  auto require = [](bool ok, char const* condition) {
+    TORCH_CHECK(ok, "integration/vic-cancel-counterflow requires ", condition);
+  };
+  require(options->scheme() == 1, "implicit-scheme: 1 (partial VIC)");
+  require(h.options->eos()->type() == "ideal-moist", "ideal-moist EOS");
+  require(!h.anomaly(), "total state (no anomaly or perturbation)");
+  require(!h.options->disable_flux_x1(), "enabled x1 flux");
+  require(!h.pdiffusion, "no diffusion");
+  require(!h.psed || !h.psed->settles(), "no active sedimentation");
+  require(!block.pscalar || !block.pscalar->nvar(), "no passive scalars");
+  require(!block.eb_geometry(), "no embedded boundary");
+  require(options->precision() != "float32" && solve_type == torch::kFloat64,
+          "an FP64 implicit solve");
+  return true;
+}
+
+// The explicit vertical flux and its semi-implicit correction can move
+// nearly equal masses in opposite directions with different compositions.
+// Remove the paired transport before posting either constituent correction.
+// Inputs are in the local frame. Only inner faces of a closed column change.
+static void cancel_counterflow(torch::Tensor du, torch::Tensor mass,
+                               torch::Tensor w, torch::Tensor flux,
+                               torch::Tensor kdt, torch::Tensor volume, int lo,
+                               int n) {
+  int ns = du.size(0) - ICY;
+  auto cells = [=](torch::Tensor t) { return t.narrow(-1, lo, n); };
+  auto faces = [=](torch::Tensor t) { return t.narrow(-1, lo + 1, n - 1); };
+  auto vol = cells(volume);
+  auto f = faces(flux) * faces(kdt);
+  auto a = f.narrow(0, ICY, ns);
+  auto A = f[IDN] + a.sum(0);
+  auto B = faces(mass[IVZ]);
+  // Recover actual (clamped) VIC transfers just as in post_().
+  auto b =
+      -(cells(mass.narrow(0, ICY, ns)) * vol).narrow(-1, 0, n - 1).cumsum(-1);
+  // On opposing faces the dominant transfer keeps its composition and
+  // carries A+B. Never divide by the small residual A+B.
+  auto oppose = ((A > 0.) & (B < 0.)) | ((A < 0.) & (B > 0.));
+  auto den = torch::maximum(A.abs(), B.abs());
+  auto fix = torch::where(
+      oppose, -(a * B.abs() + b * A.abs()) / torch::where(den > 0., den, 1.),
+      0.);
+  auto y = cells(w.narrow(0, ICY, ns));
+  auto held = cells(w[IDN]) * torch::cat({1. - y.sum(0, true), y});
+  held +=
+      torch::cat({cells(du.narrow(0, IDN, 1)), cells(du.narrow(0, ICY, ns))});
+
+  // Share each donor's inventory between both exits. A trace species absent
+  // here must not suppress another species' correction through roundoff.
+  auto limit = [&](torch::Tensor q, torch::Tensor inventory) {
+    auto zero = torch::zeros_like(q.narrow(-1, 0, 1));
+    auto loss = torch::cat({q.clamp_min(0.), zero}, -1) +
+                torch::cat({zero, (-q).clamp_min(0.)}, -1);
+    constexpr double keep = 1. - 4096. * std::numeric_limits<double>::epsilon();
+    auto ratio = (keep * inventory.clamp_min(0.) * vol /
+                  torch::where(loss > 0., loss, 1.))
+                     .clamp_max(1.);
+    return torch::where(q > 0., ratio.narrow(-1, 0, n - 1),
+                        torch::where(q < 0., ratio.narrow(-1, 1, n - 1), 1.));
+  };
+  auto species = fix * limit(fix, held.narrow(0, 1, ns));
+  // Close each face with dry gas. Only its bound scales all rows together.
+  auto dry = -species.sum(0, true);
+  auto change = torch::cat({dry, species}) * limit(dry, held.narrow(0, 0, 1));
+  auto pad = torch::zeros_like(change.narrow(-1, 0, 1));
+  auto delta =
+      (torch::cat({pad, change}, -1) - torch::cat({change, pad}, -1)) / vol;
+  // Keep the register, corrected increment and dry transfer consistent.
+  // Hydro restores species energy offsets after this solve. The solved
+  // sensible energy, momentum and total mass for gravity work are unchanged.
+  for (auto t : {du, mass}) {
+    cells(t[IDN]).add_(delta[0]);
+    cells(t.narrow(0, ICY, ns)).add_(delta.narrow(0, 1, ns));
+  }
+  faces(mass[IVY]).add_(change[0]);
+}
 ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
                                                bool /*verbose*/) {
   auto config = YAML::LoadFile(filename);
@@ -32,12 +113,19 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
   check_keys(intg, "integration",
              {"implicit-scheme", "implicit-advection-cfl", "shear-cfl",
               "implicit-precision", "implicit-fallback-fp64", "execution",
-              "execution-strict", "redo"},
+              "execution-strict", "redo", "vic-cancel-counterflow"},
              "pyharp",
              {"type", "cfl", "tlim", "nlim", "ncycle_out", "verbose"});
   auto op =
       intg["implicit-scheme"] ? from_yaml(intg["implicit-scheme"]) : nullptr;
+  auto key = intg["vic-cancel-counterflow"];
+  bool cancel = false;
+  TORCH_CHECK(!key || YAML::convert<bool>::decode(key, cancel),
+              "integration/vic-cancel-counterflow must be a boolean");
   if (!op) {
+    TORCH_CHECK(
+        !cancel,
+        "integration/vic-cancel-counterflow requires implicit-scheme: 1");
     TORCH_CHECK(!intg["implicit-advection-cfl"] && !intg["shear-cfl"] &&
                     !intg["implicit-precision"] &&
                     !intg["implicit-fallback-fp64"],
@@ -45,6 +133,7 @@ ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
                 "implicit direction: set implicit-scheme or remove them");
     return nullptr;
   }
+  op->cancel_counterflow(cancel);
   op->precision() = intg["implicit-precision"].as<std::string>(op->precision());
   op->fallback_fp64() =
       intg["implicit-fallback-fp64"].as<bool>(op->fallback_fp64());
@@ -336,6 +425,9 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     torch::Tensor du, torch::Tensor w, torch::Tensor gamma, StepDt dt,
     FluxRegister* reg, StepDt post_dt, torch::Tensor const& retry,
     torch::Tensor const& base) {
+  // Only the first solve pairs with the explicit x1 flux. The filter
+  // exchange has no explicit x1 leg, and the register already includes VIC.
+  bool cancel = !base.defined() && counterflow_enabled(du.scalar_type());
   auto eb = phydro->pmb->eb_geometry();
   TORCH_CHECK(eb || phydro->options->grav(),
               "[ImplicitHydro] forcing does not have const-gravity");
@@ -661,6 +753,10 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     kdt = pcoord->face_area1().narrow(-1, 0, nc1).to(_mass_corr.options()) *
           post_dt;
     if (eb) kdt = torch::where(kdt > 0., kdt, 1.);
+    if (cancel && !retry.defined()) {
+      cancel_counterflow(du, _mass_corr, w, reg->total(1), kdt, volume,
+                         pcoord->il(), nx1);
+    }
     // partial matrix: the donor-cell tangential transfers of
     // vic_tangential_momentum_column, q w_t(donor), in the local frame
     if (partial) {
