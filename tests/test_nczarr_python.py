@@ -4,8 +4,10 @@
 Each case runs an example with `type: nczarr` and `type: netcdf, combine:
 false` side by side at float32, so every block writes one store and one
 NetCDF file per step. zarr-python (>= 3) and xarray (engine zarr) open every
-store, and every variable, coordinate and the time must equal the block's
-NetCDF file bit for bit; the stores are Zarr v2, carry `_ARRAY_DIMENSIONS`
+store, and every variable and coordinate must equal the block's NetCDF file bit
+for bit. `time` is float64 at every precision and equals the model time in the
+restart file of the same step, while the NetCDF file keeps it at the stream's
+precision (#503). The stores are Zarr v2, carry `_ARRAY_DIMENSIONS`
 and the units/long_name of the NetCDF variables, and chunk each field as
 (1, nx1, <= 256, <= 256) (CANOE-115). A store holds the same variables as its
 NetCDF file, no more and no fewer. Nothing is combined (CANOE-118).
@@ -18,6 +20,7 @@ NetCDF file, no more and no fewer. Nothing is combined (CANOE-118).
            holds none of the x2 slices writes neither
   split    the same slices with the blocks split in x1 and x2 (two by two), so
            the upper blocks hold none of the x1 slices
+  float64  straka, one block, a float32 and a float64 pair of entries
   paths    a run directory and a deck name with '%20', '%' and a space write
            as usual; one with '#' is refused by name before anything is
            written, while a netcdf entry still writes there (#466)
@@ -42,6 +45,7 @@ Skips (exit 125) without NCZarr in the build, the example binaries, torchrun,
 or zarr / xarray / netCDF4.
 """
 import argparse
+import glob
 import os
 import re
 import shutil
@@ -77,7 +81,7 @@ def commux_has_cuda_support():
 
 def launch(name, exe, torchrun, deck, edit, nproc, work, device, backend,
            selections=({},), types=("nczarr", "netcdf"), dirname=None, stem="case",
-           stale=False, **kwargs):
+           stale=False, restart=False, **kwargs):
     """Run `deck` for two steps in a directory of its own, with an entry of each of
     `types` for every selection (the slice keys of an output entry)."""
     import yaml
@@ -94,6 +98,8 @@ def launch(name, exe, torchrun, deck, edit, nproc, work, device, backend,
             if kind == "netcdf":
                 entry["combine"] = False
             cfg["outputs"].append(entry)
+    if restart:  # its last_time is the float64 model time of each step
+        cfg["outputs"].append({"type": "restart", "dt": 1.0e-3})
     case = work / (dirname or name)
     case.mkdir()
     (case / f"{stem}.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
@@ -121,8 +127,16 @@ def outputs_of(case, stem, fid, suffix):
     return found
 
 
-def compare_store(store, nc_path, bad):
-    """Append to `bad` every difference between a store and its NetCDF file."""
+def model_time(path):
+    """The float64 `last_time` of a restart file."""
+    from run_restart_output_schedule import restart_schedule
+
+    return np.array([restart_schedule(path)[0]], dtype=np.float64)
+
+
+def compare_store(store, nc_path, now, bad):
+    """Append to `bad` every difference between a store and its NetCDF file, and
+    between the time in each and `now`, the model time."""
     import netCDF4
     import xarray as xr
     import zarr
@@ -144,6 +158,12 @@ def compare_store(store, nc_path, bad):
             if vname not in group or vname not in ds.variables:
                 continue
             ref = np.asarray(var[:])
+            if vname == "time":  # the stream's precision here, float64 in the store
+                want_time = now.astype(nc["x1"].dtype)
+                if ref.dtype != want_time.dtype or ref.tobytes() != want_time.tobytes():
+                    bad.append(f"{nc_path.name}: time {ref.dtype} {ref} != "
+                               f"{want_time.dtype} {want_time}")
+                ref = now
             arr = group[vname]
             if arr.metadata.zarr_format != 2:
                 bad.append(f"{store}: {vname} is not Zarr v2")
@@ -158,7 +178,8 @@ def compare_store(store, nc_path, bad):
                 if got.dtype != ref.dtype or got.shape != ref.shape or \
                         not np.array_equal(got.view(np.uint8), ref.view(np.uint8)):
                     bad.append(f"{store}: {vname} ({who}) {got.dtype}{got.shape} "
-                               f"differs from {nc_path.name} {ref.dtype}{ref.shape}")
+                               f"differs from {'the model time' if ref is now else nc_path.name} "
+                               f"{ref.dtype}{ref.shape}")
             if var.ndim == 4:  # a field: (time, x1, x3, x2)
                 want = (1, ref.shape[1], min(ref.shape[2], 256), min(ref.shape[3], 256))
                 if tuple(arr.chunks) != want:
@@ -172,9 +193,14 @@ def run_case(name, exe, torchrun, deck, edit, nproc, work, bad, device, backend,
              selections=({},), blocks=(None,), stem="case", dirname=None):
     """Run and compare; `blocks` lists the blocks each selection must write."""
     case, _ = launch(name, exe, torchrun, deck, edit, nproc, work, device, backend,
-                     selections, dirname=dirname, stem=stem, stale=True, check=True)
+                     selections, dirname=dirname, stem=stem, stale=True, restart=True, check=True)
     if (case / f"{stem}.block0.out0.00000.zarr" / "stale").exists():
         bad.append(f"{name}: the stale store was not replaced")
+    times = {int(p.name.split(".")[-2]): model_time(p)
+             for p in case.glob(f"{glob.escape(stem)}.[0-9]*.restart")}
+    if all(t.astype(np.float32) == t for t in times.values()):
+        bad.append(f"{name}: float32 holds every model time {times}, so the time "
+                   "check cannot tell the precisions apart")
     for i, (selection, want) in enumerate(zip(selections, blocks)):
         label = " ".join([name, *(f"{k}={v}" for k, v in selection.items())])
         stores = outputs_of(case, stem, 2 * i, "zarr")
@@ -186,10 +212,12 @@ def run_case(name, exe, torchrun, deck, edit, nproc, work, bad, device, backend,
             bad.append(f"{label}: blocks {sorted({b for b, _ in stores})} wrote, not {want}")
         if list(case.glob(f"{stem}.out{2 * i}.*")):
             bad.append(f"{label}: a combined nczarr output exists")
-        counts = [compare_store(stores[key], ncs[key], bad) for key in sorted(stores)]
+        counts = [compare_store(stores[key], ncs[key], times[key[1]], bad)
+                  for key in sorted(stores)]
         print(f"{label}: {len(stores)} block stores ({nproc} processes), "
               f"{sum(c[0] for c in counts)} variables, {sum(c[1] for c in counts)} values "
-              "compared with the per-block netcdf at float32", flush=True)
+              f"compared with the per-block netcdf at {selection.get('precision', 'float32')}",
+              flush=True)
     return case
 
 
@@ -205,7 +233,7 @@ def check_variable_sets(case, work, bad):
         else:
             shutil.copytree(copy / "rho", copy / "rho_extra")
         found = []
-        compare_store(copy, nc_path, found)
+        compare_store(copy, nc_path, model_time(case / "case.00000.restart"), found)
         name = "missing ['rho']" if what == "dropped" else "['rho_extra']"
         if not any(name in f for f in found):
             bad.append(f"variable set: a store with a {what} variable passed: {found}")
@@ -315,6 +343,8 @@ def main():
              device, backend, slices, [[0, 1, 2, 3], [0, 1, 3], [0, 1, 2, 3], [0, 1]])
     run_case("split", exes["straka"], torchrun, "straka.yaml", split, 1, work, bad,
              device, backend, slices, [[0, 1], [0, 1, 2, 3], [0, 1, 2, 3], [0]])
+    run_case("float64", exes["straka"], torchrun, "straka.yaml", single, 1, work, bad,
+             device, backend, [{}, {"precision": "float64"}], [[0], [0]])
     run_case("paths", exes["straka"], torchrun, "straka.yaml", single, 1, work, bad,
              device, backend, dirname="out %20 %dir", stem="ca %20 %se")
     check_hash_refused(exes["straka"], torchrun, single, work, bad, device, backend)
