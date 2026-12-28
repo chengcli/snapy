@@ -46,7 +46,8 @@ configurations are refused with an error that names the setting, including every
 CUDA run and the vertical implicit solve, where this form is worse than the
 default. On smooth profiles its measured order of convergence is 1.84 to 2.00,
 against 2.08 to 2.24 for the default, from a smaller error. A composition jump
-in a drifting column keeps an error of several K. See
+in a drifting column keeps an error of several K. A restart file does not
+record the key: the deck that resumes the run must set it again. See
 ``docs/derivations/494-density-over-reference-pressure.md``.
 
 Classes

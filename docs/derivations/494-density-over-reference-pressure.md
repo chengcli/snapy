@@ -33,7 +33,7 @@ The form was scored with a rule saved before any scored run ("rule 4", SHA-256
 `09e914368df710c5b8a8e603d05990347f0dc641e917782bbfa45bb866f3252e`). The runs were
 CPU, FP64, at cshsgy/snapy `bede14e9930a65ac6919b5128e00b9555191436a` plus a
 private patch. The rule, the patch, every run and the scoring script are in
-[the study notes](https://github.com/jihenghu/snapy/tree/f40044012031dd6ee85bcebf6c8fab0d5175a903/notes/494-density-reference).
+[the study notes](https://github.com/jihenghu/snapy/tree/74a2ae4cad650eddcd70cea6f4f7dc5b5f732aac/notes/494-density-reference).
 
 The form was chosen after an earlier one, with a column mean, had failed its own
 rule in 16 of 228 comparisons.
@@ -53,8 +53,12 @@ issue, #497.
 
 ### Recorded exception to the order limit
 
-The saved rule is not changed and its verdict stays FAIL. For this key the order
-limit is replaced by a recorded range, which `--case order` checks:
+The rule was amended on 2026-12-28, **after scoring**, as a condition of CANOE-245. The
+[amended rule](https://github.com/jihenghu/snapy/blob/74a2ae4cad650eddcd70cea6f4f7dc5b5f732aac/notes/494-density-reference/rule-4.md)
+(SHA-256 `a6f92827480267f08d951d6eec55b1057c125c211a9657b94065acd5a0af31ee`) keeps the
+original text and adds the order range below as a recorded exception. No other limit is
+changed, nothing was scored again, and **the verdict stays FAIL, 410 of 415**.
+`--case order` checks the range:
 
 - **With the key:** 1.84 to 2.00, over temperature and density, the finest two
   grids and the fit over 192 to 1536 layers, both vapour cases.
@@ -79,7 +83,8 @@ three seeds:
 | **composition contact drifting at 0.5 m/s** | 68 and 128 | **6.3 and 8.9** |
 
 The last row meets its limit only because the limit is relative to today's error.
-**A drifting composition contact is improved, not repaired.** The study's other
+**A drifting composition contact is improved, not repaired:** the 6.3 and 8.9 K that
+remain still need the face-temperature closure (Sihe's work, CANOE-243). The study's other
 runs combined this form with a face-temperature closure that is not on main. They
 are part of the 415 comparisons and say nothing about main.
 
@@ -111,9 +116,19 @@ numerical part is the same, the refusals are wider. All numbers here are CPU, FP
 
 - **Key off:** bitwise equal to main in 10 of 10 runs, seven explicit (1-D, stretched,
   2-D, split in x1, split in x2) and three with the column solve (schemes 1 and 9).
-- **Split grid with the key** (`--case split`): 2 and 4 blocks in x2 equal one block
-  exactly; 2 blocks in x1 agree to 2.1e-12 K and 1.1e-11 m/s. In a separate run, 2
-  processes with one x2 block each also equal one block exactly.
+- **Split grid with the key** (`--case split`): 2 and 4 blocks in x2, and 2 in x1,
+  agree with one block within 1e-9 K and 1e-9 m/s, the limits of the test. Measured: no
+  difference for the x2 splits, 2.1e-12 K and 1.1e-11 m/s for the x1 split. A separate
+  run with 2 processes, one x2 block each, showed no difference either.
+- **Restart with the key** (`--case restart`): a run resumed from a restart file equals the
+  uninterrupted run bit for bit, for the 1-D jump and for the 2-D jump on 2 x 2 blocks,
+  40 steps before and 40 after. The limit is zero and was set before the first run: the
+  file holds the FP64 state itself, a stage takes nothing from earlier steps, and each
+  block runs on one thread. A separate run with 2 processes, one x2 block each, is also equal.
+- **Restart with another key setting:** the file does not record the key, so **the deck that
+  resumes decides**, without a message, as for the other reconstruction settings. The resumed
+  run equals, bit for bit, a block with that setting given the same state in memory. It
+  leaves the uninterrupted run by 7 to 64 K, so keep the key in the deck when resuming.
 - `equation-of-state/limiter: false` and `face-event-counts: true` leave the state of a
   moving jump bitwise unchanged.
 
@@ -152,9 +167,8 @@ The study named two paths as neither refused nor tested:
 - CPU and FP64 only. **CUDA is refused, not supported**, and the refusal has not been
   run on a CUDA device by the author.
 - Without x1 gravity the key does nothing, but the refusals still apply.
-- Not run: a lasting wind, long 2-D runs, restarts with the key, the cost at this
-  change. The study measured no slowdown (-5 % in 1-D; the 2-D change was within the
-  scatter).
+- Not run: a lasting wind, long 2-D runs, the cost at this change. The study
+  measured no slowdown (-5 % in 1-D; the 2-D change was within the scatter).
 
 ## Commands
 

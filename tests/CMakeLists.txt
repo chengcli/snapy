@@ -892,7 +892,7 @@ snapy_add_python_test(test_density_ref_width_jump TIMEOUT 300 LABELS "python;hyd
 # #494: density over reference pressure in the explicit x1 step, one case per
 # promise. cuda checks that the key is refused there; without a CUDA build and a
 # device it ends with tests/cuda_build.py's SKIP_RETURN_CODE
-foreach(case jump order split refusals cuda)
+foreach(case jump order split restart refusals cuda)
   snapy_add_python_test(test_x1_density_over_pressure_${case}
     SCRIPT test_x1_density_over_pressure.py ARGS --case ${case}
     TIMEOUT 600 LABELS "python;hydro")

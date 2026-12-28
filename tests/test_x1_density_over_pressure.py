@@ -10,6 +10,9 @@ the limiter does not see it and cells miss by 11 to 189 K once x1 gravity is on.
                    below. This is an exception to the rule the form was scored
                    with (order >= default - 0.1), not a pass of that rule.
   --case split     a grid split in x2 (2 and 4 blocks) or x1 equals one block
+                   within 1e-9 K and 1e-9 m/s
+  --case restart   a run resumed from a restart file equals the uninterrupted
+                   run bit for bit; the resuming deck sets the key, not the file
   --case refusals  every configuration that is not tested is refused, when the
                    block is built and when Python changes a built block
   --case cuda      the key is refused on a CUDA device (skips without one)
@@ -18,6 +21,7 @@ See docs/derivations/494-density-over-reference-pressure.md.
 """
 import argparse
 import math
+import pathlib
 import sys
 import tempfile
 
@@ -60,6 +64,7 @@ LIMIT_REST = 0.02  # K, and 1e-3 m/s, after 320 steps
 # Order of convergence on the smooth wave, from the finest two grids and fitted
 # over all four, for temperature and density. Recorded, not a pass: rule 4 asked
 # for the default's order - 0.1.
+# The range is also in the amended rule, dated after scoring (see the note).
 ORDER_KEY = (1.84, 2.00)
 ORDER_DEFAULT = (2.08, 2.24)
 
@@ -71,13 +76,15 @@ def put(cfg, path, value):
     cfg[last] = value
 
 
-def make_mesh(cfg, blocks=1):
+def make_mesh(cfg, blocks=1, folder=None):
     with tempfile.NamedTemporaryFile("w", suffix=".yaml") as f:
         yaml.safe_dump(cfg, f)
         f.flush()
         options = snapy.MeshOptions.from_yaml(f.name)
         if blocks > 1:
             options.blocks_per_process(blocks)
+        if folder:
+            options.block().output_dir(folder)
         return snapy.Mesh(options)
 
 
@@ -215,8 +222,7 @@ def case_order():
     return bad
 
 
-def run_split(nb1, nb2, nx1=128, nx2=16, steps=60):
-    """200/500 K jump whose height varies in x2, wind in x1 and x2"""
+def split_deck(nb1, nb2, nx1=128, nx2=16):
     cfg = yaml.safe_load(DECK)
     put(cfg, "geometry/cells", {"nx1": nx1, "nx2": nx2, "nx3": 1, "nghost": 3})
     put(cfg, "geometry/bounds/x1max", 500.0 * nx1)
@@ -224,7 +230,22 @@ def run_split(nb1, nb2, nx1=128, nx2=16, steps=60):
     put(cfg, "distribute", {"layout": "cubed", "backend": "gloo", "nb1": nb1, "nb2": nb2, "nb3": 1,
                             "blocks_per_process": nb1 * nb2})
     put(cfg, f"dynamics/reconstruct/vertical/{KEY}", True)
-    mesh = make_mesh(cfg, nb1 * nb2)
+    return cfg
+
+
+def run_split(nb1, nb2, nx1=128, nx2=16, steps=60):
+    mesh = make_mesh(split_deck(nb1, nb2, nx1, nx2), nb1 * nb2)
+    states, where = start_split(mesh, nb1, nb2, nx1, nx2)
+    advance(mesh, states, 0.3125, steps)
+    out = torch.full((8, nx2, nx1), math.nan, dtype=torch.float64)
+    for block, state, (js, is_) in zip(mesh.blocks, states, where):
+        prim, t = primitives(block, state)
+        out[:7, js, is_], out[7, js, is_] = prim[:, 0], t[0]
+    return out
+
+
+def start_split(mesh, nb1, nb2, nx1=128, nx2=16):
+    """200/500 K jump whose height varies in x2, wind in x1 and x2"""
     w = torch.zeros(7, 1, nx2, nx1, dtype=torch.float64)
     for j in range(nx2):
         h = nx1 // 2 + round(2 * math.sin(2 * math.pi * (j + 0.5) / nx2))
@@ -244,13 +265,94 @@ def run_split(nb1, nb2, nx1=128, nx2=16, steps=60):
         rows = [(j0 + k - 3) % nx2 for k in range(m2 + 6)]
         start.append({"hydro_w": full[:, :, rows, i0 : i0 + m1 + 6].contiguous()})
         where.append((slice(j0, j0 + m2), slice(i0, i0 + m1)))
-    states = mesh.initialize(start)[0]
+    return mesh.initialize(start)[0], where
+
+
+def restart_mesh(blocks, key, folder):
+    """1 block: the 1-D 250/348 K jump. 4 blocks: the 2-D jump, split 2 x 2"""
+    cfg = split_deck(2, 2) if blocks == 4 else yaml.safe_load(DECK)
+    put(cfg, f"dynamics/reconstruct/vertical/{KEY}", key)
+    cfg["outputs"] = [{"type": "restart", "dt": 1e9}]
+    mesh = make_mesh(cfg, blocks, folder)
+    for block in mesh.blocks:
+        block.to(torch.device("cpu"))
+    return mesh
+
+
+def start_restart(mesh):
+    if len(mesh.blocks) == 4:
+        return start_split(mesh, 2, 2)[0]
+    w = column(jump(384, 250.0, 348.0), 0.65, -10.0, 500.0, -40.0)
+    return mesh.initialize([{"hydro_w": ghosts(w)}])[0]
+
+
+def snapshot(states):
+    return [{name: v.clone() for name, v in state.items() if name in ("hydro_u", "hydro_w")} for state in states]
+
+
+def continued(mesh, states, steps):
+    """the next CFL step, then the interior state and temperature after fixed steps"""
+    limit = float(mesh.max_time_step(states))
     advance(mesh, states, 0.3125, steps)
-    out = torch.full((8, nx2, nx1), math.nan, dtype=torch.float64)
-    for block, state, (js, is_) in zip(mesh.blocks, states, where):
-        prim, t = primitives(block, state)
-        out[:7, js, is_], out[7, js, is_] = prim[:, 0], t[0]
-    return out
+    out = []
+    for block, state in zip(mesh.blocks, states):
+        inner = tuple(block.part((0, 0, 0), False))
+        out += [state["hydro_u"][inner].clone(), primitives(block, state)[1]]
+    return limit, out
+
+
+def same(a, b):
+    return a[0] == b[0] and all(torch.equal(x, y) and bool(torch.isfinite(x).all()) for x, y in zip(a[1], b[1]))
+
+
+def apart(a, b):
+    return max(float((x - y).abs().max()) for x, y in zip(a[1][1::2], b[1][1::2]))
+
+
+def case_restart():
+    """Tolerance zero, set before the first run: the file holds the FP64 state
+    itself, a stage takes nothing from earlier steps, and each block runs on one
+    thread."""
+    bad, half = 0, 40
+    for blocks in (1, 4):
+        for key in (True, False):
+            name = f"{blocks} block{'s' if blocks > 1 else ''}, written with the key {'on' if key else 'off'}"
+            with tempfile.TemporaryDirectory() as folder:
+                mesh = restart_mesh(blocks, key, folder)
+                states = start_restart(mesh)
+                advance(mesh, states, 0.3125, half)
+                straight = continued(mesh, states, half)
+
+                mesh = restart_mesh(blocks, key, folder)
+                states = start_restart(mesh)
+                advance(mesh, states, 0.3125, half)
+                saved, time = snapshot(states), half * 0.3125
+                mesh.make_outputs(states, time, final_write=True)
+                files = list(pathlib.Path(folder).glob("*.restart"))
+                assert len(files) == 1, files
+
+                resumed = {}
+                for deck in (key, not key):
+                    mesh = restart_mesh(blocks, deck, folder)
+                    states, t = mesh.initialize_from_restart(str(files[0]))
+                    loaded = t == time and all(torch.equal(a["hydro_u"], b["hydro_u"]) for a, b in zip(states, saved))
+                    resumed[deck] = continued(mesh, states, half)
+                    bad += report(loaded, f"{name}, resumed {'on' if deck else 'off'}: time and state read back bitwise")
+                bad += report(same(resumed[key], straight), f"{name}: resumed equals uninterrupted bitwise, "
+                              f"largest difference {apart(resumed[key], straight):.3g} K")
+
+                # the other setting: as a block of that setting given the state in memory
+                mesh = restart_mesh(blocks, not key, folder)
+                states = start_restart(mesh)
+                for state, old in zip(states, saved):
+                    for field, value in old.items():
+                        state[field].copy_(value)
+                other = continued(mesh, states, half)
+                gap = apart(other, straight)
+                bad += report(same(resumed[not key], other) and gap > 0.1,
+                              f"{name}, resumed with the other setting: the deck's setting runs, bitwise; "
+                              f"{gap:.3g} K from the uninterrupted run")
+    return bad
 
 
 def case_split():
@@ -462,7 +564,7 @@ def case_cuda():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", required=True, choices=("jump", "order", "split", "refusals", "cuda"))
+    parser.add_argument("--case", required=True, choices=("jump", "order", "split", "restart", "refusals", "cuda"))
     parser.add_argument("--without-key", action="store_true", help="case jump with the default reference: must fail")
     args = parser.parse_args()
     torch.set_num_threads(1)
@@ -470,7 +572,9 @@ def main():
     if args.case == "jump":
         bad = case_jump(not args.without_key)
     else:
-        bad = {"order": case_order, "split": case_split, "refusals": case_refusals, "cuda": case_cuda}[args.case]()
+        cases = {"order": case_order, "split": case_split, "restart": case_restart, "refusals": case_refusals,
+                 "cuda": case_cuda}
+        bad = cases[args.case]()
     print(f"{args.case}: {bad} failed")
     return 1 if bad else 0
 
