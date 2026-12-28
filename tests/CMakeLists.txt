@@ -889,6 +889,17 @@ snapy_add_python_test(test_stencil_cache_small_block TIMEOUT 300 LABELS "python;
 # converges at order 4 (conversion-order 4) and 1.8 (conversion-order 2) or better
 snapy_add_python_test(test_density_ref_width_jump TIMEOUT 300 LABELS "python;hydro")
 
+# #494: density over reference pressure in the explicit x1 step, one case per
+# promise. cuda checks that the key is refused there; without a CUDA build and a
+# device it ends with tests/cuda_build.py's SKIP_RETURN_CODE
+foreach(case jump order split refusals cuda)
+  snapy_add_python_test(test_x1_density_over_pressure_${case}
+    SCRIPT test_x1_density_over_pressure.py ARGS --case ${case}
+    TIMEOUT 600 LABELS "python;hydro")
+endforeach()
+set_tests_properties(test_x1_density_over_pressure_cuda_python
+  PROPERTIES SKIP_RETURN_CODE 125)
+
 # CUDA variants reuse the same scripts and assertions.
 if(CUDA)
   snapy_add_python_test(test_fp32_horizontal_sweep_cuda

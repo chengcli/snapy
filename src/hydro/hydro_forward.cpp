@@ -374,6 +374,12 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
     start = std::chrono::high_resolution_clock::now();
   };
   _check_stretched_x1(u);
+  _check_density_over_pressure();
+  TORCH_CHECK(!density_ratio_built_ || u.device().is_cpu(),
+              "[Hydro] dynamics/reconstruct/vertical "
+              "density-over-reference-pressure is available on the CPU only: "
+              "it is not tested on ",
+              u.device().type());
 
   auto playout = pmb->get_layout();
   for (int k = 0; k < 2; ++k) {
