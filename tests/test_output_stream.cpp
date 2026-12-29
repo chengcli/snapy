@@ -676,4 +676,8 @@ TEST(OutputTypeTable, every_type_declares_what_its_sink_accepts) {
   }
   EXPECT_NE(find_output_type("netcdf"), nullptr);
   EXPECT_EQ(find_output_type("hdf5"), nullptr);
+  // the new formats store time as float64 whatever the stream's precision is
+  EXPECT_FALSE(find_output_type("netcdf")->time_is_float64);
+  EXPECT_TRUE(find_output_type("nczarr")->time_is_float64);
+  EXPECT_TRUE(find_output_type("adios2")->time_is_float64);
 }
