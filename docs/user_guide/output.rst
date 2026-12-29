@@ -83,11 +83,11 @@ Every block writes one store (a directory) per output time::
 
 The stores hold the variables, coordinates and attributes of the per-block
 NetCDF files, in single precision by default (``precision: float64`` writes
-double). They are never combined: ``combine: true`` is refused. ``time`` has
-length 1. A field is stored uncompressed, in chunks that span all of x1 and at
-most 256 x 256 cells in x3 and x2. ``x1_slice``, ``x2_slice`` and ``x3_slice``
-work as for ``netcdf``; a block that holds none of the selected cells writes no
-store.
+double). ``time`` has length 1 and is always float64. The stores are never
+combined: ``combine: true`` is refused. A field is stored uncompressed, in
+chunks that span all of x1 and at most 256 x 256 cells in x3 and x2.
+``x1_slice``, ``x2_slice`` and ``x3_slice`` work as for ``netcdf``; a block that
+holds none of the selected cells writes no store.
 
 Open a store with zarr-python or xarray. The stores carry no consolidated
 metadata:

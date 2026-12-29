@@ -100,9 +100,10 @@ struct Values {
 // The netcdf sink, or with `zarr` the nczarr sink (lane 2, CANOE-118..120):
 // the same file, written as a Zarr v2 store through netCDF-C's NCZarr layer,
 // one store per block (never combined), `time` of fixed length 1 (NCZarr in
-// netCDF-C 4.8 has no unlimited dimension), uncompressed, and every field
-// chunked as one full x1 column over a horizontal tile of at most 256 x 256
-// (CANOE-115); the block's owner writes every chunk of its store.
+// netCDF-C 4.8 has no unlimited dimension) and always float64 (#503),
+// uncompressed, and every field chunked as one full x1 column over a
+// horizontal tile of at most 256 x 256 (CANOE-115); the block's owner writes
+// every chunk of its store.
 class NetcdfSink : public Sink {
  public:
   explicit NetcdfSink(bool zarr = false) : zarr_(zarr) {}
@@ -169,9 +170,11 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
 
   Values val{stream_is_double(op)};
   const nc_type nctype = val.dbl ? NC_DOUBLE : NC_FLOAT;
+  Values tval{zarr_ || val.dbl};  // a netcdf file's time follows the stream
   int ivt = -1, ivx[3] = {-1, -1, -1}, ivxf[3] = {-1, -1, -1};
-  SNAP_NETCDF_CHECK(nc_def_var(ifile, "time", nctype, 1, &idt, &ivt),
-                    fname + ", variable 'time'");
+  SNAP_NETCDF_CHECK(
+      nc_def_var(ifile, "time", tval.dbl ? NC_DOUBLE : NC_FLOAT, 1, &idt, &ivt),
+      fname + ", variable 'time'");
   put_text(ifile, ivt, "axis", "T");
   put_text(ifile, ivt, "units", "s");
   put_text(ifile, ivt, "long_name", "time");
@@ -276,7 +279,7 @@ void NetcdfSink::write(WriteContext const& ctx, Frame const& fr,
   SNAP_NETCDF_CHECK(nc_enddef(ifile), fname);
 
   size_t start[4] = {0, 0, 0, 0}, one = 1;
-  val.put(ifile, ivt, torch::tensor({time}, torch::kFloat64), start, &one);
+  tval.put(ifile, ivt, torch::tensor({time}, torch::kFloat64), start, &one);
 
   // coordinates: the cells (or the selected ones) and their faces; x2 and x3
   // of a cubed-sphere panel shift by its place in the 3 x 2 layout

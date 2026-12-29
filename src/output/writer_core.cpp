@@ -251,7 +251,7 @@ std::vector<OutputTypeSpec> const& output_type_table() {
                  true,
                  {torch::kFloat64},
                  {MemorySpace::Host},
-                 false,
+                 true,
                  {},
                  [](OutputOptions const& op) {
                    return std::static_pointer_cast<OutputType>(
