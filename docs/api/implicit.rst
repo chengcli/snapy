@@ -23,7 +23,8 @@ ImplicitOptions
       :type verbose: bool, optional
       :return: ImplicitOptions loaded from file, or ``None`` when the file sets
                no implicit scheme (``integration/implicit-scheme`` absent or 0;
-               ``implicit-advection-cfl`` or ``shear-cfl`` then raise)
+               ``implicit-advection-cfl``, ``shear-cfl`` or enabling
+               ``vic-cancel-counterflow`` then raises)
       :rtype: ImplicitOptions or None
 
    .. method:: scheme() -> int
@@ -43,6 +44,22 @@ ImplicitOptions
       :return: ``"none"``, ``"vic-partial"`` or ``"vic-full"``; any other
                ``scheme`` raises
       :rtype: str
+
+   .. method:: cancel_counterflow() -> bool
+               cancel_counterflow(value: bool) -> ImplicitOptions
+
+      ``integration/vic-cancel-counterflow`` (default false) cancels paired
+      explicit and implicit x1 species transfers at near-stationary contacts.
+      Each species shares its available mass between both exits. Dry gas
+      balances the face so total mass flux is unchanged. This does not correct
+      sensible energy transport or guarantee isothermal moving contacts.
+
+      Requires scheme 1, total-state ``ideal-moist``, x1 fluxes and an FP64
+      implicit solve. FP32 explicit fluxes with an FP64 solve can still lose
+      accuracy. Diffusion, active sedimentation, passive scalars and embedded
+      boundaries are unsupported. A gas without species or a single x1 cell
+      needs no correction. The correction uses the block's flux register
+      (``vic.mass_total`` in x1) with ``post_dt > 0`` and skips the retry stage.
 
    .. method:: advection_cfl() -> float
                advection_cfl(value: float) -> ImplicitOptions

@@ -28,6 +28,7 @@ void bind_implicit(py::module &m) {
       .ADD_OPTION(int, snap::ImplicitOptionsImpl, scheme)
       .ADD_OPTION(std::string, snap::ImplicitOptionsImpl, precision)
       .ADD_OPTION(bool, snap::ImplicitOptionsImpl, fallback_fp64)
+      .ADD_OPTION(bool, snap::ImplicitOptionsImpl, cancel_counterflow)
       .ADD_OPTION(double, snap::ImplicitOptionsImpl, advection_cfl)
       .ADD_OPTION(double, snap::ImplicitOptionsImpl, shear_cfl);
 

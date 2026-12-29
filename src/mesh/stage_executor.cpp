@@ -48,6 +48,8 @@ bool GraphKey::operator==(GraphKey const& other) const {
          stage == other.stage && segment == other.segment && dt == other.dt &&
          implicit_precision == other.implicit_precision &&
          implicit_fallback_fp64 == other.implicit_fallback_fp64 &&
+         vic_cancel_counterflow == other.vic_cancel_counterflow &&
+         implicit_scheme == other.implicit_scheme &&
          thermo_epoch == other.thermo_epoch;
 }
 
@@ -804,6 +806,8 @@ GraphKey StageExecutor::make_key(int block, int segment, Variables const& vars,
   if (auto const& icorr = pmb->options->hydro()->icorr()) {
     key.implicit_precision = icorr->precision();
     key.implicit_fallback_fp64 = icorr->fallback_fp64();
+    key.vic_cancel_counterflow = icorr->cancel_counterflow();
+    key.implicit_scheme = icorr->scheme();
   }
   if (auto pthermo = thermo_of(block))
     key.thermo_epoch = kintera::alloc_epoch(*pthermo);

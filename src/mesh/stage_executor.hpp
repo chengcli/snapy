@@ -68,6 +68,8 @@ struct GraphKey {
   //! the block's device dt (C4), so its segment keeps no dt above
   std::string implicit_precision;
   bool implicit_fallback_fp64 = false;
+  bool vic_cancel_counterflow = false;
+  int implicit_scheme = 0;
   //! kintera::alloc_epoch of the EOS thermo (K.rst 3.3): its counter,
   //! active set or table reallocated (reset(), a new shape) recaptures
   int64_t thermo_epoch = 0;

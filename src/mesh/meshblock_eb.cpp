@@ -506,6 +506,10 @@ class EmbeddedBoundaryUpdate {
 };
 
 void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
+  TORCH_CHECK(
+      !phydro->picorr || !phydro->picorr->counterflow_enabled(
+                             policy.row(Quantity::kImplicit).compute),
+      "integration/vic-cancel-counterflow requires no embedded boundary");
   bool sphere = g.panel >= 0;
   auto coord_type = options->coord()->type();
   TORCH_CHECK(
