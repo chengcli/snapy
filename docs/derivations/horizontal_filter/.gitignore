@@ -1,0 +1,18 @@
+# Local scans and GPU benchmark scratch files
+/limits.npz
+/*_trials.csv
+/full*.csv
+/flat*.csv
+/tile*.csv
+/scan.csv
+/wind.csv
+/coupled.csv
+/pulse.csv
+/waves.csv
+/cuda/asm.txt
+/cuda/bench
+/cuda/operator.cuh
+/cuda/resources.txt
+/cuda/torch.txt
+/cuda/trace.csv
+/cuda/library.csv
