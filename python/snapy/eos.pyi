@@ -134,6 +134,8 @@ class EquationOfStateOptions:
         """Set the thermodynamics options."""
         ...
 
+    def uses_variable_cp(self) -> bool: ...
+
 class EquationOfState:
     """
     Equation of state base class.

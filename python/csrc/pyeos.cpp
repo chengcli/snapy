@@ -22,8 +22,8 @@ namespace {
 // "W->U'" the stored anomalies. A full-block tensor passed with an old key
 // while the block stores anomalies is almost always vars["hydro_u"]: refuse
 // it instead of converting anomalies as if they were totals.
-torch::Tensor checked_compute(snap::EquationOfStateImpl &self, std::string ab,
-                              std::vector<torch::Tensor> const &args) {
+torch::Tensor checked_compute(snap::EquationOfStateImpl& self, std::string ab,
+                              std::vector<torch::Tensor> const& args) {
   if (self.phydro && self.phydro->has_reference() &&
       (ab == "U->W" || ab == "W->U") && !args.empty() &&
       self.phydro->is_full_block(args[0])) {
@@ -39,7 +39,7 @@ torch::Tensor checked_compute(snap::EquationOfStateImpl &self, std::string ab,
 }
 }  // namespace
 
-void bind_eos(py::module &m) {
+void bind_eos(py::module& m) {
   auto pyEquationOfStateOptions =
       py::class_<snap::EquationOfStateOptionsImpl,
                  snap::EquationOfStateOptions>(m, "EquationOfStateOptions");
@@ -59,14 +59,18 @@ void bind_eos(py::module &m) {
       .ADD_OPTION(double, snap::EquationOfStateOptionsImpl, weight)
       .ADD_OPTION(std::string, snap::EquationOfStateOptionsImpl, eos_file)
       .ADD_OPTION(kintera::ThermoOptions, snap::EquationOfStateOptionsImpl,
-                  thermo);
+                  thermo)
+      .def("uses_variable_cp", [](snap::EquationOfStateOptionsImpl const& o) {
+        auto t = o.thermo();
+        return t && (t->use_nasa9_cp() || t->use_h2_cp());
+      });
 
   auto pyEquationOfState =
       py::class_<snap::EquationOfStateImpl, snap::EquationOfState>(
           m, "EquationOfState");
 
   pyEquationOfState.def(py::init<>())
-      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module *>(),
+      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module*>(),
            py::arg("options"), py::arg("phydro") = nullptr)
       .def("__repr__", &snap_python::module_repr<snap::EquationOfStateImpl>,
            py::prepend())
@@ -88,7 +92,7 @@ void bind_eos(py::module &m) {
           m, "IdealGas");
 
   torch::python::add_module_bindings(pyIdealGas)
-      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module *>(),
+      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module*>(),
            py::arg("options"), py::arg("phydro") = nullptr)
       .def_readonly("options", &snap::IdealGasImpl::options)
       .def("__repr__", &snap_python::module_repr<snap::IdealGasImpl>,
@@ -104,7 +108,7 @@ void bind_eos(py::module &m) {
           m, "IdealMoist");
 
   torch::python::add_module_bindings(pyIdealMoist)
-      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module *>(),
+      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module*>(),
            py::arg("options"), py::arg("phydro") = nullptr)
       .def_readonly("options", &snap::IdealMoistImpl::options)
       .def("__repr__", &snap_python::module_repr<snap::IdealMoistImpl>,
@@ -120,7 +124,7 @@ void bind_eos(py::module &m) {
                  std::shared_ptr<snap::MoistMixtureImpl>>(m, "MoistMixture");
 
   torch::python::add_module_bindings(pyMoistMixture)
-      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module *>(),
+      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module*>(),
            py::arg("options"), py::arg("phydro") = nullptr)
       .def_readonly("options", &snap::MoistMixtureImpl::options)
       .def("__repr__", &snap_python::module_repr<snap::MoistMixtureImpl>,
@@ -136,7 +140,7 @@ void bind_eos(py::module &m) {
           m, "ShallowWater");
 
   torch::python::add_module_bindings(pyShallowWater)
-      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module *>(),
+      .def(py::init<snap::EquationOfStateOptions, torch::nn::Module*>(),
            py::arg("options"), py::arg("phydro") = nullptr)
       .def_readonly("options", &snap::ShallowWaterImpl::options)
       .def("__repr__", &snap_python::module_repr<snap::ShallowWaterImpl>,

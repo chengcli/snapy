@@ -21,7 +21,7 @@ def gas_constant(block):
     return 8.31446261815324 / block.module("hydro.eos").species_weight()
 
 
-def make_block(directory, *, x1min=0.0, x1max=2400.0, nx1=24, nx2=8, scheme=0,
+def column_deck(*, x1min=0.0, x1max=2400.0, nx1=24, nx2=8, scheme=0,
                vsed=-2.0, moist=True, sed=True, pref=PREF):
     cfg = {
         "reference-state": {"Tref": TREF, "Pref": pref},
@@ -60,6 +60,11 @@ def make_block(directory, *, x1min=0.0, x1max=2400.0, nx1=24, nx2=8, scheme=0,
         sed = False
     if not sed:
         cfg.pop("sedimentation")
+    return cfg
+
+
+def make_block(directory, **options):
+    cfg = column_deck(**options)
     path = Path(directory) / "eb_sedimentation.yaml"
     path.write_text(yaml.safe_dump(cfg))
     return snapy.MeshBlock(snapy.MeshBlockOptions.from_yaml(str(path)))
