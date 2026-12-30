@@ -91,7 +91,8 @@ class OutputType {
   bool OutputsPrimStat() const;
   bool OutputsScalarStat() const;
   bool OutputsAnyStat() const;
-  void AccumulateStats(Variables const &vars, double current_time);
+  //! called at every make_outputs, before the write decision
+  virtual void AccumulateStats(Variables const &vars, double current_time);
   void ResetStats(double current_time);
   torch::Tensor PrimStatMean(torch::Tensor const &current) const;
   torch::Tensor PrimStatStd(torch::Tensor const &current) const;

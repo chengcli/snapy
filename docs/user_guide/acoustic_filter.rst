@@ -230,7 +230,8 @@ vertical implicit correction on, :math:`\mathcal V(\Delta U)_i` replaces
 :math:`\Delta U_i`. The method uses no elliptic solve.
 
 The filter's own exchange is not added to the registered face fluxes in any
-direction, so a regional budget based only on face fluxes misses it. The
+direction, so a regional budget based only on face fluxes misses it, except
+with a ``face_flux`` output on a 3-D grid, which includes it. The
 second column solve does change the registered :math:`x_1` flux. It adds its
 vertical transfers of dry air, species and tangential momentum to those of the
 first solve. Its changes in vertical momentum and energy are recorded as cell

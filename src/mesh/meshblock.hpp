@@ -122,6 +122,7 @@ using MeshBlockOptions = std::shared_ptr<MeshBlockOptionsImpl>;
 
 using Variables = std::map<std::string, torch::Tensor>;
 class OutputType;
+class LimiterLedger;
 
 struct ExchangeBufferSet {
   std::vector<std::vector<torch::Tensor>> send;
@@ -163,6 +164,10 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
 
   //! outputs
   std::vector<std::shared_ptr<OutputType>> output_types;
+
+  //! the EOS limiter's corrections of hydro_u, for the face_flux output; null
+  //! unless one is configured (its bind makes it)
+  std::shared_ptr<LimiterLedger> limiter_ledger;
 
   //! current cycle number
   int cycle = 0;
@@ -462,6 +467,9 @@ class MeshBlockImpl : public torch::nn::Cloneable<MeshBlockImpl> {
   //! scalar registers, flushed once per stage in stage_combine
   std::shared_ptr<WallBatch> _wall_batch;
   std::shared_ptr<WallBatch> _scalar_wall_batch;
+
+  //! after the accept: the ledger's step and its block amount "eos.limiter"
+  void accept_limiter_ledger();
 
   //! registers the flux register's tensors in _state (a moved one bumps
   //! the store generation)

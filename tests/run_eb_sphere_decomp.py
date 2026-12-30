@@ -12,7 +12,7 @@ import tempfile
 def run_pair(command, env):
     # --standalone: torchrun holds a port of its own for the two ranks (#467)
     child = subprocess.Popen(
-        [shutil.which("torchrun"), "--standalone", "--local-addr=127.0.0.1",
+        [shutil.which("torchrun"), "--standalone", "--local-addr=localhost",
          "--no-python", "--nproc-per-node=2"] + command, env=env)
     try:
         if child.wait(timeout=90):

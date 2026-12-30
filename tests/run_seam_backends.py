@@ -20,7 +20,7 @@ TAG = "sedimentation cubed seam:"
 def run(torchrun, exe, backend):
     env = dict(os.environ, BACKEND=backend)
     p = subprocess.run(
-        [torchrun, "--standalone", "--local-addr=127.0.0.1", "--no-python",
+        [torchrun, "--standalone", "--local-addr=localhost", "--no-python",
          "--nproc-per-node=2", str(exe)],
         cwd=exe.parent,
         env=env,

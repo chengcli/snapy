@@ -302,6 +302,55 @@ void fill_halos(const snap::MeshBlockImpl *block, Tensor f, int depth,
     dst.copy_(upper || compact ? rows : rows.flip(1));
   }
 }
+
+// The 3-D exchange in the flux register, on the mass and species rows. pair()
+// joins only cells that share a face there, and what leaves one cell enters the
+// other: weight * delta * min(V_i, V_j). Written per face from the packet's
+// owned and ghost values, which are the neighbour's own, both blocks of a
+// shared face post the same bits. A wall's mirrored halo makes delta zero.
+// A face of zero area, at a pole, has no transfer per area. It posts the
+// transfer itself if that is zero, and else +inf: FaceFluxConsumer stops there.
+void post_box_transfers(snap::FluxRegister &reg,
+                        snap::CoordinateImpl const &coord, Tensor packet,
+                        int nv, double weight, snap::StepDt const &dt,
+                        bool horizontal_only) {
+  using namespace snap;
+  auto co = coord.options;
+  int ng = co->nghost(), n[3] = {co->nx1(), co->nx2(), co->nx3()};
+  int ny = nv - ICY;
+  std::vector<int> rows{IDN};
+  for (int s = ICY; s < nv; ++s) rows.push_back(s);
+  for (int d = horizontal_only ? 2 : 1; d <= 3; ++d) {
+    // the owned x<d> faces, by the cell above each (0) or below it (1)
+    auto faces = [&](Tensor f, int below) {
+      for (int e = 1; e <= 3; ++e)
+        f = f.narrow(4 - e, ng - (e == d) * below, n[e - 1] + (e == d));
+      return f;
+    };
+    auto area = d == 1   ? coord.face_area1_as(packet)
+                : d == 2 ? coord.face_area2_as(packet)
+                         : coord.face_area3_as(packet);
+    auto lo = faces(packet, 1), hi = faces(packet, 0);
+    auto delta = lo[IDN] - hi[IDN];  // > 0: from the cell below, toward +x
+    auto donor =
+        torch::where(delta > 0., lo.narrow(0, ICY, ny), hi.narrow(0, ICY, ny));
+    // the donor limits and the smaller volume, as pair() and fraction()
+    auto mass = torch::maximum(torch::minimum(delta, lo[nv]), -hi[nv]) *
+                weight * torch::minimum(lo[nv + 1], hi[nv + 1]);
+    auto size = faces(area.unsqueeze(0), 0)[0];
+    auto moved = mass / (size * dt);
+    auto species = moved * donor;
+    auto pole = size == 0.;
+    auto mark = torch::where(mass.abs() > 0.,
+                             std::numeric_limits<double>::infinity(), mass);
+    auto flux =
+        torch::zeros({1 + ny, packet.size(1), packet.size(2), packet.size(3)},
+                     packet.options());
+    faces(flux, 0)[0].copy_(torch::where(pole, mark, moved - species.sum(0)));
+    faces(flux, 0).narrow(0, 1, ny).copy_(torch::where(pole, mark, species));
+    reg.add(d, "acoustic_filter", rows, flux);
+  }
+}
 }  // namespace
 
 namespace at::native {
@@ -508,6 +557,10 @@ void HydroImpl::filter_acoustic_increment(const Tensor &w_in, Tensor &du,
     run(static_cast<float>(rate));
   else
     run(rate);
+  if (post_acoustic && box)
+    post_box_transfers(freg, *coord, packet, nv,
+                       .9 * AcousticFilter<double>::mu * rate, dt,
+                       horizontal_only);
   if (nt) ds.add_(tracer_change);
   if (sphere) {
     PanelRotation().cart_to_face_rows_(change.narrow(0, IVX, 3), panel, alpha,

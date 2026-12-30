@@ -250,6 +250,165 @@ both use the adios2 Python bindings:
 The SST reader must use the adios2 Python bindings of the ADIOS2 version the
 writer links: BP5 files read across versions, an SST stream does not.
 
+Accumulated Face Fluxes
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``type: face_flux`` accumulates what the solver carried through every cell face,
+for the mass and each species, so that the budget of any set of cells can be
+closed from the files alone:
+
+.. code-block:: yaml
+
+    outputs:
+      - type: face_flux
+        dt: 3600.
+
+It takes ``type``, ``dt`` and ``combine: false`` and refuses every other key.
+Each block writes one NetCDF file per interval,
+``<basename>.block<rank>.<fileid>.<n>.nc``, never combined, with every field in
+float64. ``<row>`` is ``rho`` or a species, named as the other NetCDF outputs
+name it.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Variable
+     - Dimensions
+     - Units
+     - Content
+   * - ``xfer1_<row>``, ``xfer2_<row>``, ``xfer3_<row>``
+     - ``(x3, x2, x1f)``, ``(x3, x2f, x1)``, ``(x3f, x2, x1)``
+     - kg m\ :sup:`-2`
+     - transport through the faces in the interval, per unit area, positive
+       toward +x of the block
+   * - ``sed1_<row>``
+     - ``(x3, x2, x1f)``
+     - kg m\ :sup:`-2`
+     - the part of ``xfer1_<row>`` due to settling, already inside it; only
+       with sedimentation
+   * - ``eoscorr_<row>``
+     - ``(x3, x2, x1)``
+     - kg m\ :sup:`-3`
+     - what the EOS limiter added to the cell
+   * - ``u_start_<row>``, ``u_end_<row>``
+     - ``(x3, x2, x1)``
+     - kg m\ :sup:`-3`
+     - the density at the two ends of the interval
+   * - ``area1``, ``area2``, ``area3``, ``vol``
+     - as ``xfer1`` to ``xfer3``; cells
+     - m\ :sup:`2`, m\ :sup:`3`
+     - the solver's face areas and cell volumes
+   * - ``owner2``, ``owner3``
+     - ``(x2f)``, ``(x3f)``
+     -
+     - 1 where this block holds the canonical copy of the faces, 0 where the
+       block across does
+   * - ``peer_rank``, ``peer_panel``, ``peer_side``, ``reversed``,
+       ``opposite``, ``sign``
+     - ``(side)``
+     -
+     - the block across each side, in the order x2 lower, x2 upper, x3 lower,
+       x3 upper
+
+With species rows, ``rho`` is the conserved density row: the dry air. The total
+mass is ``rho`` plus the species. For a set of cells,
+
+.. code-block:: text
+
+    sum vol (u_end - u_start) = - sum outward area xfer + sum vol eoscorr
+
+over its cells and its boundary faces, with ``outward`` +1 on a cell's upper
+face and -1 on its lower one. The residual is round-off;
+``docs/derivations/face-flux-budget.md`` bounds it, for one output interval,
+for an FP64 and for an FP32 state. Exception: where a species has almost left
+the box but remains lower in the column, the rounding of the implicit
+correction's species prefix sum can dominate the residual and exceed this bound.
+For settled rain with 60 s steps it reached tens of times the bound, which is an
+example and not a limit. This is round-off, not a missing transfer. With
+``implicit-precision: float32`` on an
+FP64 state it is the round-off of that FP32 solve. Measured, relative to the
+mass in the box: 5e-12 to 5e-11 with 1 s steps in our tests, and in review runs
+1.7e-11 with 1 s steps, 1.0e-12 to 3.4e-11 with 5 s steps and 1.5e-9 with 10 s
+steps. The step alone does not set the size. These are measured values, not an
+upper limit. The default, ``auto``, solves in FP64 there.
+
+**What xfer contains.** ``xfer1`` is the full x1 transfer, settling included, so
+a budget closes from ``xfer1`` alone. ``sed1`` is the part of ``xfer1`` due to
+settling. It is already inside and must not be added again; ``xfer1 - sed1`` is
+the rest. The terms, each only where its process is on:
+
+* the advective flux, after the positivity limiter: every row, ``xfer1`` to
+  ``xfer3``;
+* the acoustic filter's exchange on a 3-D grid: every row, ``xfer1`` to
+  ``xfer3``, but not ``xfer1`` with the vertical implicit correction, where the
+  filter acts in x2 and x3 only. On a face of zero area, as at a pole, this
+  part is zero. If the filter moves mass through such a face, as with a periodic
+  x2 boundary there, the run stops with an error;
+* the vertical implicit correction: every row, ``xfer1``;
+* settling: the rows of the settling species, ``xfer1``. It moves no dry air, so
+  ``sed1_rho`` is zero.
+
+**Precision.** The attributes ``precision`` and ``implicit_precision`` name the
+precision of the state, of the step fields and of the vertical implicit solve.
+``implicit_precision`` is one of
+
+* ``none``: no vertical implicit correction;
+* ``float64``: every column is solved in FP64;
+* ``float32, failed columns float64``: every column is solved in FP32, and a
+  column whose FP32 solve fails (a singular matrix, or an input or a result that
+  is not finite) is solved again in FP64. This is the default for an FP32 solve;
+* ``float32``: every column is solved in FP32 and none again, with
+  ``implicit-fallback-fp64: false``.
+
+With an FP32 state
+(``dynamics.perturbation`` and ``precision: float32``) the stages of a step are
+summed in FP32, and only the sum over the steps is FP64.
+
+**Shared faces.** Two blocks that share a face both store it. Take it once, from
+the block whose ``owner`` is 1. Across side ``s`` the value here is ``sign[s]``
+times the value on side ``peer_side[s]`` of block ``peer_rank[s]``, with the
+index along the edge reversed when ``reversed[s]`` is 1. On the cubed sphere an
+x3 face can meet an x2 face. ``tests/face_flux_oracle.py`` is a complete reader
+that does this without snapy. Blocks split in x1 both store the face between
+them too. There is no ``owner1``: the two copies are equal, so count that face
+once.
+
+The two copies are equal bit for bit, with one exception. On a spherical-polar
+grid the ghost cell widths across the periodic x3 wrap are rounded apart from
+the owner's. After an EOS limiter repair near the wrap the two copies can then
+differ by round-off, in any row: a few 1e-15 of the row's largest flux in the
+runs so far, which is many units in the last place where the flux itself is
+close to zero.
+
+**Interval.** The attributes ``interval_start``, ``interval_end``,
+``accepted_dt_sum`` and ``accepted_steps`` describe it. It begins at the first
+``make_outputs`` call and at each write, like the ``prim_stat`` and
+``scalar_stat`` means of an output with the same ``dt``. As for the means, a
+partial last interval is not written, and a restart begins a new interval at its
+first ``make_outputs`` call. The means weight each sample by the time since the
+previous ``make_outputs`` call, so they weight every accepted step only when the
+run loop calls ``make_outputs`` after each one. ``mean_samples`` is the number of
+samples in the interval; it then equals ``accepted_steps``. The fluxes include
+every accepted step either way.
+
+**Not recorded:** forcing, the saturation adjustment, chemistry (with the
+limiter call inside it), passive scalars, and changes made to the state outside
+snapy. With those active the budget is off by what they did.
+
+**Acoustic filter.** With ``dynamics.acoustic-filter`` on a 3-D grid, ``xfer``
+contains the mass and species the filter exchanges between neighbouring cells.
+In a plane or a column the filter also moves mass between cells that share no
+face, and the output refuses to run with it.
+
+**Memory.** The output roughly doubles the GPU memory held between steps: from
+2,486 to 5,149 MiB for six FP64 blocks of 40 x 96 x 96 cells with three species.
+Without the output nothing is added.
+
+**Refused at setup:** embedded boundaries (at the first ``make_outputs``),
+``dynamics.acoustic-filter`` in a plane or a column (set it to ``false`` or
+remove the output), integrators other than ``rk1``, ``rk2``, ``rk3`` and
+``rk3s4``, and a device without float64.
+
 
 Output Variables
 ----------------

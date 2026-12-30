@@ -5,7 +5,9 @@
 # --standalone gives each launch a port of its own, which the kernel picks and
 # torchrun holds, so ctest -j can run launches side by side (#467). Without it
 # they all take torchrun's default, 29500. --local-addr keeps the ranks on the
-# loopback address instead of the host name.
+# loopback address instead of the host name. It is localhost, as in the endpoint
+# --standalone uses: PyTorch looks up the name of each new address it connects
+# to, which takes 35 s on the macOS runner, and 127.0.0.1 is a second one (#492).
 
 string(TOLOWER ${CMAKE_BUILD_TYPE} buildl)
 string(TOUPPER ${CMAKE_BUILD_TYPE} buildu)
@@ -41,7 +43,7 @@ macro(setup_parallel_test namel cores)
   add_test(NAME ${namel}.${buildl}
            COMMAND torchrun
                    --standalone
-                   --local-addr=127.0.0.1
+                   --local-addr=localhost
                    --no-python
                    --nproc-per-node=${cores}
                    $<TARGET_FILE:${namel}.${buildl}>)

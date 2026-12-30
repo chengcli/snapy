@@ -232,9 +232,13 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
   //! Conservative pressure correction after the hydro and tracer transfers.
   //! With the vertical implicit solve on and the step's dt (> 0) given, the
   //! exchange goes through the same column solve again (#470)
+  //! dt is also read to post the filter's transfers (post_acoustic).
   void filter_acoustic_increment(torch::Tensor const& w, torch::Tensor& du,
                                  Variables const& vars = {},
                                  torch::Tensor ds = {}, StepDt dt = 0.);
+  //! add the filter's 3-D mass and species transfers to the register's totals,
+  //! after every reader of the stage (the face_flux output sets it)
+  bool post_acoustic = false;
   //! move the tracers with the dry mass of the last implicit solve
   void carry_implicit_transfer(Variables const& vars, torch::Tensor& ds) const;
   //! the x1 neighbour blocks {below, above} across a split, non-periodic x1

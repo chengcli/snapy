@@ -18,6 +18,7 @@
 #include <snap/chemistry/chemistry_source.hpp>
 #include <snap/coord/coord_utils.hpp>
 #include <snap/coord/gnomonic_equiangle.hpp>
+#include <snap/diagnostics/limiter_ledger.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/hydro/flux_positivity.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
@@ -494,8 +495,13 @@ void MeshBlockImpl::stage_combine(Variables& vars, StepDt dt, int stage) {
   if (_eb) hydro_u.copy_(torch::where(covered, _state.u0(), hydro_u));
   // skipped dry and scalar-free before the last stage: next U->W applies it
   if (hydro_u.size(0) > ICY || pscalar->nvar() > 0 ||
-      stage + 1 == static_cast<int>(pintg->stages.size()))
+      stage + 1 == static_cast<int>(pintg->stages.size())) {
+    if (limiter_ledger)
+      limiter_ledger->before(LimiterLedger::kCombine, stage, hydro_u);
     phydro->peos->apply_conserved_limiter_(hydro_u, /*whole_column=*/true);
+    if (limiter_ledger)
+      limiter_ledger->after(LimiterLedger::kCombine, stage, hydro_u);
+  }
 
   if (pscalar->nvar() > 0) {
     combine(_state.s0(), scalar_s, fut_scalar_ds);
@@ -512,7 +518,11 @@ void MeshBlockImpl::stage_saturation(Variables& vars, StepDt dt, int stage) {
   // -------- (6) saturation adjustment --------
   if (stage == pintg->stages.size() - 1 && phydro->options->eos()->thermo() &&
       phydro->options->eos()->thermo()->reactions().size() > 0) {
+    if (limiter_ledger)
+      limiter_ledger->before(LimiterLedger::kPhase, stage, hydro_u);
     phydro->peos->apply_conserved_limiter_(hydro_u, /*whole_column=*/true);
+    if (limiter_ledger)
+      limiter_ledger->after(LimiterLedger::kPhase, stage, hydro_u);
 
     int ny = hydro_u.size(0) - ICY;  // number of species
 

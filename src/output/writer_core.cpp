@@ -14,6 +14,7 @@
 #include <snap/mesh/meshblock.hpp>
 
 #include "budget_series.hpp"
+#include "face_flux_output.hpp"
 #include "output_utils.hpp"
 #include "writer_core.hpp"
 
@@ -280,6 +281,11 @@ std::vector<OutputTypeSpec> const& output_type_table() {
         {"budget", false, {}, {}, false, {}, [](OutputOptions const& op) {
            return std::static_pointer_cast<OutputType>(
                std::make_shared<BudgetOutput>(op));
+         }});
+    t.push_back(
+        {"face_flux", false, {}, {}, false, {}, [](OutputOptions const& op) {
+           return std::static_pointer_cast<OutputType>(
+               std::make_shared<FaceFluxOutput>(op));
          }});
     return t;
   }();

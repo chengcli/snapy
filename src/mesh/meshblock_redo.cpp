@@ -13,6 +13,7 @@
 // snap
 #include <snap/coord/coord_utils.hpp>
 #include <snap/coord/gnomonic_equiangle.hpp>
+#include <snap/diagnostics/limiter_ledger.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/hydro/flux_positivity.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
@@ -81,6 +82,7 @@ int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
 
     // reset variables
     phydro->flux_register().rollback();  // the census keeps accepted steps
+    if (limiter_ledger) limiter_ledger->rollback();
     for (int s = EfStatus::kPosHits; s < EfStatus::kNumSlots; ++s)
       if (_meters0[s].defined() && pefs->slot(EfStatus::Slot(s)).defined())
         pefs->slot(EfStatus::Slot(s)).copy_(_meters0[s]);  // and its meters
@@ -91,7 +93,10 @@ int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
     if (auto pthermo = thermo())
       if (_active_set0.second.defined())
         pthermo->restore_active_set(_active_set0);
+    // this U->W limits the state the next attempt starts from
+    if (limiter_ledger) limiter_ledger->restore_before(vars["hydro_u"]);
     phydro->peos->forward(vars["hydro_u"], vars["hydro_w"]);
+    if (limiter_ledger) limiter_ledger->restore_after(vars["hydro_u"]);
     if (vars.count("scalar_s")) {
       set_scalar_primitive(vars, vars["scalar_s"], vars["hydro_u"], *phydro);
     }
@@ -111,10 +116,22 @@ int MeshBlockImpl::apply_redo(Variables &vars, int causes) {
 
   // good to go
   pintg->current_redo = 0;
+  if (limiter_ledger) accept_limiter_ledger();
   // O's consumers read the accepted step (O.rst 3.2)
   for (auto &output_type : output_types)
     output_type->observe(this, vars, step_dt);
   return 0;
+}
+
+void MeshBlockImpl::accept_limiter_ledger() {
+  limiter_ledger->accept(pcoord->cell_volume(),
+                         part({0, 0, 0}, PartOptions().exterior(false)));
+  auto const &rows = limiter_ledger->amount();
+  auto amount = torch::zeros({phydro->peos->nvar()}, rows.options());
+  amount[IDN].copy_(rows[0]);
+  if (amount.size(0) > ICY) amount.slice(0, ICY).copy_(rows.slice(0, 1));
+  phydro->flux_register().accepted_amount("eos.limiter", amount,
+                                          AmountKind::floor);
 }
 
 torch::Tensor MeshBlockImpl::local_redo_flag_tensor(Variables const &vars) {

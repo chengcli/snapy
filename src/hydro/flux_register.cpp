@@ -410,6 +410,14 @@ void RegisterMonitor::post(std::string const& name, AmountKind kind,
   _post[_stage][i].add_(amount.to(_post.scalar_type()), weight);
 }
 
+void RegisterMonitor::post_accepted(std::string const& name, AmountKind kind,
+                                    torch::Tensor const& amount) {
+  int stage = _stage;
+  _stage = std::max(0, _ended - 1);
+  post(name, kind, amount, 1., /*in_stage=*/false);
+  _stage = stage;
+}
+
 void RegisterMonitor::end_stage(double w1, StepDt w2dt) {
   flush_counts();
   if (!_step_amount.defined()) return;
@@ -436,6 +444,7 @@ void FluxRegister::reset(int nvar, std::array<int64_t, 3> const& cells,
   }
   for (int d : req.step_field) request_step_field(d);
   _parts.clear();
+  _part_step.clear();
   _kept = {};
   for (auto const& key : req.keep) {
     auto at = key.rfind('@');
@@ -489,6 +498,33 @@ void FluxRegister::request_step_field(int dim) {
   _want_step[dim - 1] = true;
 }
 
+void FluxRegister::request_step_part(int dim, std::string const& part) {
+  TORCH_CHECK(dim >= 1 && dim <= 3 && _total[dim - 1].defined(),
+              "[FluxRegister] step part '", part, "@", dim,
+              "' requested for an inactive direction");
+  auto key = part + "@" + std::to_string(dim);
+  if (!_parts.count(key)) {
+    _parts[key] = torch::zeros_like(_total[dim - 1]);
+    _kept[dim - 1].push_back(part);
+  }
+  _part_step.emplace(key, torch::Tensor());
+}
+
+torch::Tensor FluxRegister::step_part(int dim, std::string const& part) const {
+  auto it = _part_step.find(part + "@" + std::to_string(dim));
+  return it == _part_step.end() ? torch::Tensor() : it->second;
+}
+
+std::vector<std::pair<std::string, torch::Tensor>>
+FluxRegister::step_part_storage() const {
+  std::vector<std::pair<std::string, torch::Tensor>> out;
+  for (auto const& [key, s] : _part_step) {
+    out.emplace_back("freg.part." + key, _parts.at(key));
+    if (s.defined()) out.emplace_back("freg.step_part." + key, s);
+  }
+  return out;
+}
+
 void FluxRegister::begin_attempt_() {
   for (int d = 0; d < 3; ++d) {
     if (!_want_step[d]) continue;
@@ -499,6 +535,15 @@ void FluxRegister::begin_attempt_() {
       _step[d] = torch::zeros(t.sizes(), t.options().dtype(wide));
     else
       _step[d].zero_();
+  }
+  for (auto& [key, s] : _part_step) {
+    auto const& t = _total[key.back() - '1'];
+    auto& part = _parts.at(key);
+    if (part.device() != t.device()) part = part.to(t.device());
+    if (!s.defined() || s.device() != t.device())
+      s = torch::zeros(t.sizes(), t.options().dtype(book_dtype(t)));
+    else
+      s.zero_();
   }
   _split_posted.fill(false);
   _in_stage = false;
@@ -589,6 +634,13 @@ void FluxRegister::scale(int dim, std::string const& name,
               " factor rows for ", rows.size(), " rows");
   for (size_t i = 0; i < rows.size(); ++i)
     t[rows[i]].mul_(per_row ? factor[i] : factor);
+  // a step part is a share of the total: it takes the total's factor
+  for (auto const& kv : _part_step) {
+    if (kv.first.back() - '0' != dim) continue;
+    auto part = _parts.at(kv.first);
+    for (size_t i = 0; i < rows.size(); ++i)
+      part[rows[i]].mul_(per_row ? factor[i] : factor);
+  }
 }
 
 void FluxRegister::overwrite_(int dim, std::string const& name,
@@ -787,6 +839,18 @@ void FluxRegister::cell_amount(std::string const& name,
   _monitor.post(name, kind, a, stage_weight, _in_stage);
 }
 
+void FluxRegister::accepted_amount(std::string const& name,
+                                   torch::Tensor const& vol_du,
+                                   AmountKind kind) {
+  auto a = vol_du;
+  if (a.dim() > 1) {
+    std::vector<int64_t> dims(a.dim() - 1);
+    std::iota(dims.begin(), dims.end(), 1);
+    a = a.sum(dims);
+  }
+  _monitor.post_accepted(name, kind, a);
+}
+
 void FluxRegister::apply_prescribed(int dim) {
   auto t = slot(dim, "boundary.prescribed");
   int d = dim - 1, ax = 4 - dim;
@@ -868,6 +932,8 @@ void FluxRegister::end_stage(StepDt dt) {
     axpy_(_rec[d].mul_(_w1), _total[d].to(_rec[d].scalar_type()), w2dt);
     torch::add_out(_step[d], _rec[d], _direct[d]);
   }
+  for (auto& [key, s] : _part_step)
+    axpy_(s.mul_(_w1), _parts.at(key).to(s.scalar_type()), w2dt);
   if (_wall_rate.defined()) axpy_(_wall_impulse.mul_(_w1), _wall_rate, w2dt);
   _monitor.end_stage(_w1, w2dt);
   _in_stage = false;

@@ -17,6 +17,7 @@
 #include <snap/coord/coord_utils.hpp>
 #include <snap/coord/gnomonic_equiangle.hpp>
 #include <snap/diagnostics/budget.hpp>
+#include <snap/diagnostics/limiter_ledger.hpp>
 #include <snap/eos/ideal_moist.hpp>
 #include <snap/hydro/flux_positivity.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
@@ -223,6 +224,7 @@ void MeshBlockImpl::reset() {
   _state.reset(policy, phydro->peos->nvar(), pscalar->nvar(), nc3, nc2, nc1);
   register_buffer("u0", _state.u0());
   register_buffer("s0", _state.s0());
+  limiter_ledger.reset();
   for (auto &output_type : output_types) output_type->bind(this);
   // V3 S4: the monitor's per-stage amount slots, sized for the integrator
   // before the executor's save list is taken
@@ -625,6 +627,11 @@ void MeshBlockImpl::register_flux_storage() {
     _state.register_storage("wall_batch", _wall_batch->storage());
   if (_scalar_wall_batch && _scalar_wall_batch->storage().defined())
     _state.register_storage("scalar_wall_batch", _scalar_wall_batch->storage());
+  // the face_flux output's storage, only when one is configured
+  for (auto const &[name, t] : freg.step_part_storage())
+    _state.register_storage(name, t);
+  if (limiter_ledger)
+    _state.register_storage("limiter_ledger", limiter_ledger->storage());
   // V3 C1: the implicit correction's step status, FP64-stage predicate and
   // meters, written in every stage with the solve
   if (phydro->picorr)
@@ -635,6 +642,8 @@ void MeshBlockImpl::register_flux_storage() {
 void MeshBlockImpl::place_flux_storage() {
   auto &mon = phydro->flux_register().monitor();
   if (mon.counters.defined()) mon.place_amount_storage(mon.counters.device());
+  if (limiter_ledger && mon.counters.defined())
+    limiter_ledger->place(mon.counters.device());
 }
 
 std::shared_ptr<kintera::ThermoYImpl> MeshBlockImpl::thermo() const {

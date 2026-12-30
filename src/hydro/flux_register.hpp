@@ -111,6 +111,11 @@ class RegisterMonitor {
   //! at its first post with that kind; another kind is an error.
   void post(std::string const& name, AmountKind kind,
             torch::Tensor const& amount, double weight, bool in_stage);
+  //! post after the accept: the last ended stage's slot, which no w1 scales.
+  //! A replayed step leaves the host stage where its last capture did, so the
+  //! slot is not the current one
+  void post_accepted(std::string const& name, AmountKind kind,
+                     torch::Tensor const& amount);
   //! V3 S4 (ruling 2026-11-24): the stages' rates a_s and posts p_s stay in
   //! per-stage slots and are folded once, on the device, when the amounts
   //! are read: A = sum_s c_s (w2_s dt a_s + p_s), c_s = prod_{t>s} w1_t.
@@ -273,6 +278,12 @@ class FluxRegister {
 
   //! a reader asks for S_d; it exists from the next begin_step()
   void request_step_field(int dim);
+  //! the same fold for a share of T_d: the x<dim> posts named `part` are kept
+  //! (as RegisterRequest::keep), take every later scale() of the total's rows,
+  //! and fold into step_part(dim, part) as T_d folds into S_d. The total still
+  //! holds them: a split of it, not a second transport
+  void request_step_part(int dim, std::string const& part);
+  torch::Tensor step_part(int dim, std::string const& part) const;
   //! X, step start: zero the step fields and the monitor. S_d lives on
   //! T_d's device in FP64 (FP32 on MPS), allocated here only when T_d moved.
   void begin_step();
@@ -304,8 +315,8 @@ class FluxRegister {
   //! Every write marks the direction for the post-implicit apply.
   void add(int dim, std::string const& name, std::vector<int> const& rows,
            torch::Tensor const& increment);
-  //! total[rows] *= factor in place; factor [faces...] (every row) or
-  //! [rows.size(), faces...]
+  //! total[rows] *= factor in place, and the step parts' rows with it; factor
+  //! [faces...] (every row) or [rows.size(), faces...]
   void scale(int dim, std::string const& name, std::vector<int> const& rows,
              torch::Tensor const& factor);
   //! R-4, a shared face (S): faces is a bool mask shaped like total(dim)
@@ -358,6 +369,12 @@ class FluxRegister {
   //! already in u (R.rst 4.2 I)
   void cell_amount(std::string const& name, torch::Tensor const& vol_du,
                    double stage_weight, AmountKind kind);
+  //! an amount of the accepted step, posted after the accept and before the
+  //! next begin_step (nothing scales it): vol_du as in cell_amount
+  void accepted_amount(std::string const& name, torch::Tensor const& vol_du,
+                       AmountKind kind);
+  //! the step parts and their step fields, by storage name (X's save list)
+  std::vector<std::pair<std::string, torch::Tensor>> step_part_storage() const;
   //! the parts, by "part@dim", for HydroImpl to register as buffers
   std::map<std::string, torch::Tensor>& parts() { return _parts; }
   //! S_d = direct + sum over stages of w2_s prod_{t>s} w1_t dt T_s, per
@@ -431,6 +448,8 @@ class FluxRegister {
                   torch::Tensor const& faces = torch::Tensor(),
                   torch::Tensor const& before = torch::Tensor());
   std::array<bool, 3> _want_step = {false, false, false};
+  //! request_step_part's step fields, by "part@dim"
+  std::map<std::string, torch::Tensor> _part_step;
   //! the step fields, split posts and stage flag of a fresh attempt: the
   //! shared part of begin_step and rollback
   void begin_attempt_();

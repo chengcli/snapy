@@ -422,23 +422,24 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
     }
 
     // cell volumes, so a column repair conserves mass, not density (#241)
-    auto vol =
-        pcoord->cell_volume_as(cs).unsqueeze(0).contiguous().index(interior);
+    auto volume = pcoord->cell_volume_as(cs).unsqueeze(0).contiguous();
 
     auto eb = pmb->eb_geometry();
-    auto lower_face = eb ? eb->face_fraction[0]
-                               .narrow(-1, 0, cs.size(-1))
-                               .to(cs.options())
-                               .unsqueeze(0)
-                               .contiguous()
-                               .index(interior)
-                         : torch::Tensor();
+    auto lower_fraction = eb ? eb->face_fraction[0]
+                                   .narrow(-1, 0, cs.size(-1))
+                                   .to(cs.options())
+                                   .unsqueeze(0)
+                                   .contiguous()
+                             : torch::Tensor();
+    auto dry = dry_total(cs).to(cs.options()).unsqueeze(0);
     // Keep the two repairs separate: clouds tolerate an unrepairable column
     // and clamp it; vapor must throw before a gathered column is copied back.
-    auto repair_column = [&](torch::Tensor field, bool require_success) {
-      int count = field.size(0);
-      auto major =
-          dry_total(cs).to(field.options()).unsqueeze(0).index(interior);
+    using Cells = std::vector<torch::indexing::TensorIndex>;
+    auto repair_column = [&](Cells const& cells, int row, int count,
+                             bool require_success) {
+      auto field = cs.index(cells).narrow(0, row, count);
+      auto major = dry.index(cells), vol = volume.index(cells);
+      auto lower_face = eb ? lower_fraction.index(cells) : torch::Tensor();
       auto layout = pmb->get_layout();
       bool split =
           count > 0 && whole_column && layout && layout->options->nb(1) > 1;
@@ -480,11 +481,32 @@ void EquationOfStateImpl::apply_conserved_limiter_(torch::Tensor const& cons,
       }
     };
 
+    // The x2/x3 ghost columns get the repair their owner does: no exchange
+    // runs between a stage's entry and its reconstruction, so without it two
+    // blocks see different columns across their shared face (#474). A failure
+    // is the owner's to report. An exchange follows the whole-column calls.
+    // Across the periodic x3 wrap of a spherical-polar grid the ghost widths
+    // (dx3f) are rounded apart from the owner's, so there a repair can leave
+    // the two columns, and any row of the fluxes, different by round-off.
+    std::vector<Cells> ghosts;
+    if (!whole_column) {
+      auto const& c = pcoord->options;
+      int corner = c->nc3() > 1 ? c->nghost() : 0;  // with the x2 sides
+      for (int s : {-1, 1}) {
+        if (c->nc2() > 1)
+          ghosts.push_back(
+              pmb->part({0, s, 0}, PartOptions().extend_x3(corner)));
+        if (c->nc3() > 1) ghosts.push_back(pmb->part({s, 0, 0}, PartOptions()));
+      }
+    }
     if (parentless) {
-      repair_column(cs.index(interior).narrow(0, ICY + nvapor, ncloud), false);
+      repair_column(interior, ICY + nvapor, ncloud, false);
+      for (auto const& g : ghosts)
+        repair_column(g, ICY + nvapor, ncloud, false);
       cs.narrow(0, ICY + nvapor, ncloud).clamp_min_(0.);
     }
-    repair_column(cs.index(interior).narrow(0, ICY, nvapor), true);
+    repair_column(interior, ICY, nvapor, true);
+    for (auto const& g : ghosts) repair_column(g, ICY, nvapor, false);
     // mark on the deficit the repair covered, not on how far it moved the
     // donors: a deficit below kSpeciesRepairMarkUlp of the cell's total gas
     // density is repaired without a redo; kinetics leaves ~1e-304 in a

@@ -287,7 +287,7 @@ def launch(out, tag, case, execution, strict=False, bpp=1, device="cuda",
     if bare:
         args.append("--bare")
     print("+", " ".join(args[1:]), flush=True)
-    cmd = [shutil.which("torchrun"), "--standalone", "--local-addr=127.0.0.1",
+    cmd = [shutil.which("torchrun"), "--standalone", "--local-addr=localhost",
            f"--nproc-per-node={nranks}"] + args
     proc = subprocess.Popen(cmd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

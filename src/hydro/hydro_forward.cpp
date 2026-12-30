@@ -15,6 +15,7 @@
 
 #include <snap/coord/gnomonic_equiangle.hpp>
 #include <snap/coord/x1_centroid.hpp>
+#include <snap/diagnostics/limiter_ledger.hpp>
 #include <snap/eb/geometry.hpp>
 #include <snap/eb/gravity.hpp>
 #include <snap/eb/sphere_transport.hpp>
@@ -400,7 +401,11 @@ torch::Tensor HydroImpl::forward_into(StepDt dt, torch::Tensor u,
   //// ------------ (1) Calculate Primitives ------------ ////
   auto const& w = other.at("hydro_w");
 
+  // U->W limits the stored state in place: the face_flux output's correction
+  auto const& ledger = pmb->limiter_ledger;
+  if (ledger) ledger->before(LimiterLedger::kEntry, rk_stage, u);
   peos->forward(u, w);
+  if (ledger) ledger->after(LimiterLedger::kEntry, rk_stage, u);
   // conversion-order 4: x1 ghosts at a reflecting wall from the owned cells
   // (wall4_rows, constraint c); a rho or p ghost whose total (ref + a) is
   // not positive keeps the mirror and counts as a conversion trip

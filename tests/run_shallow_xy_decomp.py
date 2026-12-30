@@ -118,7 +118,7 @@ def main() -> int:
             [
                 torchrun,
                 "--standalone",
-                "--local-addr=127.0.0.1",
+                "--local-addr=localhost",
                 "--no-python",
                 f"--nproc-per-node={ranks}",
                 str(exe),
