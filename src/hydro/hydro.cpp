@@ -45,6 +45,9 @@ void HydroImpl::reset() {
                             options->riemann()->type() == "lmars"))),
               "dynamics/precision float32 requires ideal-moist and HLLC "
               "or LMARS with dynamics/perturbation");
+  density_ratio_built_ =
+      options->recon1() && options->recon1()->density_over_reference_pressure();
+  _check_density_over_pressure();
 
   //// ---- (1) set up equation-of-state model ---- ////
   peos = EquationOfStateImpl::create(options->eos(), this);
@@ -685,6 +688,90 @@ void HydroImpl::_revise_x1outer_lr(torch::Tensor const& wl,
   wr[IDN].narrow(-1, ie + 1, 1) = wl[IDN].narrow(-1, ie + 1, 1);
 }
 
+void HydroImpl::_check_density_over_pressure() const {
+  TORCH_CHECK(!options->recon23() ||
+                  !options->recon23()->density_over_reference_pressure(),
+              "[Hydro] dynamics/reconstruct/horizontal "
+              "density-over-reference-pressure: the key belongs to vertical");
+  bool on =
+      options->recon1() && options->recon1()->density_over_reference_pressure();
+  auto const* key =
+      "[Hydro] dynamics/reconstruct/vertical density-over-reference-pressure ";
+  TORCH_CHECK(on == density_ratio_built_, key,
+              "was switched after the block was built; set it in the deck");
+  if (!on) return;
+
+  // everything below is refused because it is not tested with the key, except
+  // the column solve, which is measured to be worse with it (#494)
+  auto need = [&](bool ok, char const* what) { TORCH_CHECK(ok, key, what); };
+  auto const& op = *options;
+  auto const& mo = *pmb->options;
+  need(!op.icorr() || op.icorr()->scheme() == 0,
+       "requires integration/implicit-scheme 0 (explicit vertical step)");
+  need(!mo.intg() || mo.intg()->type() == "rk3",
+       "requires integration/type rk3");
+
+  need(!op.perturbation(), "is not available with dynamics/perturbation");
+  need(!op.perturbation_flux(),
+       "is not available with dynamics/perturbation-flux");
+  need(!op.anomaly(), "is not available with dynamics/anomaly");
+  need(op.precision() == "float64", "requires dynamics/precision float64");
+  need(op.conversion_order() == 2, "requires dynamics/conversion-order 2");
+  need(op.wb_wall_clamp(), "requires dynamics/wb-wall-clamp true");
+  need(op.flux_covariance(), "requires dynamics/flux-covariance true");
+  need(!op.x1_mass_covariance(),
+       "is not available with dynamics/x1-mass-covariance");
+  need(!op.acoustic_filter(), "is not available with dynamics/acoustic-filter");
+  need(!op.disable_flux_x1() && !op.disable_flux_x2() && !op.disable_flux_x3(),
+       "is not available with dynamics/disable-flux-x1, -x2 or -x3");
+
+  need(!op.sed(), "is not available with sedimentation");
+  need(op.eos()->type() == "ideal-moist",
+       "requires the ideal-moist equation of state");
+  need(!op.eos()->thermo() || op.eos()->thermo()->cloud_ids().empty(),
+       "is not available with cloud species");
+  need(!mo.scalar() || mo.scalar()->nvar() == 0,
+       "is not available with passive scalars");
+  need(op.riemann()->type() == "hllc", "requires the hllc riemann solver");
+  need(op.recon1()->interp()->type() == "weno5",
+       "requires reconstruct/vertical type weno5");
+  // the ratio is of order 1e-6, the absolute floor of the weno5 weights
+  need(op.recon1()->interp()->scale(),
+       "requires reconstruct/vertical scale true");
+  need(op.recon1()->shock(), "requires reconstruct/vertical shock true");
+
+  need(!op.coriolis() && !op.diffusion() && !op.bodyHeat() && !op.topCool() &&
+           !op.botHeat() && !op.relaxBotComp() && !op.relaxBotTemp() &&
+           !op.relaxBotVelo() && !op.topSpongeLyr() && !op.botSpongeLyr() &&
+           !op.plumeForcing() && pmb->user_stage_forcings.empty(),
+       "is not available with a forcing other than const-gravity");
+  if (op.grav()) {
+    need(op.grav()->grav1() <= 0., "requires grav1 <= 0 (gravity along -x1)");
+    need(op.grav()->grav2() == 0. && op.grav()->grav3() == 0.,
+         "requires grav2 = grav3 = 0");
+    need(op.grav()->non_hydrostatic() == 1., "requires non-hydrostatic 1");
+  }
+
+  need(pmb->pcoord && pmb->pcoord->options->type() == "cartesian",
+       "requires a cartesian grid");
+  auto const& grid = *pmb->pcoord->options;
+  auto const& layout = *mo.layout();
+  need(grid.nx3() == 1 && layout.py() == 1,
+       "requires one x3 cell and nb3 = 1 (1-D or x1-x2)");
+  need(!layout.periodic_z(), "is not available with periodic x1 boundaries");
+  // a seam between two blocks of a column has no boundary function
+  for (int f : {0, 1})
+    need(!mo.is_physical_boundary(0, 0, f ? 1 : -1) ||
+             is_reflecting(mo.bfuncs()[f]),
+         "requires reflecting x1-inner and x1-outer boundaries");
+  if (grid.nx2() > 1 || layout.px() > 1) {
+    auto const& r2 = *op.recon23();
+    need(layout.periodic_x(), "requires periodic x2 boundaries");
+    need(r2.interp()->type() == "weno5" && r2.interp()->scale() && r2.shock(),
+         "requires reconstruct/horizontal type weno5, scale true, shock true");
+  }
+}
+
 ReferenceFaces HydroImpl::_hydro_ref_x1(ReferenceInput const& input) const {
   auto pcoord = pmb->pcoord;
   X1ReferenceConfig cfg;
@@ -699,6 +786,7 @@ ReferenceFaces HydroImpl::_hydro_ref_x1(ReferenceInput const& input) const {
   cfg.conversion_order = options->conversion_order();
   cfg.interp = options->recon1()->interp()->type();
   cfg.interp_x1_coeffs = precon1->pinterp1->has_x1_coeffs();
+  cfg.density_ratio = options->recon1()->density_over_reference_pressure();
   ExchangeX1Link link(pmb);
   // downward magnitude (>0)
   return x1_reference_.evaluate(cfg, input, -options->grav()->grav1(), &link);

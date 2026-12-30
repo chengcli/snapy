@@ -53,7 +53,10 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
     else
       wx1[IPR] -= pref;
     if (split && policy->fp32()) wx1[IPR] -= ref.gauge;
-    wx1[IDN] -= dref;
+    if (ref.density_ratio)  // rho / pref of the cell (x1_reference.hpp)
+      wx1[IDN] = density / pref;
+    else
+      wx1[IDN] -= dref;
   }
 
   // Even-parity ghost perturbations at the walls: p'(is-m) =
@@ -196,8 +199,11 @@ torch::Tensor WellBalancedX1::forward(torch::Tensor wx1,
     wtmp[IRT][IPR].copy_(torch::where(okr, pr, psf_lo));
   }
 
-  auto dl = wtmp[ILT][IDN] + dsf[ILT];
-  auto dr = wtmp[IRT][IDN] + dsf[IRT];
+  auto face_density = [&](int s) {
+    return ref.density_ratio ? wtmp[s][IDN] * psf_lo : wtmp[s][IDN] + dsf[s];
+  };
+  auto dl = face_density(ILT);
+  auto dr = face_density(IRT);
   auto dkl = dl > 0., dkr = dr > 0.;
   if (counts) {
     monitor.count("face_floor.rho", fallback(dkl));

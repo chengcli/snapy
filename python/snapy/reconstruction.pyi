@@ -74,6 +74,16 @@ class ReconstructOptions:
         ...
 
     @overload
+    def density_over_reference_pressure(self) -> bool:
+        """Get the density over reference pressure flag (vertical, explicit)."""
+        ...
+
+    @overload
+    def density_over_reference_pressure(self, value: bool) -> "ReconstructOptions":
+        """Set the density over reference pressure flag (vertical, explicit)."""
+        ...
+
+    @overload
     def interp(self) -> InterpOptions:
         """Get interpolation options."""
         ...

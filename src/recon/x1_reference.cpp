@@ -193,6 +193,15 @@ ReferenceFaces X1Reference::evaluate(X1ReferenceConfig const& cfg,
     link->exchange_ghost_rows(fields, ng);
   }
 
+  // snapy#494: the density is reconstructed as rho / pref, cell by cell, so
+  // only the pressures are needed; their ghost rows are exchanged above
+  if (cfg.density_ratio) {
+    out.psf_lo = psf_lo;
+    out.pref = pref;
+    out.density_ratio = true;
+    return out;
+  }
+
   if (wb4_flag.defined()) wb_ref4_faces(*wb_ref4_, dref, dsf, wb4_flag);
 
   // per-side face density: the reconstruction's cp5 row on dref, guarded by

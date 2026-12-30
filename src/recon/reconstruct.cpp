@@ -201,6 +201,9 @@ ReconstructOptions ReconstructOptionsImpl::from_node(
   op->shock() = node["shock"].as<bool>(op->shock());
   op->interp()->type() = node["type"].as<std::string>(op->interp()->type());
   op->interp()->scale() = node["scale"].as<bool>(op->interp()->scale());
+  op->density_over_reference_pressure() =
+      node["density-over-reference-pressure"].as<bool>(
+          op->density_over_reference_pressure());
   return op;
 }
 

@@ -105,11 +105,20 @@ struct ReconstructOptionsImpl {
   //! default
   static std::shared_ptr<ReconstructOptionsImpl> from_node(
       const YAML::Node& node, std::string const& path,
-      std::vector<std::string> const& keys = {"shock", "type", "scale"});
+      std::vector<std::string> const& keys = {
+          "shock", "type", "scale", "density-over-reference-pressure"});
 
   ReconstructOptionsImpl() = default;
   //! configure options; false as in the YAML reader (V3 C10)
   ADD_ARG(bool, shock) = false;
+
+  //! `vertical` section only (#494): the well-balanced x1 reconstruction
+  //! limits density / (hydrostatic reference pressure) of each cell and
+  //! multiplies by the reference pressure at the face. The default subtracts a
+  //! density reference that contains any jump, so the limiter does not see it.
+  //! Explicit x1 step only; HydroImpl::_check_density_over_pressure refuses
+  //! every configuration that is not tested. Off: every path is unchanged.
+  ADD_ARG(bool, density_over_reference_pressure) = false;
 
   //! abstract submodules
   ADD_ARG(InterpOptions, interp) = nullptr;

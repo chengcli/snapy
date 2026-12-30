@@ -210,6 +210,9 @@ struct ReferenceFaces {
   //! split path only: the background and increment parts of psf_lo and pref;
   //! gauge (FP32 runs) the FP64 face gauge
   torch::Tensor face0, face_delta, cell0, cell_delta, gauge;
+  //! reconstruct rho / pref and restore rho = (rho / pref)_face psf_lo; dref
+  //! and dsf_lr are then undefined
+  bool density_ratio = false;
 };
 
 //! the x1 block column a block belongs to: the anchor relay down the column
@@ -255,6 +258,9 @@ struct X1ReferenceConfig {
   //! reconstruction's own x1 coefficients if it has them
   std::string interp;
   bool interp_x1_coeffs = false;
+  //! the density is reconstructed as rho / pref: no density reference is formed
+  //! (dynamics/reconstruct/vertical/density-over-reference-pressure)
+  bool density_ratio = false;
 };
 
 //! one evaluator of the well-balanced x1 reference; it owns the caches of the

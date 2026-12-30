@@ -28,6 +28,8 @@ void bind_recon(py::module &m) {
   pyReconstructOptions.def(py::init<>())
       .def("__repr__", &snap_python::options_repr)
       .ADD_OPTION(bool, snap::ReconstructOptionsImpl, shock)
+      .ADD_OPTION(bool, snap::ReconstructOptionsImpl,
+                  density_over_reference_pressure)
       .ADD_OPTION(snap::InterpOptions, snap::ReconstructOptionsImpl, interp);
 
   ADD_SNAP_MODULE(Reconstruct, ReconstructOptions)

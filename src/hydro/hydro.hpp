@@ -401,6 +401,11 @@ class HydroImpl : public torch::nn::Cloneable<HydroImpl> {
 
   //! the well-balanced x1 reference and its caches
   X1Reference x1_reference_;
+  //! density-over-reference-pressure as reset() found it
+  bool density_ratio_built_ = false;
+  //! refuse that key wherever it is not tested; reset() calls it, and every
+  //! stage, because Python can change the options of a built block
+  void _check_density_over_pressure() const;
 
   void _check_stretched_x1(torch::Tensor const& u) const;
   //! SNAP_X1_CENTROID_EXACT r^2 -> plain-mean stencils, built on first use

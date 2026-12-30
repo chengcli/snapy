@@ -508,6 +508,11 @@ class EmbeddedBoundaryUpdate {
 void MeshBlockImpl::set_embedded_boundary(EBGeometry const& g) {
   bool sphere = g.panel >= 0;
   auto coord_type = options->coord()->type();
+  // embedded gravity has its own reference and would ignore the key
+  auto const& recon1 = phydro->options->recon1();
+  TORCH_CHECK(!recon1 || !recon1->density_over_reference_pressure(),
+              "dynamics/reconstruct/vertical density-over-reference-pressure "
+              "is not available with an embedded boundary");
   TORCH_CHECK(
       sphere ? (coord_type == "gnomonic-equiangle" &&
                 options->layout()->type() == "cubed-sphere" &&
