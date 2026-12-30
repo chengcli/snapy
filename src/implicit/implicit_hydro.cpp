@@ -12,6 +12,7 @@
 #include <snap/bc/bc_func.hpp>
 #include <snap/coord/coord_utils.hpp>
 #include <snap/eb/gravity.hpp>
+#include <snap/eos/ideal_moist.hpp>
 #include <snap/hydro/gravity_work_radial.hpp>
 #include <snap/hydro/hydro.hpp>
 #include <snap/input/check_keys.hpp>
@@ -23,6 +24,109 @@
 #include "implicit_hydro.hpp"
 
 namespace snap {
+#ifdef SNAP_VIC_CONTACT_ENERGY
+// Only for closed, unforced constant-cv gas contact experiments.
+bool vic_contact_test(HydroImpl const& h, torch::Tensor const& w) {
+  auto th = h.options->eos()->thermo();
+  return h.picorr && h.picorr->options->matrix() == VicMatrix::partial &&
+         w.device().is_cpu() && w.scalar_type() == torch::kFloat64 &&
+         w.size(0) > ICY && h.pmb->pcoord->options->nx1() > 1 &&
+         h.pmb->pcoord->options->type() == "cartesian" &&
+         !h.pmb->eb_geometry() && !h.anomaly() &&
+         !h.options->perturbation_flux() && !h.pdiffusion &&
+         !h.options->disable_flux_x1() &&
+         (!h.options->grav() || h.options->grav()->grav1() == 0.) &&
+         (!h.psed || !h.psed->settles()) &&
+         (!h.pmb->pscalar || !h.pmb->pscalar->nvar()) &&
+         h.options->eos()->type() == "ideal-moist" && th &&
+         th->cloud_ids().empty() && !th->use_nasa9_cp() && !th->use_h2_cp();
+}
+#endif
+#ifdef SNAP_VIC_CANCEL_COUNTERFLOW
+// The explicit vertical flux and its semi-implicit correction can move
+// nearly equal masses in opposite directions with different compositions.
+// Remove the paired transport before posting either constituent correction.
+// Inputs are in the local frame. Only inner faces of a closed column change.
+static void cancel_counterflow(torch::Tensor du, torch::Tensor mass,
+                               torch::Tensor w, torch::Tensor flux,
+                               torch::Tensor kdt, torch::Tensor volume, int lo,
+                               int n, torch::Tensor chi,
+                               torch::Tensor stage_area_dt) {
+  int ns = du.size(0) - ICY;
+  auto cells = [=](torch::Tensor t) { return t.narrow(-1, lo, n); };
+  auto faces = [=](torch::Tensor t) { return t.narrow(-1, lo + 1, n - 1); };
+  auto vol = cells(volume);
+  auto f = faces(flux) * faces(kdt);
+  auto a = f.narrow(0, ICY, ns);
+  auto A = f[IDN] + a.sum(0);
+  auto B = faces(mass[IVZ]);
+  // Recover actual (clamped) VIC transfers just as in post_().
+  auto b =
+      -(cells(mass.narrow(0, ICY, ns)) * vol).narrow(-1, 0, n - 1).cumsum(-1);
+  // On opposing faces the dominant transfer keeps its composition and
+  // carries A+B. Never divide by the small residual A+B.
+  auto oppose = ((A > 0.) & (B < 0.)) | ((A < 0.) & (B > 0.));
+  auto den = torch::maximum(A.abs(), B.abs());
+  auto fix = torch::where(
+      oppose, -(a * B.abs() + b * A.abs()) / torch::where(den > 0., den, 1.),
+      0.);
+  auto change = torch::cat({-fix.sum(0, true), fix});
+  auto y = cells(w.narrow(0, ICY, ns));
+  auto mix = torch::cat({1. - y.sum(0, true), y});
+  auto held = cells(w[IDN]) * mix;
+  held +=
+      torch::cat({cells(du.narrow(0, IDN, 1)), cells(du.narrow(0, ICY, ns))});
+
+  auto div = [&](torch::Tensor q) {
+    auto z = torch::zeros_like(q.narrow(-1, 0, 1));
+    return (torch::cat({z, q}, -1) - torch::cat({q, z}, -1)) / vol;
+  };
+  torch::Tensor heat;
+  if (chi.defined()) {
+    // Linearized contact transport. Donor times implicit total mass
+    // lacks u * rho dY. Picard sweeps approximate its implicit advection.
+    auto v = cells(w[IVX]);
+    auto sweep = faces(stage_area_dt) *
+                 (v.narrow(-1, 0, n - 1) + v.narrow(-1, 1, n - 1)) * 0.5;
+    auto carry = [&](torch::Tensor x) {
+      return sweep * torch::where(sweep >= 0., x.narrow(-1, 0, n - 1),
+                                  x.narrow(-1, 1, n - 1));
+    };
+    auto dr = held - cells(w[IDN]) * mix + div(change);
+    auto rhs = dr - mix * dr.sum(0);
+    auto dy = rhs;
+    for (int j = 0; j < 3; ++j) dy = rhs + div(carry(dy));
+    auto extra = carry(dy.narrow(0, 1, ns));
+    change += torch::cat({-extra.sum(0, true), extra});
+    heat = carry((cells(chi) * dy).sum(0));
+  }
+
+  // Share the post-solve inventory between both exits. One factor per
+  // face preserves zero total mass change even when a trace species binds.
+  auto pad = torch::zeros_like(change.narrow(-1, 0, 1));
+  auto loss = torch::cat({change.clamp_min(0.), pad}, -1) +
+              torch::cat({pad, (-change).clamp_min(0.)}, -1);
+  constexpr double keep = 1. - 4096. * std::numeric_limits<double>::epsilon();
+  auto ratio =
+      (keep * held.clamp_min(0.) * vol / torch::where(loss > 0., loss, 1.))
+          .clamp_max(1.);
+  auto scale =
+      torch::where(change > 0., ratio.narrow(-1, 0, n - 1),
+                   torch::where(change < 0., ratio.narrow(-1, 1, n - 1), 1.));
+  auto alpha = scale.amin(0);
+  if (heat.defined()) cells(du[IPR]).add_(div(alpha * heat));
+  change *= alpha;
+  auto delta = div(change);
+  // The additional energy transfer is included in vic.cell. No change
+  // to momentum, net mass, gravity work or the EOS reference offsets.
+  for (auto t : {du, mass}) {
+    cells(t[IDN]).add_(delta[0]);
+    cells(t.narrow(0, ICY, ns)).add_(delta.narrow(0, 1, ns));
+  }
+  faces(mass[IVY]).add_(change[0]);
+}
+#endif
+
 ImplicitOptions ImplicitOptionsImpl::from_yaml(const std::string& filename,
                                                bool /*verbose*/) {
   auto config = YAML::LoadFile(filename);
@@ -411,6 +515,29 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     face_lo = (-.5 / grav1 * eg->work_low[0]).unsqueeze(0).contiguous();
     face_hi = (.5 / grav1 * eg->work_high[0]).unsqueeze(0).contiguous();
   }
+  torch::Tensor chi, split, stage_area_dt;
+#ifdef SNAP_VIC_CONTACT_ENERGY
+  if (!retry.defined() && reg && reg->keeps(1, "vic.mass_total") &&
+      (post_dt.on_device() || post_dt.value() > 0.) &&
+      vic_contact_test(*phydro, w)) {
+    auto& eos = dynamic_cast<IdealMoistImpl const&>(*phydro->peos);
+    auto [cv, gas, offset] = eos.pressure_coefficients(w);
+    auto k = 1. / (gamma - 1.);
+    auto temp = phydro->peos->compute("W->T", {w});
+    chi = temp * (cv.view({-1, 1, 1, 1}) - k * gas.view({-1, 1, 1, 1}));
+    auto dr =
+        torch::cat({du.narrow(0, IDN, 1), du.narrow(0, ICY, w.size(0) - ICY)});
+    // Hold the composition contribution p d(k) out of the frozen-gamma
+    // pressure solve. Heuristic damping for stiff acoustic timesteps.
+    stage_area_dt = area.narrow(-1, 0, nc1) * dt;
+    auto nu = (gamma * w[IPR] / w[IDN]).sqrt() * stage_area_dt / volume;
+    auto jump =
+        torch::maximum((k - k.roll(1, -1)).abs(), (k - k.roll(-1, -1)).abs()) /
+        k;
+    split = (chi * dr).sum(0) / (1. + (nu * jump).square());
+    du[IPR].sub_(split);
+  }
+#endif
   // one config for the solve iterators; Woodbury appends its z0, z1
   auto vic_config = [&]() {
     at::TensorIteratorConfig cfg;
@@ -643,6 +770,7 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
   at::native::vic_stage(du.device().type(), iter,
                         stage(VicStage::redistribute, 0));
 
+  if (split.defined()) du[IPR].add_(split);
   if (eb && m == 3) {
     auto vol = volume.index(in3);
     du.narrow(0, IVY, 2).index(interior).sub_(dt * wall_rate.narrow(0, 1, 2) /
@@ -661,6 +789,17 @@ torch::Tensor ImplicitHydroImpl::forward_stage(
     kdt = pcoord->face_area1().narrow(-1, 0, nc1).to(_mass_corr.options()) *
           post_dt;
     if (eb) kdt = torch::where(kdt > 0., kdt, 1.);
+#ifdef SNAP_VIC_CANCEL_COUNTERFLOW
+    if (partial && nx1 > 1 && du.size(0) > ICY && !eb && !phydro->anomaly() &&
+        !phydro->pdiffusion && !phydro->options->disable_flux_x1() &&
+        (!phydro->psed || !phydro->psed->settles()) &&
+        (!phydro->pmb->pscalar || !phydro->pmb->pscalar->nvar()) &&
+        phydro->options->eos()->type() == "ideal-moist" &&
+        du.scalar_type() == torch::kFloat64 && !retry.defined()) {
+      cancel_counterflow(du, _mass_corr, w, reg->total(1), kdt, volume,
+                         pcoord->il(), nx1, chi, stage_area_dt);
+    }
+#endif
     // partial matrix: the donor-cell tangential transfers of
     // vic_tangential_momentum_column, q w_t(donor), in the local frame
     if (partial) {
